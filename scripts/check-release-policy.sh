@@ -126,6 +126,18 @@ grep -Fq 'git -C ~/cronet-go fetch --depth=1 --filter=blob:none origin' "$workfl
     echo "Cronet release checkout must use a partial blob fetch" >&2
     exit 1
 }
+grep -Fq 'name: 固定 OpenWrt 工具链归档并校验摘要' "$workflow" || {
+    echo "Cronet release build must use the verified OpenWrt archive when the downloads endpoint is unavailable" >&2
+    exit 1
+}
+grep -Fq 'archive.openwrt.org/releases/23.05.5/targets/x86/64/openwrt-toolchain-23.05.5-x86-64_gcc-12.3.0_musl.Linux-x86_64.tar.xz' "$workflow" || {
+    echo "Cronet release build must pin the official archived OpenWrt 23.05.5 toolchain URL" >&2
+    exit 1
+}
+grep -Fq 'f1122c80bbfb791e9347aa87c3e9643f260357ab8e30e8082b79990f968c2c73' "$workflow" || {
+    echo "Cronet release build must verify the official OpenWrt toolchain SHA-256" >&2
+    exit 1
+}
 if ! grep -A2 -F '      - name: 构建 cronet 库并设置工具链环境' "$workflow" | grep -Fq 'set -euo pipefail'; then
     echo "Cronet environment export pipeline must propagate upstream command failures" >&2
     exit 1

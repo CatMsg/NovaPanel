@@ -318,6 +318,39 @@ jobs:
           git -C ~/cronet-go checkout FETCH_HEAD
           git -C ~/cronet-go submodule update --init --recursive --depth=1
 
+      - name: 固定 OpenWrt 工具链归档并校验摘要
+        run: |
+          set -euo pipefail
+          python3 - "$HOME/cronet-go/naiveproxy/src/get-openwrt.sh" <<'PY'
+          from pathlib import Path
+          import sys
+
+          helper = Path(sys.argv[1])
+          source = helper.read_text()
+          url_line = "SDK_URL=https://downloads.openwrt.org/releases/$release/targets/$target/$subtarget/$SDK_PATH.tar.$tarball_suffix"
+          pinned_downloads_url = "https://downloads.openwrt.org/releases/23.05.5/targets/x86/64/openwrt-toolchain-23.05.5-x86-64_gcc-12.3.0_musl.Linux-x86_64.tar.xz"
+          pinned_archive_url = "https://archive.openwrt.org/releases/23.05.5/targets/x86/64/openwrt-toolchain-23.05.5-x86-64_gcc-12.3.0_musl.Linux-x86_64.tar.xz"
+          url_replacement = (
+              url_line
+              + f'\nif [ "$SDK_URL" = "{pinned_downloads_url}" ]; then\n'
+              + f'  SDK_URL="{pinned_archive_url}"\n'
+              + "fi"
+          )
+          download_line = "  curl $SDK_URL | tar xJf -"
+          download_replacement = (
+              f'  if [ "$SDK_URL" = "{pinned_archive_url}" ]; then\n'
+              '    curl --fail --location --retry 3 --retry-all-errors "$SDK_URL" -o "$SDK_PATH.tar.xz"\n'
+              "    printf '%s  %s\\n' 'f1122c80bbfb791e9347aa87c3e9643f260357ab8e30e8082b79990f968c2c73' \"$SDK_PATH.tar.xz\" | sha256sum -c -\n"
+              '    tar xJf "$SDK_PATH.tar.xz"\n'
+              "  else\n"
+              '    curl --fail --location --retry 3 --retry-all-errors "$SDK_URL" | tar xJf -\n'
+              "  fi"
+          )
+          if source.count(url_line) != 1 or source.count(download_line) != 1:
+              raise SystemExit("Pinned cronet-go OpenWrt helper changed; refusing an unverified patch")
+          helper.write_text(source.replace(url_line, url_replacement, 1).replace(download_line, download_replacement, 1))
+          PY
+
       - name: 重新生成 Debian keyring（cronet sysroot）
         run: |
           set -e
