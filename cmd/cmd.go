@@ -21,6 +21,8 @@ func ParseCmd() {
 	var path string
 	var subPort int
 	var subPath string
+	var webDomain string
+	var subDomain string
 	var webCertFile string
 	var webKeyFile string
 	var subCertFile string
@@ -37,6 +39,8 @@ func ParseCmd() {
 	settingCmd.StringVar(&path, "path", "", "set panel path")
 	settingCmd.IntVar(&subPort, "subPort", 0, "set sub port")
 	settingCmd.StringVar(&subPath, "subPath", "", "set sub path")
+	settingCmd.StringVar(&webDomain, "webDomain", "", "set panel domain")
+	settingCmd.StringVar(&subDomain, "subDomain", "", "set subscription domain")
 	settingCmd.StringVar(&webCertFile, "webCertFile", "", "set panel cert file")
 	settingCmd.StringVar(&webKeyFile, "webKeyFile", "", "set panel key file")
 	settingCmd.StringVar(&subCertFile, "subCertFile", "", "set sub cert file")
@@ -180,7 +184,7 @@ func ParseCmd() {
 				os.Exit(1)
 			}
 		default:
-			if err := updateSetting(port, path, subPort, subPath, webCertFile, webKeyFile, subCertFile, subKeyFile, clearWebTLS, clearSubTLS); err != nil {
+			if err := updateSetting(port, path, subPort, subPath, webDomain, subDomain, webCertFile, webKeyFile, subCertFile, subKeyFile, clearWebTLS, clearSubTLS); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}

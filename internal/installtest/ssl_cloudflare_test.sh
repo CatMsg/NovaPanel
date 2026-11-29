@@ -465,6 +465,8 @@ issue_line="$(printf '%s\n' "${menu_source}" | grep -nF 'run_cloudflare_acme_iss
 ((preflight_line < domain_prompt_line && domain_prompt_line < account_prompt_line && account_prompt_line < token_prompt_line && token_prompt_line < issue_line)) || fail "menu preflight or credential prompt order changed"
 [[ "${menu_source}" != *"CF_GlobalKey"* && "${menu_source}" != *"全局 API Key"* && "${menu_source}" != *"请输入 key"* && "${menu_source}" != *"注册邮箱"* && "${menu_source}" != *"rm -rf"* ]] || fail "legacy key/email prompt or certificate-tree deletion returned to the menu"
 [[ "${menu_source}" == *"Zone > DNS > Edit"* && "${menu_source}" == *"Zone > Zone > Read"* && "${menu_source}" == *"仅授权目标 Zone"* ]] || fail "Cloudflare token permission guidance is incomplete"
+[[ "${menu_source}" == *'-webDomain "${cf_domain}"'* && "${menu_source}" == *'-subDomain "${currentSubDomain}"'* ]] || fail "Cloudflare certificate flow does not persist panel and subscription domains"
+[[ "${menu_source}" == *'currentSubDomain="${cf_domain}"'* && "${menu_source}" == *'subCertFile="${panelCertFile}"'* && "${menu_source}" == *'subKeyFile="${panelKeyFile}"'* ]] || fail "an empty subscription domain does not reuse the matching issued certificate"
 manual_menu_source="$(extract_function ssl_cert_issue)"
 [[ "${manual_menu_source}" == *'validate_cf_domain "${domain}"'* && "${manual_menu_source}" == *'run_standalone_acme_issue'* && "${manual_menu_source}" != *'rm -rf'* ]] || fail "manual certificate flow no longer validates input or delegates to the rollback-safe installer"
 

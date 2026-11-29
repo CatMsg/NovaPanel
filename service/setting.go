@@ -351,6 +351,10 @@ func (s *SettingService) GetWebDomain() (string, error) {
 	return s.getString("webDomain")
 }
 
+func (s *SettingService) SetWebDomain(domain string) error {
+	return s.setString("webDomain", strings.TrimSpace(domain))
+}
+
 func (s *SettingService) GetPort() (int, error) {
 	return s.getInt("webPort")
 }
@@ -472,6 +476,10 @@ func (s *SettingService) SetSubPath(subPath string) error {
 
 func (s *SettingService) GetSubDomain() (string, error) {
 	return s.getString("subDomain")
+}
+
+func (s *SettingService) SetSubDomain(domain string) error {
+	return s.setString("subDomain", strings.TrimSpace(domain))
 }
 
 func (s *SettingService) GetSubCertFile() (string, error) {

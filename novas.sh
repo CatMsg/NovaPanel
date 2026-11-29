@@ -1697,19 +1697,26 @@ ssl_cert_issue_CF() {
             fi
 
             currentSubDomain="$(get_current_sub_domain)"
-            if [[ -n "${currentSubDomain}" ]]; then
-                if [[ "${currentSubDomain}" == "${cf_domain}" ]]; then
-                    subCertFile="${panelCertFile}"
-                    subKeyFile="${panelKeyFile}"
-                elif mapfile -t subCertFiles < <(resolve_acme_cert_files "${currentSubDomain}"); then
-                    subCertFile="${subCertFiles[0]}"
-                    subKeyFile="${subCertFiles[1]}"
-                fi
+            if [[ -z "${currentSubDomain}" ]]; then
+                currentSubDomain="${cf_domain}"
+                LOGI "未设置订阅域名，自动使用本次证书域名：${currentSubDomain}"
+            fi
+            if [[ "${currentSubDomain}" == "${cf_domain}" ]]; then
+                subCertFile="${panelCertFile}"
+                subKeyFile="${panelKeyFile}"
+            elif mapfile -t subCertFiles < <(resolve_acme_cert_files "${currentSubDomain}"); then
+                subCertFile="${subCertFiles[0]}"
+                subKeyFile="${subCertFiles[1]}"
+            else
+                LOGI "订阅域名 ${currentSubDomain} 与本次证书域名不同且无匹配证书；保留现有域名，不绑定不匹配证书"
             fi
 
             if [[ -n "${panelCertFile}" && -n "${panelKeyFile}" ]]; then
                 LOGI "正在自动回填面板 HTTPS 路径..."
-                local settingArgs=(/usr/local/novas/novas setting -webCertFile "${panelCertFile}" -webKeyFile "${panelKeyFile}")
+                local settingArgs=(/usr/local/novas/novas setting -webDomain "${cf_domain}" -webCertFile "${panelCertFile}" -webKeyFile "${panelKeyFile}")
+                if [[ -n "${currentSubDomain}" ]]; then
+                    settingArgs+=(-subDomain "${currentSubDomain}")
+                fi
                 if [[ -n "${subCertFile}" && -n "${subKeyFile}" ]]; then
                     settingArgs+=(-subCertFile "${subCertFile}" -subKeyFile "${subKeyFile}")
                 fi

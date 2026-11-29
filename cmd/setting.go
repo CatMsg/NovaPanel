@@ -27,7 +27,7 @@ func resetSetting() error {
 	return nil
 }
 
-func updateSetting(port int, path string, subPort int, subPath string, webCertFile string, webKeyFile string, subCertFile string, subKeyFile string, clearWebTLS bool, clearSubTLS bool) error {
+func updateSetting(port int, path string, subPort int, subPath string, webDomain string, subDomain string, webCertFile string, webKeyFile string, subCertFile string, subKeyFile string, clearWebTLS bool, clearSubTLS bool) error {
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {
 		return fmt.Errorf("initialize database: %w", err)
@@ -80,6 +80,16 @@ func updateSetting(port int, path string, subPort int, subPath string, webCertFi
 	}
 	if subPath != "" {
 		if err := set("set sub path", func() error { return settingService.SetSubPath(subPath) }); err != nil {
+			return err
+		}
+	}
+	if webDomain != "" {
+		if err := set("set panel domain", func() error { return settingService.SetWebDomain(webDomain) }); err != nil {
+			return err
+		}
+	}
+	if subDomain != "" {
+		if err := set("set subscription domain", func() error { return settingService.SetSubDomain(subDomain) }); err != nil {
 			return err
 		}
 	}
