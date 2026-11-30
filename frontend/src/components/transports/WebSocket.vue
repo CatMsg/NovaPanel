@@ -29,7 +29,7 @@
       <v-text-field
       label="Early Data Header Name"
       hide-details
-      v-model="transport.early_data_header_name">
+      v-model="early_data_header_name">
       </v-text-field>
     </v-col>
   </v-row>
@@ -50,8 +50,20 @@ export default {
       return <WebSocket> this.$props.transport
     },
     max_early_data: {
-      get() { return this.WS.max_early_data ? this.WS.max_early_data : '' },
-      set(newValue:number) { this.$props.transport.max_early_data = newValue != 0 ? newValue : undefined }
+      get() { return this.WS.max_early_data && this.WS.max_early_data > 0 ? this.WS.max_early_data : '' },
+      set(newValue:number|string|null) {
+        const value = Number(newValue)
+        if (Number.isFinite(value) && value > 0) this.$props.transport.max_early_data = value
+        else delete this.$props.transport.max_early_data
+      }
+    },
+    early_data_header_name: {
+      get() { return this.WS.early_data_header_name ?? '' },
+      set(newValue:string) {
+        const value = typeof newValue === 'string' ? newValue.trim() : ''
+        if (value) this.$props.transport.early_data_header_name = value
+        else delete this.$props.transport.early_data_header_name
+      }
     },
     host: {
       get() { return this.WS.headers?.Host ? this.WS.headers.Host : '' },
@@ -61,7 +73,8 @@ export default {
     },
   },
   mounted() {
-    this.WS.early_data_header_name ??= 'Sec-WebSocket-Protocol'
+    if (!this.WS.max_early_data || this.WS.max_early_data <= 0) delete this.WS.max_early_data
+    if (!this.WS.early_data_header_name?.trim()) delete this.WS.early_data_header_name
     this.WS.path ??= '/'
   },
   components: { Headers }

@@ -175,7 +175,6 @@ export function randomConfigs(user: string): Config {
     vless: {
       name: user,
       uuid: uuid,
-      flow: "xtls-rprx-vision",
     },
     anytls: {
       name: user,

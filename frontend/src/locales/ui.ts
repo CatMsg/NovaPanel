@@ -20,6 +20,7 @@ const en = {
   inboundForm: {
     advanced: 'Advanced transport settings', advancedHint: 'Transport, TProxy, and multiplex options are optional; leave collapsed for the usual setup.',
     singleMieru: 'Only one Mieru inbound can be created on each server.',
+    inheritUserFlow: 'Keep existing per-user flow',
   },
   rules: {
     matchConditions: 'Match conditions', combineConditions: 'Combine multiple conditions', result: 'When matched',
@@ -193,6 +194,7 @@ const zhHans = {
   inboundForm: {
     advanced: '高级传输设置', advancedHint: '传输、TProxy 和多路复用为可选项；常规配置可保持收起。',
     singleMieru: '每台服务器只能创建一个 Mieru 入站。',
+    inheritUserFlow: '沿用原用户流控设置',
   },
   rules: {
     matchConditions: '匹配条件', combineConditions: '组合多个匹配条件', result: '匹配后执行',

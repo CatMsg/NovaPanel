@@ -30,3 +30,11 @@ describe('Snell per-user credentials', () => {
     expect(configs.snell.userkey).not.toBe(oldKey)
   })
 })
+
+describe('VLESS flow defaults', () => {
+  afterEach(() => vi.unstubAllGlobals())
+  it('does not silently enable Vision on newly created users', () => {
+    vi.stubGlobal('window', { crypto: globalThis.crypto })
+    expect(randomConfigs('alice').vless).not.toHaveProperty('flow')
+  })
+})

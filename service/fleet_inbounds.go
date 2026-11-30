@@ -719,7 +719,7 @@ func fleetInboundDraftOptionKeys(inboundType string) []string {
 		"shadowtls":   {"version", "handshake", "handshake_for_server_name", "strict_mode", "wildcard_sni"},
 		"tuic":        {"congestion_control", "auth_timeout", "zero_rtt_handshake", "heartbeat"},
 		"hysteria2":   {"up_mbps", "down_mbps", "obfs", "ignore_client_bandwidth", "masquerade", "bbr_profile", "idle_timeout", "keep_alive_period", "stream_receive_window", "connection_receive_window", "max_concurrent_streams", "initial_packet_size", "disable_path_mtu_discovery", "brutal_debug"},
-		"vless":       {"transport", "multiplex"},
+		"vless":       {"flow", "transport", "multiplex"},
 		"anytls":      {"padding_scheme"},
 		"mieru":       {"transport", "multiplexing", "handshake_mode", "traffic_pattern", "mtu"},
 		"masque":      {"mihomo_compatible", "path", "mtu"},

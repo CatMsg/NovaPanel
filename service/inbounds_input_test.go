@@ -85,6 +85,103 @@ func TestShouldSkipInboundWithoutUsersRejectsInvalidJSON(t *testing.T) {
 	}
 }
 
+func TestApplyVLESSInboundFlow(t *testing.T) {
+	tests := []struct {
+		name      string
+		user      string
+		inbound   map[string]interface{}
+		wantFlow  string
+		wantField bool
+	}{
+		{
+			name:      "selected flow overrides the client profile",
+			user:      `{"name":"alice","uuid":"u","flow":"old"}`,
+			inbound:   map[string]interface{}{"flow": "xtls-rprx-vision", "tls": map[string]interface{}{"enabled": true}},
+			wantFlow:  "xtls-rprx-vision",
+			wantField: true,
+		},
+		{
+			name:      "explicit empty selection removes the generated client default",
+			user:      `{"name":"alice","uuid":"u","flow":"xtls-rprx-vision"}`,
+			inbound:   map[string]interface{}{"flow": "", "tls": map[string]interface{}{"enabled": true}},
+			wantField: false,
+		},
+		{
+			name:      "legacy inbound keeps an existing user flow",
+			user:      `{"name":"alice","uuid":"u","flow":"xtls-rprx-vision"}`,
+			inbound:   map[string]interface{}{"tls": map[string]interface{}{"enabled": true}},
+			wantFlow:  "xtls-rprx-vision",
+			wantField: true,
+		},
+		{
+			name:      "legacy inbound without TLS drops Vision",
+			user:      `{"name":"alice","uuid":"u","flow":"xtls-rprx-vision"}`,
+			inbound:   map[string]interface{}{},
+			wantField: false,
+		},
+		{
+			name:      "blank legacy user flow is omitted",
+			user:      `{"name":"alice","uuid":"u","flow":""}`,
+			inbound:   map[string]interface{}{"tls": map[string]interface{}{"enabled": true}},
+			wantField: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := applyVLESSInboundFlow(test.user, test.inbound)
+			if err != nil {
+				t.Fatalf("apply VLESS flow: %v", err)
+			}
+			var result map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(got), &result); err != nil {
+				t.Fatalf("decode user config: %v", err)
+			}
+			rawFlow, exists := result["flow"]
+			if exists != test.wantField {
+				t.Fatalf("flow presence = %v, want %v in %s", exists, test.wantField, got)
+			}
+			if exists {
+				var flow string
+				if err := json.Unmarshal(rawFlow, &flow); err != nil {
+					t.Fatalf("decode flow: %v", err)
+				}
+				if flow != test.wantFlow {
+					t.Fatalf("flow = %q, want %q", flow, test.wantFlow)
+				}
+			}
+		})
+	}
+}
+
+func TestFilterVLESSInboundOmitsPanelFlowAndEmptyWebSocketOptions(t *testing.T) {
+	inbound := model.Inbound{Type: "vless", Tag: "vless-test"}
+	config := []byte(`{"type":"vless","tag":"vless-test","flow":"xtls-rprx-vision","transport":{"type":"ws","path":"/ws","max_early_data":0,"early_data_header_name":""}}`)
+	filtered, err := filterInboundCoreConfig(&inbound, config)
+	if err != nil {
+		t.Fatalf("filter inbound config: %v", err)
+	}
+	var result map[string]json.RawMessage
+	if err := json.Unmarshal(filtered, &result); err != nil {
+		t.Fatalf("decode filtered config: %v", err)
+	}
+	if _, exists := result["flow"]; exists {
+		t.Fatalf("panel-only flow leaked into the core inbound: %s", filtered)
+	}
+	var transport map[string]json.RawMessage
+	if err := json.Unmarshal(result["transport"], &transport); err != nil {
+		t.Fatalf("decode transport: %v", err)
+	}
+	for _, key := range []string{"max_early_data", "early_data_header_name"} {
+		if _, exists := transport[key]; exists {
+			t.Fatalf("empty %s leaked into the core config: %s", key, filtered)
+		}
+	}
+	if _, exists := transport["path"]; !exists {
+		t.Fatalf("transport path was lost: %s", filtered)
+	}
+}
+
 func TestGetAllConfigSkipsNaiveInboundUntilEnabledUserIsAssigned(t *testing.T) {
 	if err := database.InitDB(filepath.Join(t.TempDir(), "naive-inbound.db")); err != nil {
 		t.Fatalf("init database: %v", err)

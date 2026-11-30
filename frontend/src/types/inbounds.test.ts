@@ -10,6 +10,11 @@ describe('inbound subscription visibility', () => {
     expect(createInbound('socks', { exclude_from_sub: true }).exclude_from_sub).toBe(true)
   })
 
+  it('defaults new VLESS inbounds to no flow and preserves selected Vision', () => {
+    expect((createInbound('vless') as any).flow).toBe('')
+    expect((createInbound('vless', { flow: 'xtls-rprx-vision' } as any) as any).flow).toBe('xtls-rprx-vision')
+  })
+
   it('defaults new MASQUE inbounds to sing-box and Mihomo compatibility', () => {
     expect((createInbound('masque') as Masque).mihomo_compatible).toBe(true)
   })

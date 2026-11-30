@@ -51,6 +51,16 @@
               </v-switch>
             </v-col>
           </v-row>
+          <v-row v-if="inbound.type == inTypes.VLESS">
+            <v-col cols="12" sm="6" md="4">
+              <v-select
+                v-model="vlessFlow"
+                hide-details
+                :label="$t('types.vless.flow')"
+                :items="vlessFlowOptions">
+              </v-select>
+            </v-col>
+          </v-row>
           <v-tabs
             v-if="HasInData.includes(inbound.type) && inbound.type != inTypes.Masque"
             v-model="side"
@@ -346,6 +356,30 @@ export default {
     },
   },
   computed: {
+    vlessFlow: {
+      get() {
+        return Object.prototype.hasOwnProperty.call(this.inbound, 'flow')
+          ? (this.inbound as any).flow
+          : (this.$props.id > 0 ? '__inherit__' : '')
+      },
+      set(value: string) {
+        if (value === '__inherit__') {
+          delete (this.inbound as any).flow
+          return
+        }
+        ;(this.inbound as any).flow = value
+      },
+    },
+    vlessFlowOptions() {
+      const options: Array<{ title: string; value: string }> = [
+        { title: this.$t('none') as string, value: '' },
+        { title: 'xtls-rprx-vision', value: 'xtls-rprx-vision' },
+      ]
+      if (this.$props.id > 0) {
+        options.unshift({ title: this.$t('ui.inboundForm.inheritUserFlow') as string, value: '__inherit__' })
+      }
+      return options
+    },
     validate() {
       if (this.inbound == undefined) return false
       if (this.inbound.tag == "") return false

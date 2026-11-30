@@ -510,14 +510,19 @@ func vlessLink(
 
 	uuid, _ := userConfig["uuid"].(string)
 	baseParams := getTransportParams(inbound["transport"])
+	baseParams = append(baseParams, vlessWebSocketEarlyDataParams(inbound["transport"])...)
 	var links []string
 
 	for _, addr := range addrs {
 		params := make([]LinkParam, len(baseParams))
 		copy(params, baseParams)
-		if tls, ok := addr["tls"].(map[string]interface{}); ok && tls["enabled"].(bool) {
+		if tls, ok := addr["tls"].(map[string]interface{}); ok && boolValue(tls["enabled"]) {
 			getTlsParams(&params, tls, "allowInsecure")
-			if flow, ok := userConfig["flow"].(string); ok {
+			flow, configuredForInbound := inbound["flow"].(string)
+			if !configuredForInbound {
+				flow, _ = userConfig["flow"].(string)
+			}
+			if flow = strings.TrimSpace(flow); flow != "" {
 				params = append(params, LinkParam{"flow", flow})
 			}
 		}
@@ -528,6 +533,23 @@ func vlessLink(
 	}
 
 	return links
+}
+
+func vlessWebSocketEarlyDataParams(transportValue interface{}) []LinkParam {
+	transport, ok := transportValue.(map[string]interface{})
+	if !ok || transport["type"] != "ws" {
+		return nil
+	}
+	var params []LinkParam
+	if maxEarlyData, ok := integerValue(transport["max_early_data"]); ok && maxEarlyData > 0 {
+		params = append(params, LinkParam{"ed", strconv.Itoa(maxEarlyData)})
+	}
+	if headerName, ok := transport["early_data_header_name"].(string); ok {
+		if headerName = strings.TrimSpace(headerName); headerName != "" {
+			params = append(params, LinkParam{"eh", headerName})
+		}
+	}
+	return params
 }
 
 func trojanLink(

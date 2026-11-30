@@ -137,7 +137,6 @@ func vmess(data string, i int) (*map[string]interface{}, string, error) {
 	case "ws":
 		transport["type"] = tp_net
 		transport["path"] = tp_path
-		transport["early_data_header_name"] = "Sec-WebSocket-Protocol"
 		if len(tp_host) > 0 {
 			transport["headers"] = map[string]interface{}{
 				"Host": tp_host,
@@ -224,9 +223,11 @@ func vless(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		"server":      host,
 		"server_port": port,
 		"uuid":        u.User.Username(),
-		"flow":        query.Get("flow"),
 		"tls":         getTls(security, &query),
 		"transport":   getTransport(tp_type, &query),
+	}
+	if flow := strings.TrimSpace(query.Get("flow")); flow != "" {
+		vless["flow"] = flow
 	}
 	return &vless, tag, nil
 }
@@ -583,6 +584,12 @@ func getTransport(tp_type string, q *url.Values) map[string]interface{} {
 			transport["headers"] = map[string]interface{}{
 				"Host": tp_host,
 			}
+		}
+		if maxEarlyData, err := strconv.Atoi(q.Get("ed")); err == nil && maxEarlyData > 0 {
+			transport["max_early_data"] = maxEarlyData
+		}
+		if headerName := strings.TrimSpace(q.Get("eh")); headerName != "" {
+			transport["early_data_header_name"] = headerName
 		}
 	case "quic":
 		transport["type"] = "quic"

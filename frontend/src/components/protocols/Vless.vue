@@ -8,7 +8,10 @@
         <v-select
           hide-details
           :label="$t('types.vless.flow')"
-          :items="['','xtls-rprx-vision']"
+          :items="[
+            { title: $t('none'), value: '' },
+            { title: 'xtls-rprx-vision', value: 'xtls-rprx-vision' },
+          ]"
           v-model="data.flow">
         </v-select>
       </v-col>

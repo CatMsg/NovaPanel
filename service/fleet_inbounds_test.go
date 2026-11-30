@@ -361,6 +361,31 @@ func TestFleetInboundPayloadIsBuiltFromFreshDraftOnly(t *testing.T) {
 			t.Fatalf("CN2 source material %q leaked into fresh target payload: %s", secret, request.InboundDraft)
 		}
 	}
+
+	vlessRequest, err := buildFleetInboundRemotePayload(
+		json.RawMessage(`{"type":"vless","tag":"cn2-source","flow":"xtls-rprx-vision","transport":{"type":"ws","max_early_data":2048,"early_data_header_name":"Sec-WebSocket-Protocol"}}`),
+		"la.example", "la-vless", 443, 8,
+	)
+	if err != nil {
+		t.Fatalf("build VLESS target payload: %v", err)
+	}
+	var vlessPayload map[string]json.RawMessage
+	if err := json.Unmarshal(vlessRequest.InboundDraft, &vlessPayload); err != nil {
+		t.Fatalf("decode VLESS target payload: %v", err)
+	}
+	var flow string
+	if err := json.Unmarshal(vlessPayload["flow"], &flow); err != nil || flow != "xtls-rprx-vision" {
+		t.Fatalf("target flow = %q, err=%v, payload=%s", flow, err, vlessRequest.InboundDraft)
+	}
+	var transport map[string]json.RawMessage
+	if err := json.Unmarshal(vlessPayload["transport"], &transport); err != nil {
+		t.Fatalf("decode VLESS transport: %v", err)
+	}
+	for _, key := range []string{"max_early_data", "early_data_header_name"} {
+		if _, exists := transport[key]; !exists {
+			t.Fatalf("VLESS target payload lost %s: %s", key, vlessRequest.InboundDraft)
+		}
+	}
 }
 
 func TestFleetInboundTargetSecretsAreGeneratedIndependently(t *testing.T) {

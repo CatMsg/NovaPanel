@@ -162,12 +162,6 @@
                     hide-details>
                   </v-text-field>
                   <v-text-field
-                    v-if="key == 'vless'"
-                    label="Flow"
-                    v-model="clientConfig[key].flow"
-                    hide-details>
-                  </v-text-field>
-                  <v-text-field
                     v-if="key == 'hysteria'"
                     label="Auth"
                     v-model="clientConfig[key].auth_str"

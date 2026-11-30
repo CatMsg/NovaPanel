@@ -247,6 +247,9 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 		if err = validateHTTPInboundWrite(&inbound, act); err != nil {
 			return nil, err
 		}
+		if err = validateVLESSInboundFlow(&inbound); err != nil {
+			return nil, err
+		}
 		if inbound.Type == "masque" {
 			if err := prepareMasqueInbound(tx, &inbound, oldInbound, hostname); err != nil {
 				return nil, err
@@ -677,7 +680,71 @@ func filterInboundCoreConfig(inbound *model.Inbound, config []byte) ([]byte, err
 		logger.Warningf("skip %s inbound %q: no enabled users assigned", inbound.Type, inbound.Tag)
 		return nil, nil
 	}
-	return config, nil
+	return filterInboundOptionalFields(inbound.Type, config)
+}
+
+func filterInboundOptionalFields(inboundType string, config []byte) ([]byte, error) {
+	var options map[string]json.RawMessage
+	if err := json.Unmarshal(config, &options); err != nil {
+		return nil, err
+	}
+	if options == nil {
+		return config, nil
+	}
+	if inboundType == "vless" {
+		delete(options, "flow")
+	}
+	if inboundType == "vless" || inboundType == "vmess" || inboundType == "trojan" {
+		rawTransport, exists := options["transport"]
+		if !exists {
+			return json.Marshal(options)
+		}
+		var transport map[string]json.RawMessage
+		if err := json.Unmarshal(rawTransport, &transport); err != nil {
+			return nil, fmt.Errorf("解析 %s transport 失败: %w", inboundType, err)
+		}
+		if transport != nil {
+			var maxEarlyData float64
+			if raw := transport["max_early_data"]; len(raw) > 0 && json.Unmarshal(raw, &maxEarlyData) == nil && maxEarlyData <= 0 {
+				delete(transport, "max_early_data")
+			}
+			var headerName string
+			if raw := transport["early_data_header_name"]; len(raw) > 0 && json.Unmarshal(raw, &headerName) == nil && strings.TrimSpace(headerName) == "" {
+				delete(transport, "early_data_header_name")
+			}
+			encodedTransport, err := json.Marshal(transport)
+			if err != nil {
+				return nil, err
+			}
+			options["transport"] = encodedTransport
+		}
+	}
+	return json.Marshal(options)
+}
+
+func validateVLESSInboundFlow(inbound *model.Inbound) error {
+	if inbound.Type != "vless" {
+		return nil
+	}
+	if len(inbound.Options) == 0 {
+		return nil
+	}
+	var options map[string]json.RawMessage
+	if err := json.Unmarshal(inbound.Options, &options); err != nil {
+		return err
+	}
+	rawFlow, exists := options["flow"]
+	if !exists {
+		return nil
+	}
+	var flow string
+	if err := json.Unmarshal(rawFlow, &flow); err != nil {
+		return common.NewError("VLESS flow must be a string")
+	}
+	if flow != "" && flow != "xtls-rprx-vision" {
+		return common.NewError("unsupported VLESS flow")
+	}
+	return nil
 }
 
 func shouldSkipInboundWithoutUsers(inboundType string, inboundJSON []byte) (bool, error) {
@@ -786,12 +853,66 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 	}
 	var usersJson []json.RawMessage
 	for _, user := range users {
-		if inboundType == "vless" && inbound["tls"] == nil {
-			user = strings.Replace(user, "xtls-rprx-vision", "", -1)
+		if inboundType == "vless" {
+			user, err = applyVLESSInboundFlow(user, inbound)
+			if err != nil {
+				return nil, err
+			}
 		}
 		usersJson = append(usersJson, json.RawMessage(user))
 	}
 	return usersJson, nil
+}
+
+func applyVLESSInboundFlow(user string, inbound map[string]interface{}) (string, error) {
+	var clientConfig map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(user), &clientConfig); err != nil {
+		return "", err
+	}
+	if clientConfig == nil {
+		clientConfig = make(map[string]json.RawMessage)
+	}
+
+	flow, selectedForInbound := inbound["flow"].(string)
+	if selectedForInbound {
+		if flow == "" || !inboundTLSEnabled(inbound) {
+			delete(clientConfig, "flow")
+		} else {
+			encodedFlow, err := json.Marshal(flow)
+			if err != nil {
+				return "", err
+			}
+			clientConfig["flow"] = encodedFlow
+		}
+	} else if inbound["tls"] == nil {
+		var legacyFlow string
+		_ = json.Unmarshal(clientConfig["flow"], &legacyFlow)
+		if legacyFlow == "xtls-rprx-vision" {
+			delete(clientConfig, "flow")
+		}
+	}
+
+	var effectiveFlow string
+	if rawFlow := clientConfig["flow"]; len(rawFlow) > 0 {
+		_ = json.Unmarshal(rawFlow, &effectiveFlow)
+		if strings.TrimSpace(effectiveFlow) == "" {
+			delete(clientConfig, "flow")
+		}
+	}
+	encoded, err := json.Marshal(clientConfig)
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
+}
+
+func inboundTLSEnabled(inbound map[string]interface{}) bool {
+	tls, ok := inbound["tls"].(map[string]interface{})
+	if !ok {
+		return false
+	}
+	enabled, ok := tls["enabled"].(bool)
+	return ok && enabled
 }
 
 func (s *InboundService) addUsers(db *gorm.DB, inboundJson []byte, inboundId uint, inboundType string) ([]byte, error) {
