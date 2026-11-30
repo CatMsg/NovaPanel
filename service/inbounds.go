@@ -741,7 +741,7 @@ func validateVLESSInboundFlow(inbound *model.Inbound) error {
 	if err := json.Unmarshal(rawFlow, &flow); err != nil {
 		return common.NewError("VLESS flow must be a string")
 	}
-	if flow != "" && flow != "xtls-rprx-vision" {
+	if flow != "" && flow != util.VLESSVisionFlow {
 		return common.NewError("unsupported VLESS flow")
 	}
 	return nil
@@ -873,31 +873,10 @@ func applyVLESSInboundFlow(user string, inbound map[string]interface{}) (string,
 		clientConfig = make(map[string]json.RawMessage)
 	}
 
-	flow, selectedForInbound := inbound["flow"].(string)
-	if selectedForInbound {
-		if flow == "" || !inboundTLSEnabled(inbound) {
-			delete(clientConfig, "flow")
-		} else {
-			encodedFlow, err := json.Marshal(flow)
-			if err != nil {
-				return "", err
-			}
-			clientConfig["flow"] = encodedFlow
-		}
-	} else if inbound["tls"] == nil {
-		var legacyFlow string
-		_ = json.Unmarshal(clientConfig["flow"], &legacyFlow)
-		if legacyFlow == "xtls-rprx-vision" {
-			delete(clientConfig, "flow")
-		}
-	}
-
-	var effectiveFlow string
-	if rawFlow := clientConfig["flow"]; len(rawFlow) > 0 {
-		_ = json.Unmarshal(rawFlow, &effectiveFlow)
-		if strings.TrimSpace(effectiveFlow) == "" {
-			delete(clientConfig, "flow")
-		}
+	if flow := util.EffectiveVLESSFlow(inbound, inboundTLSEnabled(inbound)); flow != "" {
+		clientConfig["flow"], _ = json.Marshal(flow)
+	} else {
+		delete(clientConfig, "flow")
 	}
 	encoded, err := json.Marshal(clientConfig)
 	if err != nil {

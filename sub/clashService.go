@@ -259,7 +259,7 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 				proxy["cipher"] = "auto"
 			}
 			if t == "vless" {
-				if flow, ok := obMap["flow"].(string); ok {
+				if flow, ok := obMap["flow"].(string); ok && strings.TrimSpace(flow) != "" {
 					proxy["flow"] = flow
 				}
 			}
@@ -453,11 +453,16 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 				if path, ok := transport["path"].(string); ok {
 					wsOpts["path"] = path
 				}
-				if headers, ok := transport["headers"].([]interface{}); ok {
+				if headers := util.WebSocketHeaders(transport["headers"]); len(headers) > 0 {
 					wsOpts["headers"] = headers
 				}
-				if ed, ok := transport["early_data_header_name"].(string); ok {
-					wsOpts["early-data-header-name"] = ed
+				if maxEarlyData, earlyDataHeader := util.WebSocketEarlyData(transport); tt == "ws" {
+					if maxEarlyData > 0 {
+						wsOpts["max-early-data"] = maxEarlyData
+					}
+					if earlyDataHeader != "" {
+						wsOpts["early-data-header-name"] = earlyDataHeader
+					}
 				}
 				if tt == "httpupgrade" {
 					wsOpts["v2ray-http-upgrade"] = true

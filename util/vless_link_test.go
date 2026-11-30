@@ -24,15 +24,24 @@ func TestVLESSLinkFlowAndWebSocketEarlyDataOptions(t *testing.T) {
 			},
 		},
 		{
-			name:       "legacy inbound still uses the saved user flow",
+			name:       "legacy WS inbound excludes the saved user flow",
 			userConfig: map[string]interface{}{"uuid": "user-id", "flow": "xtls-rprx-vision"},
 			inbound: map[string]interface{}{
 				"transport": map[string]interface{}{"type": "ws", "path": "/ws"},
 			},
-			wantFlow: "xtls-rprx-vision",
 		},
 		{
-			name:       "selected inbound flow and early data are included",
+			name:       "unset direct TLS inbound ignores old user Flow",
+			userConfig: map[string]interface{}{"uuid": "user-id", "flow": "xtls-rprx-vision"},
+		},
+		{
+			name:       "explicit direct TLS Vision overrides the user config",
+			userConfig: map[string]interface{}{"uuid": "user-id"},
+			inbound:    map[string]interface{}{"flow": "xtls-rprx-vision"},
+			wantFlow:   "xtls-rprx-vision",
+		},
+		{
+			name:       "WS includes early data but not Vision",
 			userConfig: map[string]interface{}{"uuid": "user-id"},
 			inbound: map[string]interface{}{
 				"flow": "xtls-rprx-vision",
@@ -41,7 +50,7 @@ func TestVLESSLinkFlowAndWebSocketEarlyDataOptions(t *testing.T) {
 					"early_data_header_name": "Sec-WebSocket-Protocol",
 				},
 			},
-			wantFlow: "xtls-rprx-vision", wantEarlyData: "2048", wantHeaderName: "Sec-WebSocket-Protocol",
+			wantEarlyData: "2048", wantHeaderName: "Sec-WebSocket-Protocol",
 		},
 		{
 			name:       "zero and blank early data values are omitted",
@@ -62,7 +71,7 @@ func TestVLESSLinkFlowAndWebSocketEarlyDataOptions(t *testing.T) {
 	}}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			links := vlessLink(test.userConfig, test.inbound, address)
+			links := vlessLink(test.userConfig, test.inbound, address, true)
 			if len(links) != 1 {
 				t.Fatalf("got %d links, want 1", len(links))
 			}
@@ -71,6 +80,9 @@ func TestVLESSLinkFlowAndWebSocketEarlyDataOptions(t *testing.T) {
 				t.Fatalf("parse generated link: %v", err)
 			}
 			query := parsed.Query()
+			if query.Has("flow") != (test.wantFlow != "") {
+				t.Fatalf("unexpected flow parameter presence in %s", links[0])
+			}
 			if got := query.Get("flow"); got != test.wantFlow {
 				t.Fatalf("flow query = %q, want %q in %s", got, test.wantFlow, links[0])
 			}

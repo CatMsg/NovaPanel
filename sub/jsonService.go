@@ -234,11 +234,22 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 				}
 			} else {
 				for key, value := range config {
-					if key == "name" || key == "alterId" || (key == "flow" && inData.TlsId == 0) {
+					if key == "name" || key == "alterId" || (key == "flow" && (protocol == "vless" || inData.TlsId == 0)) {
 						continue
 					}
 					outbound[key] = value
 				}
+			}
+		}
+		if protocol == "vless" {
+			delete(outbound, "flow")
+			options, err := inData.MarshalFull()
+			if err != nil {
+				return nil, nil, fmt.Errorf("VLESS inbound %q: %w", inData.Tag, err)
+			}
+			tls, _ := outbound["tls"].(map[string]interface{})
+			if flow := util.EffectiveVLESSFlow(*options, inData.TlsId > 0 && tls["enabled"] == true); flow != "" {
+				outbound["flow"] = flow
 			}
 		}
 		if protocol == "snell" {
@@ -317,6 +328,12 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 						outTls[key] = value
 					}
 					newOut["tls"] = outTls
+				}
+				if protocol == "vless" {
+					tls, _ := newOut["tls"].(map[string]interface{})
+					if tls["enabled"] != true {
+						delete(newOut, "flow")
+					}
 				}
 				if protocol == "http" {
 					if util.HasExplicitHTTPInboundVersion(inData.Options) {

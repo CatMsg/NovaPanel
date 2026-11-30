@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
+	"github.com/CatMsg/NovaPanel/util"
 )
 
 func clientInboundIDs(client *model.Client) ([]uint, error) {
@@ -74,18 +76,21 @@ func filterExcludedInboundLinks(client *model.Client) error {
 	}
 	var assigned []model.Inbound
 	if err := database.GetDB().Model(model.Inbound{}).
-		Select("tag", "exclude_from_sub").Where("id in ?", ids).Find(&assigned).Error; err != nil {
+		Select("tag", "type", "tls_id", "options", "exclude_from_sub").Where("id in ?", ids).Find(&assigned).Error; err != nil {
 		return err
 	}
 	hiddenTags := make(map[string]struct{})
 	assignedTags := make(map[string]struct{}, len(assigned))
+	vlessInbounds := make(map[string]model.Inbound)
 	for _, inbound := range assigned {
 		assignedTags[inbound.Tag] = struct{}{}
 		if inbound.ExcludeFromSub {
 			hiddenTags[inbound.Tag] = struct{}{}
+		} else if inbound.Type == "vless" {
+			vlessInbounds[inbound.Tag] = inbound
 		}
 	}
-	if len(hiddenTags) == 0 {
+	if len(hiddenTags) == 0 && len(vlessInbounds) == 0 {
 		return nil
 	}
 
@@ -99,12 +104,47 @@ func filterExcludedInboundLinks(client *model.Client) error {
 			if _, excluded := hiddenTags[link.Remark]; excluded {
 				continue
 			}
-			if _, known := assignedTags[link.Remark]; !known {
+			if _, known := assignedTags[link.Remark]; !known && len(hiddenTags) > 0 {
 				continue
+			}
+			if inbound, ok := vlessInbounds[link.Remark]; ok {
+				link.Uri, err = syncManagedVLESSLink(link.Uri, inbound)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		visible = append(visible, link)
 	}
 	client.Links, err = json.Marshal(visible)
 	return err
+}
+
+func syncManagedVLESSLink(uri string, inbound model.Inbound) (string, error) {
+	link, err := url.Parse(uri)
+	if err != nil || link.Scheme != "vless" {
+		return uri, nil
+	}
+	options, err := inbound.MarshalFull()
+	if err != nil {
+		return "", fmt.Errorf("VLESS inbound %q: %w", inbound.Tag, err)
+	}
+
+	query := link.Query()
+	security := query.Get("security")
+	flow := util.EffectiveVLESSFlow(*options, inbound.TlsId > 0 && (security == "tls" || security == "reality"))
+	if flow == "" {
+		query.Del("flow")
+	} else {
+		query.Set("flow", flow)
+	}
+	if transport, _ := (*options)["transport"].(map[string]interface{}); transport["type"] == "ws" {
+		if host := util.WebSocketHeaders(transport["headers"])["Host"]; host != "" {
+			query.Set("host", host)
+		} else {
+			query.Del("host")
+		}
+	}
+	link.RawQuery = query.Encode()
+	return link.String(), nil
 }

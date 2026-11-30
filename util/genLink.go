@@ -101,7 +101,7 @@ func LinkGenerator(clientConfig json.RawMessage, i *model.Inbound, hostname stri
 	case "tuic":
 		return tuicLink(userConfig["tuic"], *inbound, Addrs)
 	case "vless":
-		return vlessLink(userConfig["vless"], *inbound, Addrs)
+		return vlessLink(userConfig["vless"], *inbound, Addrs, boolValue(tls["enabled"]))
 	case "anytls":
 		return anytlsLink(userConfig["anytls"], Addrs)
 	case "trojan":
@@ -506,7 +506,8 @@ func tuicLink(
 func vlessLink(
 	userConfig map[string]interface{},
 	inbound map[string]interface{},
-	addrs []map[string]interface{}) []string {
+	addrs []map[string]interface{},
+	serverTLSEnabled bool) []string {
 
 	uuid, _ := userConfig["uuid"].(string)
 	baseParams := getTransportParams(inbound["transport"])
@@ -518,11 +519,7 @@ func vlessLink(
 		copy(params, baseParams)
 		if tls, ok := addr["tls"].(map[string]interface{}); ok && boolValue(tls["enabled"]) {
 			getTlsParams(&params, tls, "allowInsecure")
-			flow, configuredForInbound := inbound["flow"].(string)
-			if !configuredForInbound {
-				flow, _ = userConfig["flow"].(string)
-			}
-			if flow = strings.TrimSpace(flow); flow != "" {
+			if flow := EffectiveVLESSFlow(inbound, serverTLSEnabled); flow != "" {
 				params = append(params, LinkParam{"flow", flow})
 			}
 		}
@@ -541,13 +538,12 @@ func vlessWebSocketEarlyDataParams(transportValue interface{}) []LinkParam {
 		return nil
 	}
 	var params []LinkParam
-	if maxEarlyData, ok := integerValue(transport["max_early_data"]); ok && maxEarlyData > 0 {
+	maxEarlyData, headerName := WebSocketEarlyData(transport)
+	if maxEarlyData > 0 {
 		params = append(params, LinkParam{"ed", strconv.Itoa(maxEarlyData)})
 	}
-	if headerName, ok := transport["early_data_header_name"].(string); ok {
-		if headerName = strings.TrimSpace(headerName); headerName != "" {
-			params = append(params, LinkParam{"eh", headerName})
-		}
+	if headerName != "" {
+		params = append(params, LinkParam{"eh", headerName})
 	}
 	return params
 }
@@ -714,10 +710,8 @@ func getTransportParams(t interface{}) []LinkParam {
 		if path, ok := trasport["path"].(string); ok {
 			params = append(params, LinkParam{"path", path})
 		}
-		if headers, ok := trasport["headers"].(map[string]interface{}); ok {
-			if host, ok := headers["Host"].(string); ok {
-				params = append(params, LinkParam{"host", host})
-			}
+		if host := WebSocketHeaders(trasport["headers"])["Host"]; host != "" {
+			params = append(params, LinkParam{"host", host})
 		}
 	case "grpc":
 		if serviceName, ok := trasport["service_name"].(string); ok {

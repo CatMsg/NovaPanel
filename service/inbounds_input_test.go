@@ -107,11 +107,19 @@ func TestApplyVLESSInboundFlow(t *testing.T) {
 			wantField: false,
 		},
 		{
-			name:      "legacy inbound keeps an existing user flow",
-			user:      `{"name":"alice","uuid":"u","flow":"xtls-rprx-vision"}`,
-			inbound:   map[string]interface{}{"tls": map[string]interface{}{"enabled": true}},
-			wantFlow:  "xtls-rprx-vision",
-			wantField: true,
+			name:    "unset inbound selection ignores any old user flow",
+			user:    `{"name":"alice","uuid":"u","flow":"xtls-rprx-vision"}`,
+			inbound: map[string]interface{}{"tls": map[string]interface{}{"enabled": true}},
+		},
+		{
+			name:    "legacy WS inbound drops the old user default",
+			user:    `{"name":"alice","uuid":"u","flow":"xtls-rprx-vision"}`,
+			inbound: map[string]interface{}{"tls": map[string]interface{}{"enabled": true}, "transport": map[string]interface{}{"type": "ws"}},
+		},
+		{
+			name:    "gRPC inbound drops an explicitly selected Vision",
+			user:    `{"name":"alice","uuid":"u"}`,
+			inbound: map[string]interface{}{"flow": "xtls-rprx-vision", "tls": map[string]interface{}{"enabled": true}, "transport": map[string]interface{}{"type": "grpc"}},
 		},
 		{
 			name:      "legacy inbound without TLS drops Vision",
