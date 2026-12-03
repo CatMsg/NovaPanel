@@ -244,7 +244,16 @@ func TestSettingSaveDefersManagedPanelForwardingToPostCommit(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("panel port forwarding is only exercised on linux")
 	}
-	hostCommands := testutil.NewManagedPortSandbox(t)
+	forwardCalls := [][]string{
+		{"scripts/hy2-forward.sh", "remove", "panel-web-port", "2095", "2095", "tcp,udp"},
+		{"scripts/hy2-forward.sh", "apply", "panel-web-port", "3000", "3000", "tcp"},
+		{"scripts/hy2-forward.sh", "remove", "panel-sub-port", "2096", "2096", "tcp,udp"},
+		{"scripts/hy2-forward.sh", "apply", "panel-sub-port", "3001", "3001", "tcp"},
+	}
+	if testutil.SystemdPresent() {
+		forwardCalls = append(forwardCalls, []string{"scripts/login-guard.sh", "sync", "3000", ""})
+	}
+	hostCommands := testutil.NewHostCommandSandbox(t, forwardCalls...)
 
 	originalPorts := getSSHListenPorts()
 	t.Cleanup(func() {
@@ -340,9 +349,9 @@ printf 'login-guard %s\n' "$*" >> "${HY2_MOCK_LOG:?}"
 	if loginProtectionSupported() && !strings.Contains(log, "login-guard sync 3000 ") {
 		t.Fatalf("login protection was not synced with the new port post-commit:\n%s", log)
 	}
-	wantHostCalls := testutil.ManagedPortRebuildCalls()
-	if testutil.SystemdPresent() {
-		wantHostCalls = append(wantHostCalls, []string{"bash", "scripts/login-guard.sh", "sync", "2095", ""})
+	wantHostCalls := [][]string{{"ufw", "status"}}
+	for _, call := range forwardCalls {
+		wantHostCalls = append(wantHostCalls, append([]string{"bash"}, call...))
 	}
 	hostCommands.AssertCalls(t, wantHostCalls)
 }
