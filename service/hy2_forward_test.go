@@ -105,7 +105,7 @@ func TestHy2ForwardScriptFailsClosedWhenUFWStatusCannotBeRead(t *testing.T) {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatalf("mkdir bin: %v", err)
 	}
-	installSha256sumCompat(t, binDir)
+	installFirewallTestTools(t, binDir)
 	logFile := filepath.Join(workDir, "iptables.log")
 	for _, name := range []string{"iptables", "ip6tables"} {
 		script := `#!/bin/sh
@@ -199,7 +199,7 @@ func TestRunHy2ForwardScriptIptables(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatalf("mkdir state: %v", err)
 	}
-	installSha256sumCompat(t, binDir)
+	installFirewallTestTools(t, binDir)
 
 	logFile := filepath.Join(workDir, "iptables.log")
 	mockIptables := mockIptablesScript(t)
@@ -268,7 +268,7 @@ func TestRunHy2ForwardScriptIptablesSurfacesChainSetupFailures(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatalf("mkdir state: %v", err)
 	}
-	installSha256sumCompat(t, binDir)
+	installFirewallTestTools(t, binDir)
 	for _, bin := range []string{"iptables", "ip6tables"} {
 		if err := os.WriteFile(filepath.Join(binDir, bin), []byte(mockIptablesScript(t)), 0o755); err != nil {
 			t.Fatalf("write mock %s: %v", bin, err)
@@ -312,7 +312,7 @@ func TestHy2ForwardPurgeFailsPromptlyWhenIptablesDeleteFails(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatalf("mkdir state: %v", err)
 	}
-	installSha256sumCompat(t, binDir)
+	installFirewallTestTools(t, binDir)
 	for _, bin := range []string{"iptables", "ip6tables"} {
 		if err := os.WriteFile(filepath.Join(binDir, bin), []byte(mockIptablesScript(t)), 0o755); err != nil {
 			t.Fatalf("write mock %s: %v", bin, err)
@@ -333,7 +333,8 @@ func TestHy2ForwardPurgeFailsPromptlyWhenIptablesDeleteFails(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", filepath.Join(repoRoot, "scripts", "hy2-forward.sh"), "purge")
+	scriptPath := writeHy2ForwardScriptCopy(t, repoRoot, workDir)
+	cmd := exec.CommandContext(ctx, "bash", scriptPath, "purge")
 	cmd.Env = append(env, "HY2_MOCK_FAIL_DELETE=1")
 	output, err := cmd.CombinedOutput()
 	if err == nil {
@@ -348,11 +349,13 @@ func TestHy2ForwardPurgeFailsPromptlyWhenIptablesDeleteFails(t *testing.T) {
 }
 
 func TestHy2ForwardPurgeFailsWhenIptablesChainInspectionFails(t *testing.T) {
+	repoRoot := mustRepoRoot(t)
 	workDir := t.TempDir()
 	binDir := filepath.Join(workDir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatalf("mkdir bin: %v", err)
 	}
+	installFirewallTestTools(t, binDir)
 	for _, name := range []string{"iptables", "ip6tables"} {
 		mock := "#!/bin/sh\necho 'mocked chain listing failure' >&2\nexit 7\n"
 		if err := os.WriteFile(filepath.Join(binDir, name), []byte(mock), 0o755); err != nil {
@@ -360,7 +363,8 @@ func TestHy2ForwardPurgeFailsWhenIptablesChainInspectionFails(t *testing.T) {
 		}
 	}
 
-	cmd := exec.Command("bash", filepath.Join(mustRepoRoot(t), "scripts", "hy2-forward.sh"), "purge")
+	scriptPath := writeHy2ForwardScriptCopy(t, repoRoot, workDir)
+	cmd := exec.Command("bash", scriptPath, "purge")
 	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
 	output, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(output), "failed to inspect managed iptables chains before purge (exit 7)") {
@@ -369,11 +373,13 @@ func TestHy2ForwardPurgeFailsWhenIptablesChainInspectionFails(t *testing.T) {
 }
 
 func TestHy2ForwardPurgeAllowsMissingIptablesNatTable(t *testing.T) {
+	repoRoot := mustRepoRoot(t)
 	workDir := t.TempDir()
 	binDir := filepath.Join(workDir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatalf("mkdir bin: %v", err)
 	}
+	installFirewallTestTools(t, binDir)
 	for _, name := range []string{"iptables", "ip6tables"} {
 		mock := "#!/bin/sh\necho \"iptables v1.8.9 (nf_tables): table 'nat' does not exist\" >&2\nexit 3\n"
 		if err := os.WriteFile(filepath.Join(binDir, name), []byte(mock), 0o755); err != nil {
@@ -381,7 +387,8 @@ func TestHy2ForwardPurgeAllowsMissingIptablesNatTable(t *testing.T) {
 		}
 	}
 
-	cmd := exec.Command("bash", filepath.Join(mustRepoRoot(t), "scripts", "hy2-forward.sh"), "purge")
+	scriptPath := writeHy2ForwardScriptCopy(t, repoRoot, workDir)
+	cmd := exec.Command("bash", scriptPath, "purge")
 	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -406,7 +413,7 @@ func TestRunHy2ForwardScriptNftables(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatalf("mkdir state: %v", err)
 	}
-	installSha256sumCompat(t, binDir)
+	installFirewallTestTools(t, binDir)
 
 	logFile := filepath.Join(workDir, "nft.log")
 	mockNft := mockNftScript(t)
@@ -455,7 +462,7 @@ func TestRunHy2ForwardScriptNftablesSurfacesSetupFailures(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatalf("mkdir state: %v", err)
 	}
-	installSha256sumCompat(t, binDir)
+	installFirewallTestTools(t, binDir)
 	if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte(mockNftScript(t)), 0o755); err != nil {
 		t.Fatalf("write mock nft: %v", err)
 	}
@@ -497,7 +504,7 @@ func TestRunHy2ForwardScriptNftablesSurfacesRemoveFailure(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatalf("mkdir state: %v", err)
 	}
-	installSha256sumCompat(t, binDir)
+	installFirewallTestTools(t, binDir)
 	if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte(mockNftScript(t)), 0o755); err != nil {
 		t.Fatalf("write mock nft: %v", err)
 	}
@@ -794,7 +801,7 @@ func TestHy2ForwardPurgeSurfacesNftablesDeleteFailures(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatalf("mkdir state: %v", err)
 	}
-	installSha256sumCompat(t, binDir)
+	installFirewallTestTools(t, binDir)
 	if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte(mockNftScript(t)), 0o755); err != nil {
 		t.Fatalf("write mock nft: %v", err)
 	}
@@ -806,7 +813,8 @@ func TestHy2ForwardPurgeSurfacesNftablesDeleteFailures(t *testing.T) {
 		t.Fatalf("seed nftables chain: %v", err)
 	}
 
-	cmd := exec.Command("bash", filepath.Join(repoRoot, "scripts", "hy2-forward.sh"), "purge")
+	scriptPath := writeHy2ForwardScriptCopy(t, repoRoot, workDir)
+	cmd := exec.Command("bash", scriptPath, "purge")
 	cmd.Env = append(env, "HY2_MOCK_FAIL_NFT_DELETE=1")
 	output, err := cmd.CombinedOutput()
 	if err == nil {
@@ -956,19 +964,58 @@ func mustRepoRoot(t *testing.T) string {
 	return filepath.Clean(filepath.Join(wd, ".."))
 }
 
-func installSha256sumCompat(t *testing.T, binDir string) {
+func installFirewallTestTools(t *testing.T, binDir string) {
 	t.Helper()
-	if _, err := exec.LookPath("sha256sum"); err == nil {
-		return
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		shasumPath, err := exec.LookPath("shasum")
+		if err != nil {
+			t.Fatalf("neither sha256sum nor shasum is available for the mocked firewall test: %v", err)
+		}
+		shim := fmt.Sprintf("#!/bin/sh\nexec %q -a 256 \"$@\"\n", shasumPath)
+		if err := os.WriteFile(filepath.Join(binDir, "sha256sum"), []byte(shim), 0o755); err != nil {
+			t.Fatalf("write sha256sum compatibility shim: %v", err)
+		}
 	}
-	shasumPath, err := exec.LookPath("shasum")
+	stubs := map[string]string{
+		"iptables":  "#!/bin/sh\n[ \"$1\" = -t ] && shift 2\ncase \"$1\" in -C) exit 1 ;; -S) exit 0 ;; esac\nexit 0\n",
+		"ip6tables": "#!/bin/sh\n[ \"$1\" = -t ] && shift 2\ncase \"$1\" in -C) exit 1 ;; -S) exit 0 ;; esac\nexit 0\n",
+		"nft":       "#!/bin/sh\nif [ \"$1\" = -a ] && [ \"$2\" = list ]; then echo 'Error: No such file or directory' >&2; exit 1; fi\nexit 0\n",
+		"ufw":       "#!/bin/sh\ncase \"$1\" in status) echo 'Status: inactive'; exit 0 ;; esac\nexit 0\n",
+	}
+	for name, body := range stubs {
+		path := filepath.Join(binDir, name)
+		if _, err := os.Stat(path); err == nil {
+			continue
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("inspect firewall mock %s: %v", name, err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatalf("write firewall mock %s: %v", name, err)
+		}
+	}
+}
+
+func writeHy2ForwardScriptCopy(t *testing.T, repoRoot, workDir string) string {
+	t.Helper()
+	etcDir := filepath.Join(workDir, "etc", "ufw")
+	if err := os.MkdirAll(etcDir, 0o755); err != nil {
+		t.Fatalf("mkdir isolated ufw dir: %v", err)
+	}
+	script, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "hy2-forward.sh"))
 	if err != nil {
-		t.Fatalf("neither sha256sum nor shasum is available for the mocked firewall test: %v", err)
+		t.Fatalf("read forwarding script: %v", err)
 	}
-	shim := fmt.Sprintf("#!/bin/sh\nexec %q -a 256 \"$@\"\n", shasumPath)
-	if err := os.WriteFile(filepath.Join(binDir, "sha256sum"), []byte(shim), 0o755); err != nil {
-		t.Fatalf("write sha256sum compatibility shim: %v", err)
+	replaced := strings.NewReplacer(
+		"/etc/ufw/before.rules", filepath.Join(etcDir, "before.rules"),
+		"/etc/ufw/before6.rules", filepath.Join(etcDir, "before6.rules"),
+		"/etc/ufw/user.rules", filepath.Join(etcDir, "user.rules"),
+		"/etc/ufw/user6.rules", filepath.Join(etcDir, "user6.rules"),
+	).Replace(string(script))
+	scriptPath := filepath.Join(workDir, "hy2-forward.sh")
+	if err := os.WriteFile(scriptPath, []byte(replaced), 0o755); err != nil {
+		t.Fatalf("write isolated forwarding script: %v", err)
 	}
+	return scriptPath
 }
 
 func runHy2ForwardScriptWithEnv(repoRoot string, env []string, action string, tag string, listenPort int, ports []int) error {
@@ -979,10 +1026,12 @@ func runHy2ForwardScriptWithEnv(repoRoot string, env []string, action string, ta
 	defer os.RemoveAll(workDir)
 
 	etcDir := filepath.Join(workDir, "etc", "ufw")
+	if err := os.MkdirAll(filepath.Dir(etcDir), 0o755); err != nil {
+		return fmt.Errorf("mkdir isolated etc dir: %w", err)
+	}
 	if err := os.MkdirAll(etcDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir ufw dir: %w", err)
 	}
-
 	scriptCopy, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "hy2-forward.sh"))
 	if err != nil {
 		return fmt.Errorf("read script: %w", err)

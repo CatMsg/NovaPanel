@@ -712,6 +712,7 @@ func TestSyncManagedPanelPortForwardingInvokesScript(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("panel port forwarding is only exercised on linux")
 	}
+	installInactiveUFWMock(t)
 
 	originalPorts := getSSHListenPorts()
 	t.Cleanup(func() {
@@ -775,6 +776,7 @@ func TestSyncManagedPanelPortForwardingSkipsUnchangedPorts(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("panel port forwarding is only exercised on linux")
 	}
+	installInactiveUFWMock(t)
 
 	originalPorts := getSSHListenPorts()
 	t.Cleanup(func() {
@@ -828,6 +830,7 @@ func TestSyncManagedPanelPortForwardingRemovesLegacyUDPOnChange(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("panel port forwarding is only exercised on linux")
 	}
+	installInactiveUFWMock(t)
 
 	originalPorts := getSSHListenPorts()
 	t.Cleanup(func() {
@@ -885,6 +888,7 @@ func TestSyncManagedEndpointPortForwardingInvokesScript(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("endpoint port forwarding is only exercised on linux")
 	}
+	installInactiveUFWMock(t)
 
 	originalPorts := getSSHListenPorts()
 	t.Cleanup(func() {
@@ -956,6 +960,7 @@ func TestSyncManagedMasqueEndpointPortForwardingInvokesScript(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("endpoint port forwarding is only exercised on linux")
 	}
+	installInactiveUFWMock(t)
 
 	originalPorts := getSSHListenPorts()
 	t.Cleanup(func() {
@@ -1032,6 +1037,7 @@ func TestSyncManagedTailscaleEndpointPortForwardingInvokesScript(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("endpoint port forwarding is only exercised on linux")
 	}
+	installInactiveUFWMock(t)
 
 	originalPorts := getSSHListenPorts()
 	t.Cleanup(func() {
@@ -1097,6 +1103,16 @@ printf '%s\n' "$*" >> "${HY2_MOCK_LOG:?}"
 	if !strings.Contains(log, "apply tailscale-new 41642 41642") {
 		t.Fatalf("new tailscale port forwarding was not applied:\n%s", log)
 	}
+}
+
+func installInactiveUFWMock(t *testing.T) {
+	t.Helper()
+	binDir := t.TempDir()
+	mock := "#!/bin/sh\nprintf 'Status: inactive\\n'\n"
+	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte(mock), 0o755); err != nil {
+		t.Fatalf("write inactive UFW mock: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 func TestRebuildAllManagedPortForwardingAppliesBeforePrune(t *testing.T) {

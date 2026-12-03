@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -16,6 +15,8 @@ import (
 type HostCommandSandbox struct {
 	logPath string
 }
+
+const managedPortKeepFileArgument = "<managed-port-keep-file>"
 
 // NewHostCommandSandbox allows only ufw status and the exact bash argument
 // tuples supplied by the test. Even executable-relative scripts are only
@@ -33,6 +34,12 @@ func NewHostCommandSandbox(t *testing.T, bashCalls ...[]string) *HostCommandSand
     printf 'Status: active\n'
     exit 0
 fi
+if [ "$command" = fail2ban-client ]; then
+    case "$*" in
+        'status novapanel') printf 'Banned IP list:\n'; exit 0 ;;
+        'get novapanel bantime') printf '3600\n'; exit 0 ;;
+    esac
+fi
 if [ "$command" = bash ] && [ "$#" -gt 0 ]; then
     case "$1" in
         scripts/hy2-forward.sh|/*/scripts/hy2-forward.sh) script=scripts/hy2-forward.sh ;;
@@ -40,6 +47,11 @@ if [ "$command" = bash ] && [ "$#" -gt 0 ]; then
         *) script=unknown ;;
     esac
 `)
+	keepPattern := shellQuote(filepath.Join(os.TempDir(), "novapanel-managed-ports-")) + "*.keep"
+	fmt.Fprintf(&allow, `    if [ "$#" -eq 4 ] && [ "$script" = scripts/hy2-forward.sh ] && [ "$2" = prune ] && [ "$3" = ufw ]; then
+        case "$4" in %s) record ALLOW bash scripts/hy2-forward.sh prune ufw "$4"; exit 0 ;; esac
+    fi
+`, keepPattern)
 	for _, call := range bashCalls {
 		if len(call) < 2 || (call[0] != "scripts/hy2-forward.sh" && call[0] != "scripts/login-guard.sh") {
 			t.Fatalf("invalid sandbox script tuple: %q", call)
@@ -131,21 +143,45 @@ func (s *HostCommandSandbox) AssertCalls(t *testing.T, want [][]string) {
 	if len(denied) != 0 {
 		t.Errorf("unexpected host command attempts: %q", denied)
 	}
-	if !reflect.DeepEqual(got, want) {
+	if !callsMatch(got, want) {
 		t.Errorf("sandbox calls = %q, want %q", got, want)
 	}
+}
+
+func callsMatch(got, want [][]string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if len(got[i]) != len(want[i]) {
+			return false
+		}
+		for j, expected := range want[i] {
+			actual := got[i][j]
+			if expected == managedPortKeepFileArgument {
+				base := filepath.Base(actual)
+				if filepath.Dir(actual) != filepath.Clean(os.TempDir()) || !strings.HasPrefix(base, "novapanel-managed-ports-") || !strings.HasSuffix(base, ".keep") {
+					return false
+				}
+				continue
+			}
+			if actual != expected {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ManagedPortRebuildCalls describes one rebuild of the fixed test panel ports.
 func ManagedPortRebuildCalls(inboundCalls ...[]string) [][]string {
 	calls := [][]string{
 		{"ufw", "status"},
-		{"bash", "scripts/hy2-forward.sh", "purge"},
-		{"ufw", "status"},
 		{"bash", "scripts/hy2-forward.sh", "apply", "panel-web-port", "2095", "2095", "tcp"},
 		{"bash", "scripts/hy2-forward.sh", "apply", "panel-sub-port", "2096", "2096", "tcp"},
 	}
-	return append(calls, inboundCalls...)
+	calls = append(calls, inboundCalls...)
+	return append(calls, []string{"bash", "scripts/hy2-forward.sh", "prune", "ufw", managedPortKeepFileArgument})
 }
 
 // SystemdPresent mirrors the production read-only support check, not a skip.

@@ -39,6 +39,11 @@ func TestHostCommandSandboxRecordsWithoutExecutingScripts(t *testing.T) {
 	for _, call := range wantCalls {
 		args := append([]string(nil), call[1:]...)
 		if call[0] == "bash" {
+			for i := range args {
+				if args[i] == managedPortKeepFileArgument {
+					args[i] = filepath.Join(os.TempDir(), "novapanel-managed-ports-test.keep")
+				}
+			}
 			args[0] = filepath.Join(scriptDir, filepath.Base(args[0]))
 		}
 		out, err := sandboxCommand(call[0], args...)
