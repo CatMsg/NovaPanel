@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/CatMsg/NovaPanel/database/model"
 	"github.com/CatMsg/NovaPanel/logger"
@@ -89,6 +92,107 @@ func TestPruneInboundConflictsBySSHPorts(t *testing.T) {
 	}
 	if len(links) != 1 || links[0]["remark"] != good.Tag {
 		t.Fatalf("unexpected client links after prune: %#v", links)
+	}
+}
+
+func TestRunRestoreCommandCapsCombinedOutput(t *testing.T) {
+	command := "head -c 524288 /dev/zero; head -c 524288 /dev/zero >&2; head -c 1 /dev/zero"
+	output, err := runRestoreCommand(6*time.Second, "/bin/sh", "-c", command)
+	if err == nil || !strings.Contains(err.Error(), "command output exceeded") {
+		t.Fatalf("oversized command output should fail, got %v", err)
+	}
+	if len(output) != restoreCommandOutputLimit {
+		t.Fatalf("captured output length = %d, want %d", len(output), restoreCommandOutputLimit)
+	}
+}
+
+func TestRunRestoreCommandStopsProcessWhenOutputLimitIsExceeded(t *testing.T) {
+	started := time.Now()
+	output, err := runRestoreCommand(5*time.Second, "/bin/sh", "-c", "while :; do printf 0123456789abcdef; done")
+	if err == nil || !strings.Contains(err.Error(), "command output exceeded") {
+		t.Fatalf("unbounded restore-command output error = %v, want output-limit error", err)
+	}
+	if elapsed := time.Since(started); elapsed >= 4*time.Second {
+		t.Fatalf("restore command ran for %s after exceeding the output cap", elapsed)
+	}
+	if len(output) != restoreCommandOutputLimit {
+		t.Fatalf("captured output length = %d, want %d", len(output), restoreCommandOutputLimit)
+	}
+}
+
+func TestRunRestoreCommandReturnsOutput(t *testing.T) {
+	output, err := runRestoreCommand(6*time.Second, "/bin/sh", "-c", "printf restore-ok")
+	if err != nil {
+		t.Fatalf("run restore command: %v", err)
+	}
+	if string(output) != "restore-ok" {
+		t.Fatalf("command output = %q, want %q", output, "restore-ok")
+	}
+}
+
+func TestRestorePortNormalizersRejectFractionalJSONNumbers(t *testing.T) {
+	for _, normalize := range []struct {
+		name string
+		fn   func(interface{}) (int, error)
+	}{
+		{name: "inbound", fn: normalizeInboundPort},
+		{name: "endpoint", fn: normalizeRestorePort},
+	} {
+		t.Run(normalize.name, func(t *testing.T) {
+			if got, err := normalize.fn(float64(22)); err != nil || got != 22 {
+				t.Fatalf("integer JSON port = %d, err=%v; want 22", got, err)
+			}
+			if got, err := normalize.fn(float64(22.5)); err == nil {
+				t.Fatalf("fractional JSON port normalized to %d without an error", got)
+			}
+		})
+	}
+}
+
+func TestParseSSHPortLines(t *testing.T) {
+	raw := "port 2222\nPort 22\nport 2222\n#Port 2022\nport 0\nport 65536\n"
+	if got, want := parseSSHPortLines(raw), []int{22, 2222}; !slices.Equal(got, want) {
+		t.Fatalf("parsed sshd -T ports = %v, want %v", got, want)
+	}
+}
+
+func TestParseSSHListenPorts(t *testing.T) {
+	raw := "LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:* users:((\"sshd\",pid=10,fd=3))\n" +
+		"LISTEN 0 128 [::]:22 [::]:* users:((\"sshd\",pid=10,fd=4))\n" +
+		"LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:((\"novas\",pid=20,fd=5))\n" +
+		"LISTEN 0 128 *:0 *:* users:((\"sshd\",pid=10,fd=6))\n" +
+		"LISTEN 0 128 *:65536 *:* users:((\"sshd\",pid=10,fd=7))\n" +
+		"malformed sshd line\n"
+	if got, want := parseSSHListenPorts(raw), []int{22, 2222}; !slices.Equal(got, want) {
+		t.Fatalf("parsed ss listen ports = %v, want %v", got, want)
+	}
+	if got := parseSSHListenPorts("LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"nginx\",pid=10,fd=3))"); len(got) != 0 {
+		t.Fatalf("non-SSH listener was reported as an SSH port: %v", got)
+	}
+}
+
+func TestPruneInboundConflictsDoesNotTruncateFractionalPort(t *testing.T) {
+	logger.InitLogger(logging.ERROR)
+	if err := InitDB(filepath.Join(t.TempDir(), "restore-fractional-port.db")); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	inbound := model.Inbound{
+		Type:    "vless",
+		Tag:     "fractional-port",
+		Options: json.RawMessage(`{"listen_port":22.5}`),
+	}
+	if err := db.Create(&inbound).Error; err != nil {
+		t.Fatalf("create fractional inbound: %v", err)
+	}
+	if err := pruneInboundConflictsBySSHPorts([]int{22}); err != nil {
+		t.Fatalf("prune SSH conflicts: %v", err)
+	}
+	var count int64
+	if err := db.Model(&model.Inbound{}).Where("tag = ?", inbound.Tag).Count(&count).Error; err != nil {
+		t.Fatalf("check preserved inbound: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("fractional port inbound count = %d, want it preserved rather than truncated/deleted", count)
 	}
 }
 

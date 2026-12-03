@@ -7,12 +7,14 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,31 +36,107 @@ func restoreReviewSnapshot(t *testing.T, fleet string) string {
 	}
 	defer sqlDB.Close()
 	createCompleteTestSchema(t, conn)
-	if err := conn.Create(&[]model.Setting{
-		{Key: "fleetServers", Value: fleet},
-		{Key: "remoteBackupConfig", Value: ""},
-		{Key: "remoteBackupOwner", Value: ""},
-		{Key: "remoteBackupState", Value: ""},
-		{Key: "webCertFile", Value: ""},
-		{Key: "webKeyFile", Value: ""},
-		{Key: "webDomain", Value: ""},
-		{Key: "subCertFile", Value: ""},
-		{Key: "subKeyFile", Value: ""},
-		{Key: "subDomain", Value: ""},
-		{Key: "maintenanceMode", Value: "false"},
-	}).Error; err != nil {
+	if err := conn.Create(restoreReviewSettings(fleet)).Error; err != nil {
 		t.Fatal(err)
 	}
 	return path
 }
 
+func TestRestoreValidationRejectsUnrelatedForeignKeyOrphans(t *testing.T) {
+	path := restoreReviewSnapshot(t, "[]")
+	conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	for _, statement := range []string{
+		"PRAGMA foreign_keys=OFF",
+		"CREATE TABLE restore_parent (id INTEGER PRIMARY KEY)",
+		"CREATE TABLE restore_child (parent_id INTEGER REFERENCES restore_parent(id))",
+		"INSERT INTO restore_child(parent_id) VALUES (404)",
+	} {
+		if err := conn.Exec(statement).Error; err != nil {
+			_ = sqlDB.Close()
+			t.Fatalf("prepare restore orphan: %v", err)
+		}
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateAndSanitizeRestoreDB(path); err == nil || !strings.Contains(err.Error(), "foreign key violation") {
+		t.Fatalf("restore should reject unrelated foreign key orphan before replacement, got %v", err)
+	}
+}
+
+func restoreReviewSettings(fleet string) []model.Setting {
+	values := map[string]string{
+		"maintenanceMode": "false",
+		"secret":          "restore-test-signing-secret-32-bytes",
+		"timeLocation":    "UTC",
+		"webPort":         "2095",
+		"subPort":         "2096",
+		"webPath":         "/app/",
+		"subPath":         "/sub/",
+		"config":          `{"log":{"level":"info"}}`,
+		"fleetServers":    fleet,
+	}
+	settings := make([]model.Setting, 0, len(CurrentRequiredSettingKeys())+1)
+	for _, key := range CurrentRequiredSettingKeys() {
+		settings = append(settings, model.Setting{Key: key, Value: values[key]})
+	}
+	settings = append(settings, model.Setting{Key: "fleetServers", Value: fleet})
+	return settings
+}
+
+func TestReadRestoreTLSFileRejectsFIFOWithoutBlocking(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "restore-cert.fifo")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatalf("create FIFO fixture: %v", err)
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := readRestoreTLSFile(path)
+		result <- err
+	}()
+
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "unsupported type") {
+			t.Fatalf("FIFO should be rejected as unsupported TLS material, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		// Release a blocking open so a failed regression does not leak a goroutine.
+		writer, openErr := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if openErr == nil {
+			_ = writer.Close()
+		}
+		t.Fatal("opening a FIFO TLS path blocked instead of rejecting the special file")
+	}
+}
+
 func TestRestoreReviewFleetValidationParity(t *testing.T) {
+	var tooManyFleet strings.Builder
+	tooManyFleet.WriteByte('[')
+	for index := 0; index <= MaxFleetServers; index++ {
+		if index > 0 {
+			tooManyFleet.WriteByte(',')
+		}
+		tooManyFleet.WriteString(`{}`)
+	}
+	tooManyFleet.WriteByte(']')
+	tooLargeFleet := strings.Repeat(" ", MaxFleetConfigBytes+1)
 	for _, test := range []struct {
 		name, value string
 		valid       bool
 	}{
 		{"empty", "", true}, {"whitespace", "  ", true},
 		{"array", "[]", true}, {"objects", `[{"id":"test-only"}]`, true},
+		{"too many servers", tooManyFleet.String(), false}, {"too many bytes", tooLargeFleet, false},
 		{"malformed", "synthetic-private-invalid-fleet", false},
 		{"null", "null", false}, {"object", "{}", false},
 		{"scalar", "1", false}, {"non_object_array", `["synthetic-private"]`, false},
@@ -122,6 +200,308 @@ func TestRestoreRejectsMissingCurrentSettingsWithoutBackfill(t *testing.T) {
 	if count != 0 {
 		t.Fatal("restore validation silently recreated a missing setting")
 	}
+}
+
+func TestRestoreRejectsIncompleteOrInvalidStartupSettings(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		key   string
+		value *string
+	}{
+		{name: "missing session setting", key: "sessionMaxAge"},
+		{name: "invalid timezone", key: "timeLocation", value: stringPointer("Not/A_Real_Zone")},
+		{name: "empty signing secret", key: "secret", value: stringPointer("")},
+		{name: "malformed sing-box config", key: "config", value: stringPointer("not-json")},
+		{name: "non-object sing-box config", key: "config", value: stringPointer("[]")},
+		{name: "out-of-range panel port", key: "webPort", value: stringPointer("0")},
+		{name: "duplicate panel ports", key: "subPort", value: stringPointer("2095")},
+		{name: "unsafe web path", key: "webPath", value: stringPointer("/panel/*route/")},
+		{name: "unsafe subscription path", key: "subPath", value: stringPointer("/sub/../private/")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := restoreReviewSnapshot(t, "[]")
+			conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.value == nil {
+				if err := conn.Where("key = ?", test.key).Delete(&model.Setting{}).Error; err != nil {
+					t.Fatal(err)
+				}
+			} else if err := conn.Model(&model.Setting{}).Where("key = ?", test.key).Update("value", *test.value).Error; err != nil {
+				t.Fatal(err)
+			}
+			sqlDB, err := conn.DB()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sqlDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := RehearseDB(context.Background(), path); err == nil {
+				t.Fatal("rehearsal accepted invalid startup settings")
+			}
+			if err := validateAndSanitizeRestoreDB(path); err == nil {
+				t.Fatal("restore accepted invalid startup settings")
+			}
+		})
+	}
+}
+
+func TestRestoreRejectsInvalidPersistedJSON(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		seed   func(*gorm.DB) error
+		table  string
+		column string
+		value  string
+	}{
+		{
+			name: "inbound options must be an object", table: "inbounds", column: "options", value: `[]`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Inbound{Type: "socks", Tag: "restore-json-inbound", Options: json.RawMessage(`{}`)}).Error
+			},
+		},
+		{
+			name: "inbound addresses must be an array", table: "inbounds", column: "addrs", value: `{}`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Inbound{Type: "socks", Tag: "restore-json-addrs", Addrs: json.RawMessage(`[]`), Options: json.RawMessage(`{}`)}).Error
+			},
+		},
+		{
+			name: "inbound addresses must contain objects", table: "inbounds", column: "addrs", value: `[7]`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Inbound{Type: "socks", Tag: "restore-json-addrs-item", Addrs: json.RawMessage(`[]`), Options: json.RawMessage(`{}`)}).Error
+			},
+		},
+		{
+			name: "outbound options syntax", table: "outbounds", column: "options", value: `{broken`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Outbound{Type: "direct", Tag: "restore-json-outbound", Options: json.RawMessage(`{}`)}).Error
+			},
+		},
+		{
+			name: "TLS server syntax", table: "tls", column: "server", value: `{broken`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Tls{Name: "restore-json-tls", Server: json.RawMessage(`{}`), Client: json.RawMessage(`{}`)}).Error
+			},
+		},
+		{
+			name: "service options syntax", table: "services", column: "options", value: `{broken`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Service{Type: "v2ray", Tag: "restore-json-service", Options: json.RawMessage(`{}`)}).Error
+			},
+		},
+		{
+			name: "endpoint extensions must be an object", table: "endpoints", column: "ext", value: `[]`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Endpoint{Type: "wireguard", Tag: "restore-json-endpoint", Options: json.RawMessage(`{}`), Ext: json.RawMessage(`{}`)}).Error
+			},
+		},
+		{
+			name: "client config must be an object", table: "clients", column: "config", value: `[]`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Client{Name: "restore-json-client", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`), History: json.RawMessage(`[]`)}).Error
+			},
+		},
+		{
+			name: "client protocol configs must be objects", table: "clients", column: "config", value: `{"vless":[]}`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Client{Name: "restore-json-client-protocol", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`), History: json.RawMessage(`[]`)}).Error
+			},
+		},
+		{
+			name: "client inbound bindings must be an array", table: "clients", column: "inbounds", value: `{}`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Client{Name: "restore-json-client-inbounds", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`), History: json.RawMessage(`[]`)}).Error
+			},
+		},
+		{
+			name: "client inbound IDs must be unsigned integers", table: "clients", column: "inbounds", value: `[{"id":1}]`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Client{Name: "restore-json-client-inbound-id", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`), History: json.RawMessage(`[]`)}).Error
+			},
+		},
+		{
+			name: "client subscription links must be objects", table: "clients", column: "links", value: `[7]`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Client{Name: "restore-json-client-links", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`), History: json.RawMessage(`[]`)}).Error
+			},
+		},
+		{
+			name: "client history syntax", table: "clients", column: "history", value: `{broken`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Client{Name: "restore-json-client-history", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`), History: json.RawMessage(`[]`)}).Error
+			},
+		},
+		{
+			name: "client history entries must be objects", table: "clients", column: "history", value: `[7]`,
+			seed: func(conn *gorm.DB) error {
+				return conn.Create(&model.Client{Name: "restore-json-client-history-item", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`), History: json.RawMessage(`[]`)}).Error
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := restoreReviewSnapshot(t, "[]")
+			conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := test.seed(conn); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Exec("UPDATE "+test.table+" SET "+test.column+" = ?", test.value).Error; err != nil {
+				t.Fatal(err)
+			}
+			sqlDB, err := conn.DB()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sqlDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := RehearseDB(context.Background(), path); err == nil {
+				t.Fatal("rehearsal accepted malformed persisted JSON")
+			}
+			if err := validateAndSanitizeRestoreDB(path); err == nil {
+				t.Fatal("restore accepted malformed persisted JSON")
+			}
+		})
+	}
+}
+
+func TestRestoreRejectsMalformedJSONSettings(t *testing.T) {
+	for _, test := range []struct {
+		key   string
+		value string
+	}{
+		{key: "remoteBackupConfig", value: `{broken`},
+		{key: "remoteBackupConfig", value: `{"intervalMinutes":"bad"}`},
+		{key: "remoteBackupState", value: `[]`},
+		{key: "remoteBackupState", value: `{"lastStartedAt":"not-a-date"}`},
+		{key: "outboundFailover", value: `{}`},
+		{key: "outboundFailover", value: `[3]`},
+		{key: "subJsonExt", value: `{broken`},
+	} {
+		t.Run(test.key, func(t *testing.T) {
+			path := restoreReviewSnapshot(t, "[]")
+			conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Model(&model.Setting{}).Where("key = ?", test.key).Update("value", test.value).Error; err != nil {
+				t.Fatal(err)
+			}
+			sqlDB, err := conn.DB()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sqlDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := RehearseDB(context.Background(), path); err == nil {
+				t.Fatal("rehearsal accepted malformed JSON setting")
+			}
+		})
+	}
+}
+
+func TestRestorePreflightBoundsSettingsBeforeLoadingValues(t *testing.T) {
+	path := restoreReviewSnapshot(t, "[]")
+	conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := strings.Repeat("x", int(MaxRestoreSettingValueBytes+1))
+	if err := conn.Create(&model.Setting{Key: "futureExtensionSetting", Value: value}).Error; err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RehearseDB(context.Background(), path); err == nil || !strings.Contains(err.Error(), "setting exceeds") {
+		t.Fatalf("rehearsal should reject an oversized setting before loading it, got %v", err)
+	}
+}
+
+func TestRestorePreflightBoundsJSONColumnsBeforeLoadingValues(t *testing.T) {
+	path := restoreReviewSnapshot(t, "[]")
+	conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := json.RawMessage(`{"payload":"` + strings.Repeat("x", int(MaxRestoreJSONColumnBytes+1)) + `"}`)
+	if err := conn.Create(&model.Changes{Actor: "restore-test", Key: "payload", Action: "test", Obj: value}).Error; err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RehearseDB(context.Background(), path); err == nil || !strings.Contains(err.Error(), "changes.obj exceeds") {
+		t.Fatalf("rehearsal should reject an oversized JSON column before loading it, got %v", err)
+	}
+}
+
+func TestRestoreAcceptsExpectedPersistedJSONShapes(t *testing.T) {
+	path := restoreReviewSnapshot(t, "[]")
+	conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []any{
+		&model.Tls{Name: "restore-valid-tls", Server: json.RawMessage(`{"enabled":true}`), Client: json.RawMessage(`{"enabled":true}`)},
+		&model.Inbound{Type: "vless", Tag: "restore-valid-inbound", Addrs: json.RawMessage(`[{"server":"edge.example","server_port":443}]`), OutJson: json.RawMessage(`{"type":"direct"}`), Options: json.RawMessage(`{"listen_port":443}`)},
+		&model.Outbound{Type: "direct", Tag: "restore-valid-outbound", Options: json.RawMessage(`{"domain_strategy":"ipv4_only"}`)},
+		&model.Service{Type: "v2ray", Tag: "restore-valid-service", Options: json.RawMessage(`{"listen_port":10000}`)},
+		&model.Endpoint{Type: "wireguard", Tag: "restore-valid-endpoint", Options: json.RawMessage(`{"listen_port":20000}`), Ext: json.RawMessage(`{"reserved":[1,2,3]}`)},
+		&model.Client{
+			Name:     "restore-valid-client",
+			Config:   json.RawMessage(`{"vless":{"uuid":"00000000-0000-4000-8000-000000000001"}}`),
+			Inbounds: json.RawMessage(`[1,2]`),
+			Links:    json.RawMessage(`[{"type":"local","remark":"restore-valid-inbound","uri":"vless://example"}]`),
+			History:  json.RawMessage(`[{"dateTime":1,"domain":"example.com","futureField":{"retained":true}}]`),
+		},
+		&model.Changes{Actor: "admin", Key: "inbound", Action: "update", Obj: json.RawMessage(`{"tag":"restore-valid-inbound"}`)},
+	}
+	for _, row := range rows {
+		if err := conn.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for key, value := range map[string]string{
+		"remoteBackupConfig": `{"enabled":false,"intervalMinutes":1440,"retention":7}`,
+		"remoteBackupState":  `{"lastStartedAt":"2026-12-01T00:00:00Z"}`,
+		"outboundFailover":   `[{"tag":"failover","members":["one","two"],"enabled":true}]`,
+		"subJsonExt":         `{"route":{"rules":[]}}`,
+	} {
+		if err := conn.Model(&model.Setting{}).Where("key = ?", key).Update("value", value).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RehearseDB(context.Background(), path); err != nil {
+		t.Fatalf("valid persisted JSON was rejected: %v", err)
+	}
+}
+
+func stringPointer(value string) *string {
+	return &value
 }
 
 func TestRestoreReviewRehearsalDoesNotSanitizeTLS(t *testing.T) {

@@ -1,12 +1,12 @@
 package api
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"sync"
 	"time"
 
 	"github.com/CatMsg/NovaPanel/logger"
+	"github.com/CatMsg/NovaPanel/security"
 	"github.com/CatMsg/NovaPanel/util/common"
 
 	"github.com/gin-gonic/gin"
@@ -20,12 +20,16 @@ type TokenInMemory struct {
 
 type APIv2Handler struct {
 	ApiService
-	tokensMu sync.Mutex
-	tokens   []TokenInMemory
+	tokensMu        sync.Mutex
+	tokens          []TokenInMemory
+	tokenEpoch      uint64
+	checkTokenEpoch bool
 }
 
+const apiV2UsernameContextKey = "novapanel_api_v2_username"
+
 func NewAPIv2Handler(g *gin.RouterGroup) *APIv2Handler {
-	a := &APIv2Handler{}
+	a := &APIv2Handler{checkTokenEpoch: true}
 	a.ReloadTokens()
 	a.initRouter(g)
 	return a
@@ -33,20 +37,23 @@ func NewAPIv2Handler(g *gin.RouterGroup) *APIv2Handler {
 
 func (a *APIv2Handler) initRouter(g *gin.RouterGroup) {
 	g.Use(noStoreAPIResponses())
+	g.Use(apiRequestConcurrencyLimit())
 	g.Use(func(c *gin.Context) {
 		a.checkToken(c)
 	})
+	g.Use(apiRequestBodyLimit())
 	g.POST("/:postAction", a.postHandler)
 	g.GET("/:getAction", a.getHandler)
 }
 
 func (a *APIv2Handler) postHandler(c *gin.Context) {
-	username := a.findUsername(c)
+	username, _ := c.Get(apiV2UsernameContextKey)
+	loginUser, _ := username.(string)
 	action := c.Param("postAction")
 
 	switch action {
 	case "save":
-		a.ApiService.Save(c, username)
+		a.ApiService.Save(c, loginUser)
 	case "preflight":
 		a.ApiService.PreflightSave(c)
 	case "restartApp":
@@ -56,9 +63,9 @@ func (a *APIv2Handler) postHandler(c *gin.Context) {
 	case "fleet-inbound-preflight":
 		a.ApiService.PreflightFleetInboundCreate(c)
 	case "fleet-inbound-create":
-		a.ApiService.CreateLocalFleetInbound(c, username)
+		a.ApiService.CreateLocalFleetInbound(c, loginUser)
 	case "fleet-inbound-delete":
-		a.ApiService.DeleteLocalFleetInbound(c, username)
+		a.ApiService.DeleteLocalFleetInbound(c, loginUser)
 	case "alertSave":
 		a.ApiService.SaveAlertSettings(c)
 	case "alertTest":
@@ -159,6 +166,17 @@ func (a *APIv2Handler) getHandler(c *gin.Context) {
 
 func (a *APIv2Handler) findUsername(c *gin.Context) string {
 	token := c.Request.Header.Get("Token")
+	username := a.cachedUsername(token)
+	if username == "" || !a.checkTokenEpoch {
+		return username
+	}
+	if !a.refreshTokensForCurrentEpoch() {
+		return ""
+	}
+	return a.cachedUsername(token)
+}
+
+func (a *APIv2Handler) cachedUsername(token string) string {
 	a.tokensMu.Lock()
 	defer a.tokensMu.Unlock()
 	for index := 0; index < len(a.tokens); {
@@ -176,7 +194,7 @@ func (a *APIv2Handler) findUsername(c *gin.Context) string {
 }
 
 func apiTokenMatches(stored, candidate string) bool {
-	return subtle.ConstantTimeCompare([]byte(stored), []byte(candidate)) == 1
+	return security.VerifyAPIToken(stored, candidate)
 }
 
 func tokenExpired(expiry, now int64) bool {
@@ -186,6 +204,7 @@ func tokenExpired(expiry, now int64) bool {
 func (a *APIv2Handler) checkToken(c *gin.Context) {
 	username := a.findUsername(c)
 	if username != "" {
+		c.Set(apiV2UsernameContextKey, username)
 		c.Next()
 		return
 	}
@@ -194,7 +213,15 @@ func (a *APIv2Handler) checkToken(c *gin.Context) {
 }
 
 func (a *APIv2Handler) ReloadTokens() {
-	a.reloadTokens(a.ApiService.LoadTokens)
+	tokens, epoch, err := a.ApiService.LoadTokenSnapshot()
+	if err != nil {
+		a.replaceTokenSnapshot(nil, 0)
+		logger.Error("unable to load tokens: ", err)
+		return
+	}
+	if !a.replaceTokenData(tokens, epoch) {
+		logger.Error("unable to parse loaded API tokens")
+	}
 }
 
 func (a *APIv2Handler) reloadTokens(load func() ([]byte, error)) {
@@ -214,8 +241,60 @@ func (a *APIv2Handler) reloadTokens(load func() ([]byte, error)) {
 	logger.Error("unable to load tokens: ", err)
 }
 
-func (a *APIv2Handler) replaceTokenCache(tokens []TokenInMemory) {
+func (a *APIv2Handler) refreshTokensForCurrentEpoch() bool {
+	epoch, err := a.ApiService.GetAuthSessionEpoch()
+	if err != nil {
+		a.replaceTokenSnapshot(nil, 0)
+		logger.Warning("unable to validate API token epoch: ", err)
+		return false
+	}
+
+	a.tokensMu.Lock()
+	cachedEpoch := a.tokenEpoch
+	a.tokensMu.Unlock()
+	if cachedEpoch == epoch {
+		return true
+	}
+
+	tokens, loadedEpoch, err := a.ApiService.LoadTokenSnapshot()
+	if err != nil {
+		a.replaceTokenSnapshot(nil, 0)
+		logger.Warning("unable to refresh API tokens: ", err)
+		return false
+	}
+	if loadedEpoch < epoch {
+		a.replaceTokenSnapshot(nil, 0)
+		logger.Warning("API token snapshot is older than the current authentication epoch")
+		return false
+	}
+	if !a.replaceTokenData(tokens, loadedEpoch) {
+		a.replaceTokenSnapshot(nil, 0)
+		logger.Warning("unable to parse refreshed API tokens")
+		return false
+	}
+	return true
+}
+
+func (a *APIv2Handler) replaceTokenData(data []byte, epoch uint64) bool {
+	var tokens []TokenInMemory
+	if err := json.Unmarshal(data, &tokens); err != nil {
+		a.replaceTokenSnapshot(nil, 0)
+		return false
+	}
 	a.tokensMu.Lock()
 	a.tokens = tokens
+	a.tokenEpoch = epoch
 	a.tokensMu.Unlock()
+	return true
+}
+
+func (a *APIv2Handler) replaceTokenSnapshot(tokens []TokenInMemory, epoch uint64) {
+	a.tokensMu.Lock()
+	a.tokens = tokens
+	a.tokenEpoch = epoch
+	a.tokensMu.Unlock()
+}
+
+func (a *APIv2Handler) replaceTokenCache(tokens []TokenInMemory) {
+	a.replaceTokenSnapshot(tokens, 0)
 }

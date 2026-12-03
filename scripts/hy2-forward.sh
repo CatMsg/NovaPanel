@@ -7,9 +7,12 @@ listen_port="${3:-}"
 ports_csv="${4:-}"
 protocols_csv="${5:-tcp,udp}"
 backend_override="${HY2_FORWARD_BACKEND:-auto}"
+keep_file=""
+expected_backend=""
+ufw_blocks_changed=0
 
 if [[ -z "${action}" ]]; then
-  echo "usage: $0 <apply|remove|purge|remove-chain> [tag_or_chain] [listen_port_or_family] [ports_csv] [protocols_csv]" >&2
+  echo "usage: $0 <apply|remove|purge|prune|remove-chain> [tag_or_chain] [listen_port_or_family] [ports_csv] [protocols_csv]" >&2
   exit 1
 fi
 
@@ -21,6 +24,26 @@ case "${action}" in
     fi
     ;;
   purge)
+    ;;
+  prune)
+    expected_backend="${tag}"
+    keep_file="${listen_port}"
+    case "${expected_backend}" in
+      ufw|iptables|nftables)
+        ;;
+      *)
+        echo "invalid firewall backend for prune: ${expected_backend}" >&2
+        exit 1
+        ;;
+    esac
+    if [[ ! -f "${keep_file}" || ! -r "${keep_file}" ]]; then
+      echo "managed-port keep list is missing or unreadable" >&2
+      exit 1
+    fi
+    if ! awk 'length($0) != 18 || $0 !~ /^NPHY2_[a-f0-9]+$/ { exit 1 }' "${keep_file}"; then
+      echo "managed-port keep list contains an invalid chain" >&2
+      exit 1
+    fi
     ;;
   remove-chain)
     if [[ ! "${tag}" =~ ^NPHY2_[a-f0-9]{12}$ ]]; then
@@ -89,7 +112,7 @@ begin_marker="# NOVAPANEL HY2 BEGIN"
 end_marker="# NOVAPANEL HY2 END"
 if [[ "${action}" == "remove-chain" ]]; then
   chain="${tag}"
-elif [[ "${action}" != "purge" ]]; then
+elif [[ "${action}" != "purge" && "${action}" != "prune" ]]; then
   chain="NPHY2_$(printf '%s' "${tag}" | sha256sum | awk '{print substr($1, 1, 12)}')"
   begin_marker="# NOVAPANEL HY2 BEGIN ${chain}"
   end_marker="# NOVAPANEL HY2 END ${chain}"
@@ -99,18 +122,33 @@ has_cmd() {
   command -v "$1" >/dev/null 2>&1
 }
 
+chain_is_kept() {
+  local candidate="$1"
+  grep -Fqx -- "${candidate}" "${keep_file}"
+}
+
+is_managed_chain() {
+  [[ "$1" =~ ^NPHY2_[a-f0-9]{12}$ ]]
+}
+
 normalize_ports() {
   local raw="${1:-}"
-  local part trimmed start end
+  local part trimmed start end more
   local pairs=""
 
-  IFS=',' read -r -a parts <<< "${raw}"
-  for part in "${parts[@]}"; do
+  while :; do
+    if [[ "${raw}" == *,* ]]; then
+      part="${raw%%,*}"
+      raw="${raw#*,}"
+      more=1
+    else
+      part="${raw}"
+      more=0
+    fi
     trimmed="$(printf '%s' "${part}" | tr -d '[:space:]')"
     if [[ -z "${trimmed}" ]]; then
-      continue
-    fi
-    if [[ "${trimmed}" =~ ^([0-9]+)[-:]([0-9]+)$ ]]; then
+      :
+    elif [[ "${trimmed}" =~ ^([0-9]+)[-:]([0-9]+)$ ]]; then
       start="${BASH_REMATCH[1]}"
       end="${BASH_REMATCH[2]}"
       if [[ "${start}" -lt 1 || "${end}" -gt 65535 || "${start}" -gt "${end}" ]]; then
@@ -118,18 +156,17 @@ normalize_ports() {
         return 1
       fi
       pairs="${pairs}${start} ${end}"$'\n'
-      continue
-    fi
-    if [[ "${trimmed}" =~ ^[0-9]+$ ]]; then
+    elif [[ "${trimmed}" =~ ^[0-9]+$ ]]; then
       if [[ "${trimmed}" -lt 1 || "${trimmed}" -gt 65535 ]]; then
         echo "invalid server_ports token: ${trimmed}" >&2
         return 1
       fi
       pairs="${pairs}${trimmed} ${trimmed}"$'\n'
-      continue
+    else
+      echo "invalid server_ports token: ${trimmed}" >&2
+      return 1
     fi
-    echo "invalid server_ports token: ${trimmed}" >&2
-    return 1
+    [[ "${more}" -eq 1 ]] || break
   done
   printf '%s' "${pairs}" | sort -n -k1,1 -k2,2 | awk '
     function emit() {
@@ -223,11 +260,79 @@ delete_direct_redirects() {
 
   while read -r protocol port target_port; do
     if [[ -n "${protocol}" && -n "${port}" && -n "${target_port}" ]]; then
-      while "${bin}" -t nat -C PREROUTING -p "${protocol}" --dport "${port}" -j REDIRECT --to-ports "${target_port}" >/dev/null 2>&1; do
-        "${bin}" -t nat -D PREROUTING -p "${protocol}" --dport "${port}" -j REDIRECT --to-ports "${target_port}" || true
-      done
+      delete_iptables_matches "${bin}" PREROUTING -p "${protocol}" --dport "${port}" -j REDIRECT --to-ports "${target_port}"
     fi
   done <<< "${redirects}"
+}
+
+delete_iptables_matches() {
+  local bin="$1"
+  shift
+  local attempts=0
+  local status output
+
+  if ! has_cmd "${bin}"; then
+    return 0
+  fi
+
+  while :; do
+    if output="$("${bin}" -t nat -C "$@" 2>&1)"; then
+      attempts=$((attempts + 1))
+      if [[ "${attempts}" -gt 256 ]]; then
+        echo "too many matching firewall rules while removing: ${bin} $*" >&2
+        return 1
+      fi
+      if output="$("${bin}" -t nat -D "$@" 2>&1)"; then
+        continue
+      else
+        status=$?
+        echo "failed to remove firewall rule (exit ${status}): ${bin} $* ${output}" >&2
+        return 1
+      fi
+    else
+      status=$?
+      if [[ "${status}" -eq 1 ]]; then
+        return 0
+      fi
+      echo "failed to inspect firewall rule (exit ${status}): ${bin} $* ${output}" >&2
+      return 1
+    fi
+  done
+}
+
+clear_iptables_chain() {
+  local bin="$1"
+  local chain_name="$2"
+  local status output
+
+  if ! has_cmd "${bin}"; then
+    return 0
+  fi
+
+  if output="$("${bin}" -t nat -S "${chain_name}" 2>&1)"; then
+    :
+  else
+    status=$?
+    if [[ "${status}" -eq 1 ]]; then
+      return 0
+    fi
+    echo "failed to inspect firewall chain (exit ${status}): ${bin} ${chain_name} ${output}" >&2
+    return 1
+  fi
+  if output="$("${bin}" -t nat -F "${chain_name}" 2>&1)"; then
+    :
+  else
+    status=$?
+    echo "failed to flush firewall chain (exit ${status}): ${bin} ${chain_name} ${output}" >&2
+    return 1
+  fi
+  if output="$("${bin}" -t nat -X "${chain_name}" 2>&1)"; then
+    :
+  else
+    status=$?
+    echo "failed to delete firewall chain (exit ${status}): ${bin} ${chain_name} ${output}" >&2
+    return 1
+  fi
 }
 
 collect_ufw_block_redirects() {
@@ -284,9 +389,7 @@ remove_port_live_redirects() {
   while IFS= read -r port; do
     if [[ -n "${port}" && -n "${listen_port}" && "${listen_port}" =~ ^[0-9]+$ ]]; then
       for protocol in "${protocols[@]}"; do
-        while "${bin}" -t nat -C PREROUTING -p "${protocol}" --dport "${port}" -j REDIRECT --to-ports "${listen_port}" >/dev/null 2>&1; do
-          "${bin}" -t nat -D PREROUTING -p "${protocol}" --dport "${port}" -j REDIRECT --to-ports "${listen_port}" || true
-        done
+        delete_iptables_matches "${bin}" PREROUTING -p "${protocol}" --dport "${port}" -j REDIRECT --to-ports "${listen_port}"
       done
     fi
   done <<< "${normalized_ports}"
@@ -377,13 +480,62 @@ rewrite_ufw_file() {
   fi
 }
 
+read_ufw_state() {
+  local output
+  local state
+  local status
+
+  if output="$(ufw status 2>&1)"; then
+    state="$(printf '%s\n' "${output}" | awk '
+      {
+        line = tolower($0)
+        sub(/^[[:space:]]+/, "", line)
+        sub(/[[:space:]]+$/, "", line)
+        if (line == "status: active") { print "active"; exit }
+        if (line == "status: inactive") { print "inactive"; exit }
+      }
+    ')"
+    case "${state}" in
+      active|inactive)
+        printf '%s' "${state}"
+        return 0
+        ;;
+      *)
+        echo "failed to determine UFW status: ${output}" >&2
+        return 1
+        ;;
+    esac
+  else
+    status=$?
+    echo "failed to inspect UFW status (exit ${status}): ${output}" >&2
+    return 1
+  fi
+}
+
 reload_ufw() {
-  if has_cmd ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    ufw reload >/dev/null
-    if has_cmd fail2ban-client && fail2ban-client status novapanel >/dev/null 2>&1; then
-      fail2ban-client reload --restart --if-exists novapanel >/dev/null 2>&1 || \
-        fail2ban-client reload novapanel >/dev/null 2>&1 || true
-    fi
+  local state
+  local status
+  local output
+
+  if ! has_cmd ufw; then
+    return 0
+  fi
+  if ! state="$(read_ufw_state)"; then
+    return 1
+  fi
+  if [[ "${state}" != "active" ]]; then
+    return 0
+  fi
+  if output="$(ufw reload 2>&1)"; then
+    :
+  else
+    status=$?
+    echo "failed to reload active UFW (exit ${status}): ${output}" >&2
+    return 1
+  fi
+  if has_cmd fail2ban-client && fail2ban-client status novapanel >/dev/null 2>&1; then
+    fail2ban-client reload --restart --if-exists novapanel >/dev/null 2>&1 || \
+      fail2ban-client reload novapanel >/dev/null 2>&1 || true
   fi
 }
 
@@ -414,6 +566,7 @@ remove_ufw_allow_rules() {
   local removed_from_files=0
   local rule_number
   local status
+  local status_code
 
   if ! has_cmd ufw; then
     return 0
@@ -450,7 +603,13 @@ remove_ufw_allow_rules() {
   fi
 
   while :; do
-    status="$(ufw status numbered 2>/dev/null || true)"
+    if status="$(ufw status numbered 2>&1)"; then
+      :
+    else
+      status_code=$?
+      echo "failed to inspect UFW rules (exit ${status_code}): ${status}" >&2
+      return 1
+    fi
     rule_number="$(
       printf '%s\n' "${status}" | awk -v marker="${marker}" '
         index($0, marker) {
@@ -466,7 +625,10 @@ remove_ufw_allow_rules() {
       '
     )"
     [[ -n "${rule_number}" ]] || break
-    ufw --force delete "${rule_number}" >/dev/null 2>&1 || break
+    if ! ufw --force delete "${rule_number}" >/dev/null 2>&1; then
+      echo "failed to delete managed UFW rule ${rule_number} (${marker})" >&2
+      return 1
+    fi
   done
 }
 
@@ -478,6 +640,7 @@ purge_ufw_allow_rules() {
   local removed_from_files=0
   local rule_number
   local status
+  local status_code
 
   if ! has_cmd ufw; then
     return 0
@@ -515,7 +678,13 @@ purge_ufw_allow_rules() {
   fi
 
   while :; do
-    status="$(ufw status numbered 2>/dev/null || true)"
+    if status="$(ufw status numbered 2>&1)"; then
+      :
+    else
+      status_code=$?
+      echo "failed to inspect UFW rules (exit ${status_code}): ${status}" >&2
+      return 1
+    fi
     rule_number="$(
       printf '%s\n' "${status}" | awk -v marker="${marker_prefix}" '
         index($0, marker) {
@@ -529,7 +698,10 @@ purge_ufw_allow_rules() {
       '
     )"
     [[ -n "${rule_number}" ]] || break
-    ufw --force delete "${rule_number}" >/dev/null 2>&1 || break
+    if ! ufw --force delete "${rule_number}" >/dev/null 2>&1; then
+      echo "failed to delete managed UFW rule ${rule_number} (${marker_prefix}...)" >&2
+      return 1
+    fi
   done
 }
 
@@ -544,36 +716,80 @@ remove_iptables() {
   remove_port_live_redirects "${bin}" "${normalized_ports}"
 
   for protocol in "${protocols[@]}"; do
-    while "${bin}" -t nat -C PREROUTING -p "${protocol}" -j "${chain}" >/dev/null 2>&1; do
-      "${bin}" -t nat -D PREROUTING -p "${protocol}" -j "${chain}" || true
-    done
+    delete_iptables_matches "${bin}" PREROUTING -p "${protocol}" -j "${chain}"
   done
 
-  "${bin}" -t nat -F "${chain}" 2>/dev/null || true
-  "${bin}" -t nat -X "${chain}" 2>/dev/null || true
+  clear_iptables_chain "${bin}" "${chain}"
 }
 
 purge_iptables_bin() {
   local bin="$1"
   local chain_name
+  local list_output
+  local status
   local all_protocols=(tcp udp)
 
   if ! has_cmd "${bin}"; then
     return 0
   fi
 
+  if list_output="$("${bin}" -t nat -S 2>&1)"; then
+    :
+  else
+    status=$?
+    local list_output_lower
+    list_output_lower="$(printf '%s' "${list_output}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "${list_output_lower}" == *"table 'nat' does not exist"* || \
+          "${list_output_lower}" == *"table \`nat' does not exist"* || \
+          "${list_output_lower}" == *"table does not exist"* ]]; then
+      return 0
+    fi
+    echo "failed to inspect managed ${bin} chains before purge (exit ${status}): ${list_output}" >&2
+    return 1
+  fi
+
   while IFS= read -r chain_name; do
     [[ "${chain_name}" == NPHY2_* ]] || continue
     for protocol in "${all_protocols[@]}"; do
-      while "${bin}" -t nat -C PREROUTING -p "${protocol}" -j "${chain_name}" >/dev/null 2>&1; do
-        "${bin}" -t nat -D PREROUTING -p "${protocol}" -j "${chain_name}" || true
-      done
+      delete_iptables_matches "${bin}" PREROUTING -p "${protocol}" -j "${chain_name}"
     done
-    "${bin}" -t nat -F "${chain_name}" 2>/dev/null || true
-    "${bin}" -t nat -X "${chain_name}" 2>/dev/null || true
-  done < <(
-    "${bin}" -t nat -S 2>/dev/null | awk '/^:NPHY2_/ {sub(/^:/, "", $1); print $1} /^-A PREROUTING .* -j NPHY2_/ {print $NF}' | sort -u
-  )
+    clear_iptables_chain "${bin}" "${chain_name}"
+  done < <(printf '%s\n' "${list_output}" | awk '/^:NPHY2_/ {sub(/^:/, "", $1); print $1} /^-A PREROUTING .* -j NPHY2_/ {print $NF}' | sort -u)
+}
+
+prune_iptables_bin() {
+  local bin="$1"
+  local chain_name
+  local list_output
+  local status
+  local list_output_lower
+
+  if ! has_cmd "${bin}"; then
+    return 0
+  fi
+  if list_output="$(${bin} -t nat -S 2>&1)"; then
+    :
+  else
+    status=$?
+    list_output_lower="$(printf '%s' "${list_output}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "${list_output_lower}" == *"table 'nat' does not exist"* || \
+          "${list_output_lower}" == *"table \`nat' does not exist"* || \
+          "${list_output_lower}" == *"table does not exist"* ]]; then
+      return 0
+    fi
+    echo "failed to inspect managed ${bin} chains before prune (exit ${status}): ${list_output}" >&2
+    return 1
+  fi
+
+  while IFS= read -r chain_name; do
+    is_managed_chain "${chain_name}" || continue
+    if chain_is_kept "${chain_name}"; then
+      continue
+    fi
+    delete_iptables_matches "${bin}" PREROUTING -p tcp -j "${chain_name}"
+    delete_iptables_matches "${bin}" PREROUTING -p udp -j "${chain_name}"
+    clear_iptables_chain "${bin}" "${chain_name}"
+  done < <(printf '%s\n' "${list_output}" | awk '/^:NPHY2_/ {sub(/^:/, "", $1); print $1} /^-A PREROUTING .* -j NPHY2_/ {print $NF}' | sort -u)
 }
 
 remove_iptables_chain() {
@@ -584,12 +800,9 @@ remove_iptables_chain() {
     return 0
   fi
   for protocol in tcp udp; do
-    while "${bin}" -t nat -C PREROUTING -p "${protocol}" -j "${chain}" >/dev/null 2>&1; do
-      "${bin}" -t nat -D PREROUTING -p "${protocol}" -j "${chain}" || true
-    done
+    delete_iptables_matches "${bin}" PREROUTING -p "${protocol}" -j "${chain}"
   done
-  "${bin}" -t nat -F "${chain}" 2>/dev/null || true
-  "${bin}" -t nat -X "${chain}" 2>/dev/null || true
+  clear_iptables_chain "${bin}" "${chain}"
 }
 
 apply_iptables() {
@@ -598,23 +811,40 @@ apply_iptables() {
   local port
   local protocol
   local cleanup_protocols=(tcp udp)
+  local status
+  local output
 
   if ! has_cmd "${bin}"; then
     return 0
   fi
-
-  "${bin}" -t nat -N "${chain}" 2>/dev/null || true
-  "${bin}" -t nat -F "${chain}" 2>/dev/null || true
 
   if [[ -z "${normalized_ports}" ]]; then
     remove_iptables "${bin}"
     return 0
   fi
 
+  if output="$("${bin}" -t nat -N "${chain}" 2>&1)"; then
+    :
+  else
+    status=$?
+    # -N returns an error when the owned chain already exists; distinguish
+    # that expected case from permission, table, and backend failures.
+    if ! "${bin}" -t nat -S "${chain}" >/dev/null 2>&1; then
+      echo "failed to create managed firewall chain (exit ${status}): ${bin} ${chain} ${output}" >&2
+      return 1
+    fi
+  fi
+
+  if output="$("${bin}" -t nat -F "${chain}" 2>&1)"; then
+    :
+  else
+    status=$?
+    echo "failed to flush managed firewall chain (exit ${status}): ${bin} ${chain} ${output}" >&2
+    return 1
+  fi
+
   for protocol in "${cleanup_protocols[@]}"; do
-    while "${bin}" -t nat -C PREROUTING -p "${protocol}" -j "${chain}" >/dev/null 2>&1; do
-      "${bin}" -t nat -D PREROUTING -p "${protocol}" -j "${chain}" || true
-    done
+    delete_iptables_matches "${bin}" PREROUTING -p "${protocol}" -j "${chain}"
   done
 
   for protocol in "${protocols[@]}"; do
@@ -634,26 +864,95 @@ apply_iptables() {
 
 remove_nftables_family() {
   local family="$1"
+  local status
+  local list_output
+  local output
 
   if ! has_cmd nft; then
     return 0
   fi
 
-  nft delete chain "${family}" nat "${chain}" 2>/dev/null || true
+  if list_output="$(LC_ALL=C nft -a list table "${family}" nat 2>&1)"; then
+    :
+  else
+    status=$?
+    if [[ "${status}" -eq 1 && "${list_output}" == *"No such file or directory"* ]]; then
+      return 0
+    fi
+    echo "failed to inspect nftables ${family} nat table (exit ${status}): ${list_output}" >&2
+    return 1
+  fi
+
+  if ! printf '%s\n' "${list_output}" | awk -v chain="${chain}" '$1 == "chain" && $2 == chain { found = 1 } END { exit !found }'; then
+    return 0
+  fi
+  if output="$(nft delete chain "${family}" nat "${chain}" 2>&1)"; then
+    return 0
+  else
+    status=$?
+  fi
+  echo "failed to delete nftables ${family} nat chain ${chain} (exit ${status}): ${output}" >&2
+  return 1
 }
 
 purge_nftables_family() {
   local family="$1"
   local chain_name
+  local status list_output
 
   if ! has_cmd nft; then
     return 0
   fi
 
+  if list_output="$(LC_ALL=C nft -a list table "${family}" nat 2>&1)"; then
+    :
+  else
+    status=$?
+    if [[ "${status}" -eq 1 && "${list_output}" == *"No such file or directory"* ]]; then
+      return 0
+    fi
+    echo "failed to inspect nftables ${family} nat table (exit ${status}): ${list_output}" >&2
+    return 1
+  fi
+
   while IFS= read -r chain_name; do
     [[ -n "${chain_name}" ]] || continue
-    nft delete chain "${family}" nat "${chain_name}" 2>/dev/null || true
-  done < <(nft -a list table "${family}" nat 2>/dev/null | awk '/^chain NPHY2_/ {print $2}')
+    if ! nft delete chain "${family}" nat "${chain_name}"; then
+      echo "failed to delete NovaPanel nftables chain ${family} nat ${chain_name}" >&2
+      return 1
+    fi
+  done < <(printf '%s\n' "${list_output}" | awk '/^chain NPHY2_/ {print $2}')
+}
+
+prune_nftables_family() {
+  local family="$1"
+  local chain_name
+  local status list_output
+
+  if ! has_cmd nft; then
+    return 0
+  fi
+  if list_output="$(LC_ALL=C nft -a list table "${family}" nat 2>&1)"; then
+    :
+  else
+    status=$?
+    if [[ "${status}" -eq 1 && "${list_output}" == *"No such file or directory"* ]]; then
+      return 0
+    fi
+    echo "failed to inspect nftables ${family} nat table before prune (exit ${status}): ${list_output}" >&2
+    return 1
+  fi
+
+  while IFS= read -r chain_name; do
+    is_managed_chain "${chain_name}" || continue
+    if chain_is_kept "${chain_name}"; then
+      continue
+    fi
+    if ! nft delete chain "${family}" nat "${chain_name}"; then
+      echo "failed to delete stale NovaPanel nftables chain ${family} nat ${chain_name}" >&2
+      return 1
+    fi
+  done < <(printf '%s\n' "${list_output}" | awk '$1 == "chain" && $2 ~ /^NPHY2_[a-f0-9]+$/ && length($2) == 18 {print $2}')
 }
 
 apply_nftables_family() {
@@ -662,16 +961,44 @@ apply_nftables_family() {
   local port
   local nft_port
   local protocol
+  local status
+  local list_output
+  local output
 
   if ! has_cmd nft; then
     return 0
   fi
 
-  nft add table "${family}" nat 2>/dev/null || true
-  nft delete chain "${family}" nat "${chain}" 2>/dev/null || true
-
   if [[ -z "${normalized_ports}" ]]; then
+    remove_nftables_family "${family}"
     return 0
+  fi
+
+  if list_output="$(LC_ALL=C nft -a list table "${family}" nat 2>&1)"; then
+    :
+  else
+    status=$?
+    if [[ "${status}" -ne 1 || "${list_output}" != *"No such file or directory"* ]]; then
+      echo "failed to inspect nftables ${family} nat table (exit ${status}): ${list_output}" >&2
+      return 1
+    fi
+    if output="$(nft add table "${family}" nat 2>&1)"; then
+      list_output="table ${family} nat {\n}"
+    else
+      status=$?
+      echo "failed to create nftables ${family} nat table (exit ${status}): ${output}" >&2
+      return 1
+    fi
+  fi
+
+  if printf '%s\n' "${list_output}" | awk -v chain="${chain}" '$1 == "chain" && $2 == chain { found = 1 } END { exit !found }'; then
+    if output="$(nft delete chain "${family}" nat "${chain}" 2>&1)"; then
+      :
+    else
+      status=$?
+      echo "failed to replace nftables ${family} nat chain ${chain} (exit ${status}): ${output}" >&2
+      return 1
+    fi
   fi
 
   nft add chain "${family}" nat "${chain}" '{ type nat hook prerouting priority -100; policy accept; }'
@@ -736,7 +1063,97 @@ purge_ufw() {
   reload_ufw
 }
 
+prune_ufw_allow_rules() {
+  local rule_number
+  local status
+  local status_code
+  local marker="NovaPanel NPHY2_"
+
+  if ! has_cmd ufw; then
+    return 0
+  fi
+  while :; do
+    if status="$(ufw status numbered 2>&1)"; then
+      :
+    else
+      status_code=$?
+      echo "failed to inspect UFW rules before prune (exit ${status_code}): ${status}" >&2
+      return 1
+    fi
+    rule_number="$(printf '%s\n' "${status}" | awk -v keep_file="${keep_file}" -v marker="${marker}" '
+      BEGIN {
+        while ((getline chain < keep_file) > 0) keep[chain] = 1
+        close(keep_file)
+      }
+      index($0, marker) {
+        marker_at = index($0, marker)
+        chain = substr($0, marker_at + length("NovaPanel "))
+        sub(/[^A-Za-z0-9_].*$/, "", chain)
+        if (chain !~ /^NPHY2_[a-f0-9]+$/ || length(chain) != 18 || keep[chain]) next
+        line = $0
+        sub(/^[^[]*\[/, "", line)
+        sub(/\].*$/, "", line)
+        gsub(/[[:space:]]/, "", line)
+        if (line ~ /^[0-9]+$/) found = line
+      }
+      END { print found }
+    ')"
+    [[ -n "${rule_number}" ]] || break
+    if ! ufw --force delete "${rule_number}" >/dev/null 2>&1; then
+      echo "failed to delete stale NovaPanel UFW rule ${rule_number}" >&2
+      return 1
+    fi
+  done
+}
+
+prune_ufw_blocks_file() {
+  local file="$1"
+  local tmp
+
+  [[ -f "${file}" ]] || return 0
+  tmp="$(mktemp)"
+  awk -v keep_file="${keep_file}" '
+    BEGIN {
+      while ((getline chain < keep_file) > 0) keep[chain] = 1
+      close(keep_file)
+      skipping = 0
+    }
+    /^# NOVAPANEL HY2 BEGIN / {
+      chain = $5
+      skipping = (chain ~ /^NPHY2_[a-f0-9]+$/ && length(chain) == 18 && !keep[chain])
+      if (!skipping) print
+      next
+    }
+    /^# NOVAPANEL HY2 END / {
+      if (!skipping) print
+      skipping = 0
+      next
+    }
+    !skipping { print }
+  ' "${file}" > "${tmp}"
+
+  if ! cmp -s "${file}" "${tmp}"; then
+    chmod --reference="${file}" "${tmp}"
+    chown --reference="${file}" "${tmp}"
+    mv "${tmp}" "${file}"
+    ufw_blocks_changed=1
+  else
+    rm -f "${tmp}"
+  fi
+}
+
+prune_ufw() {
+  prune_ufw_allow_rules
+  prune_ufw_blocks_file "/etc/ufw/before.rules"
+  prune_ufw_blocks_file "/etc/ufw/before6.rules"
+  if [[ "${ufw_blocks_changed}" -eq 1 ]]; then
+    reload_ufw
+  fi
+}
+
 select_backend() {
+  local ufw_state
+
   case "${backend_override}" in
     iptables|nftables|ufw)
       printf '%s' "${backend_override}"
@@ -744,9 +1161,14 @@ select_backend() {
       ;;
   esac
 
-  if has_cmd ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    printf '%s' "ufw"
-    return 0
+  if has_cmd ufw; then
+    if ! ufw_state="$(read_ufw_state)"; then
+      return 1
+    fi
+    if [[ "${ufw_state}" == "active" ]]; then
+      printf '%s' "ufw"
+      return 0
+    fi
   fi
 
   if has_cmd iptables || has_cmd ip6tables; then
@@ -768,6 +1190,42 @@ if [[ "${action}" == "purge" ]]; then
   purge_nftables_family ip6
   purge_iptables_bin iptables
   purge_iptables_bin ip6tables
+  exit 0
+fi
+
+if [[ "${action}" == "prune" ]]; then
+  backend="$(select_backend)"
+  if [[ "${backend}" != "${expected_backend}" ]]; then
+    echo "firewall backend changed during managed-port rebuild (expected ${expected_backend}, found ${backend})" >&2
+    exit 1
+  fi
+  case "${backend}" in
+    ufw)
+      purge_nftables_family ip
+      purge_nftables_family ip6
+      purge_iptables_bin iptables
+      purge_iptables_bin ip6tables
+      prune_ufw
+      ;;
+    iptables)
+      purge_ufw
+      purge_nftables_family ip
+      purge_nftables_family ip6
+      prune_iptables_bin iptables
+      prune_iptables_bin ip6tables
+      ;;
+    nftables)
+      purge_ufw
+      purge_iptables_bin iptables
+      purge_iptables_bin ip6tables
+      prune_nftables_family ip
+      prune_nftables_family ip6
+      ;;
+    *)
+      echo "no supported firewall backend found for managed-port prune" >&2
+      exit 1
+      ;;
+  esac
   exit 0
 fi
 

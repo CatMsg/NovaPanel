@@ -17,7 +17,8 @@ type Msg struct {
 }
 
 func getRemoteIPWithTrustedProxies(c *gin.Context, trustedProxyList string) string {
-	return resolveRemoteIP(c.Request.RemoteAddr, c.GetHeader("X-Forwarded-For"), trustedProxyList)
+	forwardedFor := strings.Join(c.Request.Header.Values("X-Forwarded-For"), ",")
+	return resolveRemoteIP(c.Request.RemoteAddr, forwardedFor, trustedProxyList)
 }
 
 func resolveRemoteIP(remoteAddr, forwardedFor, trustedProxyList string) string {
@@ -31,9 +32,9 @@ func resolveRemoteIP(remoteAddr, forwardedFor, trustedProxyList string) string {
 	}
 
 	forwarded := strings.Split(forwardedFor, ",")
-	hops := make([]net.IP, 0, len(forwarded)+1)
-	for _, raw := range forwarded {
-		value := strings.TrimSpace(raw)
+	closestTrustedHop := peer
+	for i := len(forwarded) - 1; i >= 0; i-- {
+		value := strings.TrimSpace(forwarded[i])
 		if value == "" {
 			return peer.String()
 		}
@@ -41,15 +42,12 @@ func resolveRemoteIP(remoteAddr, forwardedFor, trustedProxyList string) string {
 		if ip == nil {
 			return peer.String()
 		}
-		hops = append(hops, ip)
-	}
-	hops = append(hops, peer)
-	for i := len(hops) - 1; i >= 0; i-- {
-		if !networkListContains(trusted, hops[i]) {
-			return hops[i].String()
+		if !networkListContains(trusted, ip) {
+			return ip.String()
 		}
+		closestTrustedHop = ip
 	}
-	return hops[0].String()
+	return closestTrustedHop.String()
 }
 
 func parseRemoteAddress(value string) net.IP {

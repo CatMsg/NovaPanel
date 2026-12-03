@@ -22,4 +22,10 @@ func TestSecurityHeadersDisallowFraming(t *testing.T) {
 	if response.Header().Get("Content-Security-Policy") != "frame-ancestors 'none'" {
 		t.Fatalf("Content-Security-Policy = %q, want frame-ancestors 'none'", response.Header().Get("Content-Security-Policy"))
 	}
+	if response.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", response.Header().Get("X-Content-Type-Options"))
+	}
+	if response.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("Referrer-Policy = %q, want no-referrer", response.Header().Get("Referrer-Policy"))
+	}
 }

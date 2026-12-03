@@ -359,6 +359,11 @@ func TestOfficialArchiveIntegrity(t *testing.T) {
 			t.Fatalf("baseline file pin does not match authenticated ZIP: %s", pin.path)
 		}
 	}
+	for _, pin := range ruleSetDiagnosticsPins {
+		if sha256Hex(files[pin.path]) != pin.baselineSHA {
+			t.Fatalf("rule-set diagnostics baseline pin does not match authenticated ZIP: %s", pin.path)
+		}
+	}
 	for _, name := range []string{"module-path", "module-version", "replacement", "module-sum", "go-mod-sum", "zip-sha"} {
 		t.Run(name, func(t *testing.T) {
 			altered, data := info, zipBytes
@@ -446,6 +451,14 @@ func TestPinnedRepositoryAndGitArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ruleSetPatchData, err := os.ReadFile(ruleSetPatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err = verifyAuditedPatchForFiles(expected, ruleSetPatchData, ruleSetPatchSHA, ruleSetDiagnosticsPins[:], ruleSetDiagnosticsPins[:], "rule-set diagnostics")
+	if err != nil {
+		t.Fatal(err)
+	}
 	testData, err := os.ReadFile(filepath.Join("third_party/sing-box", singBoxTest))
 	if err != nil {
 		t.Fatal(err)
@@ -464,7 +477,7 @@ func TestPinnedRepositoryAndGitArchive(t *testing.T) {
 	for path, data := range expected {
 		write(filepath.Join(root, "third_party/sing-box", filepath.FromSlash(path)), data)
 	}
-	for _, name := range []string{"go.mod", "go.sum", ".github/workflows/release.yml", masquePatch} {
+	for _, name := range []string{"go.mod", "go.sum", ".github/workflows/release.yml", masquePatch, ruleSetPatch} {
 		data, err := os.ReadFile(filepath.Join(repository, filepath.FromSlash(name)))
 		if err != nil {
 			t.Fatal(err)
@@ -516,9 +529,15 @@ func TestPinnedRepositoryAndGitArchive(t *testing.T) {
 		{"transport-source-tamper", "third_party/sing-box/transport/masque/server.go", "tampered\n", "source differs"},
 		{"protocol-reverted-to-official", "third_party/sing-box/protocol/masque/server.go", string(official["protocol/masque/server.go"]), "source differs"},
 		{"transport-reverted-to-official", "third_party/sing-box/transport/masque/server.go", string(official["transport/masque/server.go"]), "source differs"},
+		{"ruleset-router-source-tamper", "third_party/sing-box/adapter/router.go", "tampered\n", "source differs"},
+		{"ruleset-metadata-source-tamper", "third_party/sing-box/route/rule/rule_set.go", "tampered\n", "source differs"},
+		{"ruleset-local-source-tamper", "third_party/sing-box/route/rule/rule_set_local.go", "tampered\n", "source differs"},
+		{"ruleset-remote-source-tamper", "third_party/sing-box/route/rule/rule_set_remote.go", "tampered\n", "source differs"},
+		{"ruleset-router-reverted-to-official", "third_party/sing-box/adapter/router.go", string(official["adapter/router.go"]), "source differs"},
 		{"official-source-tamper", "third_party/sing-box/LICENSE", "tampered\n", "source differs"},
 		{"regression-tamper", "third_party/sing-box/" + singBoxTest, "tampered\n", "regression test SHA-256"},
 		{"patch-artifact-tamper", masquePatch, string(patchData) + "\n", "patch SHA-256"},
+		{"ruleset-patch-artifact-tamper", ruleSetPatch, string(ruleSetPatchData) + "\n", "rule-set diagnostics patch SHA-256"},
 		{"cronet-release-tamper", ".github/workflows/release.yml", "env: {}\n", "must match official pin"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -543,7 +562,15 @@ func TestPinnedRepositoryAndGitArchive(t *testing.T) {
 		}
 		write(path, expected[pin.path])
 	}
-	for _, name := range []string{masquePatch, "third_party/sing-box/LICENSE"} {
+	for _, pin := range ruleSetDiagnosticsPins {
+		path := filepath.Join(archiveSource, filepath.FromSlash(pin.path))
+		write(path, []byte("tampered\n"))
+		if err := verifySingBox(archiveSource); err == nil || !strings.Contains(err.Error(), "Git archive: source differs") {
+			t.Fatalf("archive accepted tampered rule-set diagnostic file %s: %v", pin.path, err)
+		}
+		write(path, expected[pin.path])
+	}
+	for _, name := range []string{masquePatch, ruleSetPatch, "third_party/sing-box/LICENSE"} {
 		// An existing ignored file is not Git-visible once removed from the index.
 		git("rm", "--cached", "--", name)
 		write(filepath.Join(root, ".git/info/exclude"), []byte("/"+name+"\n"))

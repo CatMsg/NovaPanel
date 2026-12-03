@@ -161,10 +161,17 @@ const Data = defineStore('Data', {
     async loadClients(id: number): Promise<Client> {
       const options = id > 0 ? {id: id} : {}
       const msg = await HttpUtils.get('api/clients', options)
-      if(msg.success) {
-        return <Client>msg.obj.clients[0]??{}
+      if (!msg.success) throw new Error(msg.msg || 'Failed to load client')
+      const clients = Array.isArray(msg.obj?.clients) ? msg.obj.clients : []
+      const client = clients.find((item: Client) => Number(item.id) === id)
+      if (!client) {
+        push.error({
+          title: i18n.global.t('failed'),
+          message: i18n.global.t('error.invalidData'),
+        })
+        throw new Error(`Client ${id} was not returned by the API`)
       }
-      return <Client>{}
+      return client
     },
     async preflightSave (object: string, action: string, data: any, initUsers?: number[]): Promise<any | null> {
       const postData = {

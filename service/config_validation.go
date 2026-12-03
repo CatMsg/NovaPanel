@@ -3,8 +3,11 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
+
+	"github.com/CatMsg/NovaPanel/core"
 )
 
 type configReference struct {
@@ -14,12 +17,48 @@ type configReference struct {
 }
 
 func validateRuntimeConfig(rawConfig []byte) error {
-	if corePtr != nil {
-		if err := corePtr.ValidateConfig(rawConfig); err != nil {
-			return fmt.Errorf("配置结构无效: %w", err)
-		}
+	if err := validateControlAPIServiceAccess(rawConfig); err != nil {
+		return err
+	}
+	if err := core.ValidateConfig(rawConfig); err != nil {
+		return fmt.Errorf("配置结构无效: %w", err)
 	}
 	return validateConfigReferences(rawConfig)
+}
+
+// validateControlAPIServiceAccess guards future/imported sing-box API service configs
+// against unauthenticated access and plaintext secrets on non-loopback listeners.
+func validateControlAPIServiceAccess(rawConfig []byte) error {
+	var config map[string]interface{}
+	if err := json.Unmarshal(rawConfig, &config); err != nil {
+		return err
+	}
+	for index, service := range objectList(config["services"]) {
+		if stringValue(service["type"]) != "api" {
+			continue
+		}
+		if strings.TrimSpace(stringValue(service["secret"])) == "" {
+			return fmt.Errorf("services[%d] sing-box API 服务必须设置 secret", index)
+		}
+		if isLoopbackAPIListen(service["listen"]) {
+			continue
+		}
+		tlsOptions, _ := service["tls"].(map[string]interface{})
+		tlsEnabled, _ := tlsOptions["enabled"].(bool)
+		if !tlsEnabled {
+			return fmt.Errorf("services[%d] 非回环 sing-box API 监听必须启用 TLS", index)
+		}
+	}
+	return nil
+}
+
+func isLoopbackAPIListen(value interface{}) bool {
+	listen := strings.TrimSpace(stringValue(value))
+	if strings.EqualFold(listen, "localhost") {
+		return true
+	}
+	address, err := netip.ParseAddr(listen)
+	return err == nil && address.IsLoopback()
 }
 
 func validateConfigReferences(rawConfig []byte) error {

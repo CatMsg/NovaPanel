@@ -27,8 +27,10 @@ var healthLocales = map[string]healthLocaleText{
 			"paused": "因 VPS 總流量硬保護暫停", "used": "已使用 %s%%", "rules_ok": "%s 條受管規則一致",
 			"issues": "發現 %s 個問題", "host_enabled": "已啟用面板 Host 白名單", "host_loopback": "未設定面板網域；監聽僅限本機", "host_missing": "未設定面板網域，Host 白名單未啟用；公開部署建議設定網域或限制存取", "host_unknown": "無法讀取面板網域或監聽位址，無法檢查 Host 白名單", "tls_disabled": "目前未啟用 TLS", "tls_listener_warning": "未啟用 TLS 且監聽非回環位址；請確認 HTTPS 反向代理或限制存取", "tls_listener_unknown": "無法讀取監聽位址，無法評估 TLS 暴露風險", "cert_days": "憑證剩餘 %s 天",
 			"cert_expires": "憑證將在 %s 天內到期", "subscription_ok": "監聽連接埠 %s，路徑 %s",
-			"banned": "已永久封鎖 %s 個來源 IP", "login_ok": "10 分鐘內失敗 3 次後永久封鎖",
-			"traffic_normal": "%s", "traffic_warning": "已達預警門檻；%s", "traffic_critical": "已達嚴重門檻；%s",
+			"banned": "目前封鎖 %s 個來源 IP", "login_ok": "10 分鐘內失敗 3 次後暫時封鎖 1 小時",
+			"login_inactive": "NovaPanel 封鎖 jail 未運行", "login_policy_unreadable": "無法讀取 Fail2ban 目前封鎖時長",
+			"login_policy_mismatch": "封鎖時長異常：目前為 %d 秒，預期為 3600 秒",
+			"traffic_normal":        "%s", "traffic_warning": "已達預警門檻；%s", "traffic_critical": "已達嚴重門檻；%s",
 			"traffic_blocked": "使用者池已耗盡，代理資料面已停止；%s", "traffic_error": "流量計量異常；%s",
 			"update_running": "更新正在執行", "update_failed": "上次更新失敗", "update_ok": "沒有失敗的更新任務",
 			"no_config": "尚未設定", "not_initialized": "服務未初始化",
@@ -50,8 +52,10 @@ var healthLocales = map[string]healthLocaleText{
 			"paused": "Paused by VPS traffic hard protection", "used": "Used %s%%", "rules_ok": "%s managed rules are consistent",
 			"issues": "%s issues found", "host_enabled": "Panel Host allowlist is enabled", "host_loopback": "Panel domain is unset; listener is local-only", "host_missing": "Panel domain is unset and the Host allowlist is disabled; configure a domain or restrict public access", "host_unknown": "Cannot read the panel domain or listener to check the Host allowlist", "tls_disabled": "TLS is not enabled", "tls_listener_warning": "TLS is disabled on a non-loopback listener; verify HTTPS reverse-proxy protection or restrict access", "tls_listener_unknown": "Cannot read the listener address to assess TLS exposure", "cert_days": "Certificate has %s days remaining",
 			"cert_expires": "Certificate expires within %s days", "subscription_ok": "Listening on port %s, path %s",
-			"banned": "%s source IPs are permanently banned", "login_ok": "Permanent ban after 3 failures within 10 minutes",
-			"traffic_normal": "%s", "traffic_warning": "Warning threshold reached; %s", "traffic_critical": "Critical threshold reached; %s",
+			"banned": "%s source IPs are currently banned", "login_ok": "1-hour temporary ban after 3 failures within 10 minutes",
+			"login_inactive": "The NovaPanel Fail2ban jail is not active", "login_policy_unreadable": "Could not read the active Fail2ban ban duration",
+			"login_policy_mismatch": "Fail2ban ban duration is %d seconds; expected 3600 seconds",
+			"traffic_normal":        "%s", "traffic_warning": "Warning threshold reached; %s", "traffic_critical": "Critical threshold reached; %s",
 			"traffic_blocked": "User pool exhausted and proxy data planes stopped; %s", "traffic_error": "Traffic metering error; %s",
 			"update_running": "Update is running", "update_failed": "The last update failed", "update_ok": "No failed update tasks",
 			"no_config": "No configuration present", "not_initialized": "Service is not initialized",
@@ -73,8 +77,10 @@ var healthLocales = map[string]healthLocaleText{
 			"paused": "Приостановлено жёсткой защитой трафика VPS", "used": "Использовано %s%%", "rules_ok": "Управляемых правил без расхождений: %s",
 			"issues": "Обнаружено проблем: %s", "host_enabled": "Список разрешённых Host панели включён", "host_loopback": "Домен панели не задан; прослушивание только локальное", "host_missing": "Домен панели не задан, список разрешённых Host отключён; задайте домен или ограничьте публичный доступ", "host_unknown": "Не удалось прочитать домен панели или адрес прослушивания для проверки Host", "tls_disabled": "TLS не включён", "tls_listener_warning": "TLS отключён на нелокальном адресе; проверьте HTTPS-прокси или ограничьте доступ", "tls_listener_unknown": "Не удалось прочитать адрес прослушивания для оценки риска TLS", "cert_days": "До окончания сертификата: %s дн.",
 			"cert_expires": "Сертификат истекает в течение %s дн.", "subscription_ok": "Порт %s, путь %s",
-			"banned": "Навсегда заблокировано IP-адресов: %s", "login_ok": "Постоянная блокировка после 3 ошибок входа за 10 минут",
-			"traffic_normal": "%s", "traffic_warning": "Достигнут порог предупреждения; %s", "traffic_critical": "Достигнут критический порог; %s",
+			"banned": "Сейчас заблокировано IP-адресов: %s", "login_ok": "Временная блокировка на 1 час после 3 ошибок входа за 10 минут",
+			"login_inactive": "Jail NovaPanel в Fail2ban не активен", "login_policy_unreadable": "Не удалось прочитать срок блокировки Fail2ban",
+			"login_policy_mismatch": "Срок блокировки Fail2ban: %d сек.; ожидается 3600 сек.",
+			"traffic_normal":        "%s", "traffic_warning": "Достигнут порог предупреждения; %s", "traffic_critical": "Достигнут критический порог; %s",
 			"traffic_blocked": "Пул пользователей исчерпан, прокси-данные остановлены; %s", "traffic_error": "Ошибка учёта трафика; %s",
 			"update_running": "Обновление выполняется", "update_failed": "Последнее обновление завершилось ошибкой", "update_ok": "Нет неудачных задач обновления",
 			"no_config": "Конфигурация отсутствует", "not_initialized": "Сервис не инициализирован",
@@ -96,8 +102,10 @@ var healthLocales = map[string]healthLocaleText{
 			"paused": "Tạm dừng do bảo vệ cứng lưu lượng VPS", "used": "Đã dùng %s%%", "rules_ok": "%s quy tắc được quản lý khớp",
 			"issues": "Phát hiện %s sự cố", "host_enabled": "Danh sách Host được phép của panel đã bật", "host_loopback": "Chưa đặt tên miền panel; chỉ lắng nghe cục bộ", "host_missing": "Chưa đặt tên miền panel nên danh sách Host được phép bị tắt; hãy đặt tên miền hoặc giới hạn truy cập công khai", "host_unknown": "Không thể đọc tên miền panel hoặc địa chỉ lắng nghe để kiểm tra danh sách Host", "tls_disabled": "TLS chưa bật", "tls_listener_warning": "TLS đang tắt trên địa chỉ không phải loopback; hãy xác nhận proxy HTTPS hoặc giới hạn truy cập", "tls_listener_unknown": "Không thể đọc địa chỉ lắng nghe để đánh giá rủi ro TLS", "cert_days": "Chứng chỉ còn %s ngày",
 			"cert_expires": "Chứng chỉ sẽ hết hạn trong %s ngày", "subscription_ok": "Lắng nghe cổng %s, đường dẫn %s",
-			"banned": "%s IP nguồn đang bị chặn vĩnh viễn", "login_ok": "Chặn vĩnh viễn sau 3 lần thất bại trong 10 phút",
-			"traffic_normal": "%s", "traffic_warning": "Đã đạt ngưỡng cảnh báo; %s", "traffic_critical": "Đã đạt ngưỡng nghiêm trọng; %s",
+			"banned": "Hiện đang chặn %s IP nguồn", "login_ok": "Chặn tạm thời 1 giờ sau 3 lần thất bại trong 10 phút",
+			"login_inactive": "Jail Fail2ban của NovaPanel chưa hoạt động", "login_policy_unreadable": "Không thể đọc thời hạn chặn Fail2ban hiện tại",
+			"login_policy_mismatch": "Thời hạn chặn Fail2ban là %d giây; cần là 3600 giây",
+			"traffic_normal":        "%s", "traffic_warning": "Đã đạt ngưỡng cảnh báo; %s", "traffic_critical": "Đã đạt ngưỡng nghiêm trọng; %s",
 			"traffic_blocked": "Dung lượng người dùng đã hết và mặt phẳng dữ liệu proxy đã dừng; %s", "traffic_error": "Lỗi đo lưu lượng; %s",
 			"update_running": "Đang cập nhật", "update_failed": "Lần cập nhật trước thất bại", "update_ok": "Không có tác vụ cập nhật thất bại",
 			"no_config": "Chưa có cấu hình", "not_initialized": "Dịch vụ chưa khởi tạo",
@@ -119,8 +127,10 @@ var healthLocales = map[string]healthLocaleText{
 			"paused": "به\u200cدلیل حفاظت سخت ترافیک VPS متوقف شده", "used": "%s%% استفاده شده", "rules_ok": "%s قانون مدیریت\u200cشده سازگار است",
 			"issues": "%s مشکل پیدا شد", "host_enabled": "فهرست مجاز Host پنل فعال است", "host_loopback": "دامنه پنل تنظیم نشده؛ شنونده فقط محلی است", "host_missing": "دامنه پنل تنظیم نشده و فهرست مجاز Host غیرفعال است؛ دامنه را تنظیم یا دسترسی عمومی را محدود کنید", "host_unknown": "خواندن دامنه پنل یا نشانی شنونده برای بررسی Host ممکن نیست", "tls_disabled": "TLS فعال نیست", "tls_listener_warning": "TLS روی نشانی غیرمحلی غیرفعال است؛ محافظت پراکسی HTTPS را بررسی یا دسترسی را محدود کنید", "tls_listener_unknown": "نشانی شنونده برای ارزیابی خطر TLS خوانده نشد", "cert_days": "%s روز از اعتبار گواهی باقی مانده",
 			"cert_expires": "گواهی طی %s روز منقضی می\u200cشود", "subscription_ok": "پورت %s، مسیر %s",
-			"banned": "%s IP مبدأ برای همیشه مسدود است", "login_ok": "مسدودی دائمی پس از ۳ خطا در ۱۰ دقیقه",
-			"traffic_normal": "%s", "traffic_warning": "آستانه هشدار رسیده است؛ %s", "traffic_critical": "آستانه بحرانی رسیده است؛ %s",
+			"banned": "در حال حاضر %s IP مبدأ مسدود است", "login_ok": "مسدودسازی موقت ۱ ساعته پس از ۳ خطا در ۱۰ دقیقه",
+			"login_inactive": "jail مربوط به NovaPanel در Fail2ban فعال نیست", "login_policy_unreadable": "خواندن مدت مسدودی فعال Fail2ban ممکن نیست",
+			"login_policy_mismatch": "مدت مسدودی Fail2ban برابر %d ثانیه است؛ مقدار لازم ۳۶۰۰ ثانیه است",
+			"traffic_normal":        "%s", "traffic_warning": "آستانه هشدار رسیده است؛ %s", "traffic_critical": "آستانه بحرانی رسیده است؛ %s",
 			"traffic_blocked": "سهم کاربران تمام شده و دیتاپلین پروکسی متوقف است؛ %s", "traffic_error": "خطای اندازه\u200cگیری ترافیک؛ %s",
 			"update_running": "به\u200cروزرسانی در حال اجراست", "update_failed": "آخرین به\u200cروزرسانی ناموفق بود", "update_ok": "وظیفه به\u200cروزرسانی ناموفقی وجود ندارد",
 			"no_config": "پیکربندی وجود ندارد", "not_initialized": "سرویس مقداردهی نشده است",
@@ -251,6 +261,17 @@ func localizeHealthSummary(language string, check HealthCheck, diagnostics map[s
 	case "login-protection":
 		if check.Status == "info" {
 			return healthPhrase(language, "unsupported")
+		}
+		if check.Status == "error" {
+			if status, ok := diagnostics["loginProtection"].(LoginProtectionStatus); ok {
+				if !status.Active {
+					return healthPhrase(language, "login_inactive")
+				}
+				if status.Error != "" {
+					return healthPhrase(language, "login_policy_unreadable")
+				}
+				return healthPhrase(language, "login_policy_mismatch", status.BanTimeSeconds)
+			}
 		}
 		if check.Status == "warning" {
 			if values := healthNumbers(check.Summary); len(values) > 0 {

@@ -1,18 +1,21 @@
 package database
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
+	"math"
 	"os/exec"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CatMsg/NovaPanel/database/model"
+	"github.com/CatMsg/NovaPanel/internal/safefile"
 	"github.com/CatMsg/NovaPanel/logger"
 	"gorm.io/gorm"
 )
@@ -54,7 +57,7 @@ func requireDetectedSSHPortsForRestore(sshPorts []int, detectErr error) ([]int, 
 }
 
 func pruneInboundConflictsBySSHPorts(sshPorts []int) error {
-	if len(sshPorts) == 0 || db == nil {
+	if len(sshPorts) == 0 || GetDB() == nil {
 		return nil
 	}
 
@@ -102,7 +105,7 @@ func pruneInboundConflictsBySSHPorts(sshPorts []int) error {
 }
 
 func pruneEndpointConflictsBySSHPorts(sshPorts []int) error {
-	if len(sshPorts) == 0 || db == nil {
+	if len(sshPorts) == 0 || GetDB() == nil {
 		return nil
 	}
 
@@ -207,7 +210,7 @@ func collectEndpointPortRangesForRestore(endpoint *model.Endpoint) ([]restorePor
 func normalizeInboundPort(raw interface{}) (int, error) {
 	switch v := raw.(type) {
 	case float64:
-		if v < 1 || v > 65535 {
+		if v < 1 || v > 65535 || math.Trunc(v) != v {
 			return 0, fmt.Errorf("invalid listen_port: %v", v)
 		}
 		return int(v), nil
@@ -235,7 +238,7 @@ func normalizeInboundPort(raw interface{}) (int, error) {
 func normalizeRestorePort(raw interface{}) (int, error) {
 	switch v := raw.(type) {
 	case float64:
-		if v < 1 || v > 65535 {
+		if v < 1 || v > 65535 || math.Trunc(v) != v {
 			return 0, fmt.Errorf("invalid listen_port: %v", v)
 		}
 		return int(v), nil
@@ -495,18 +498,73 @@ func runRestoreCommand(timeout time.Duration, name string, args ...string) ([]by
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, name, args...)
-	output, err := cmd.CombinedOutput()
+	output := &restoreCommandOutputWriter{limit: restoreCommandOutputLimit, onLimit: cancel}
+	cmd.Stdout = output
+	cmd.Stderr = output
+	err := cmd.Run()
+	if output.isExceeded() {
+		return output.bytes(), fmt.Errorf("%s: command output exceeded %d bytes", strings.Join(append([]string{name}, args...), " "), output.limit)
+	}
 	if err == nil {
-		return output, nil
+		return output.bytes(), nil
 	}
 
-	trimmed := strings.TrimSpace(string(output))
+	trimmed := strings.TrimSpace(string(output.bytes()))
+	if len(trimmed) > 4096 {
+		trimmed = trimmed[:4096] + "..."
+	}
 	command := strings.TrimSpace(strings.Join(append([]string{name}, args...), " "))
 	reason := "failed"
 	if ctx.Err() == context.DeadlineExceeded {
 		reason = "timed out"
 	}
-	return output, fmt.Errorf("%s: %s: %w: %s", command, reason, err, trimmed)
+	return output.bytes(), fmt.Errorf("%s: %s: %w: %s", command, reason, err, trimmed)
+}
+
+const restoreCommandOutputLimit = 1 << 20
+
+type restoreCommandOutputWriter struct {
+	mu       sync.Mutex
+	buffer   bytes.Buffer
+	limit    int
+	exceeded bool
+	onLimit  func()
+}
+
+func (w *restoreCommandOutputWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+
+	remaining := w.limit - w.buffer.Len()
+	if remaining > 0 {
+		if len(p) > remaining {
+			_, _ = w.buffer.Write(p[:remaining])
+		} else {
+			_, _ = w.buffer.Write(p)
+		}
+	}
+	var onLimit func()
+	if len(p) > remaining && !w.exceeded {
+		w.exceeded = true
+		onLimit = w.onLimit
+	}
+	w.mu.Unlock()
+	if onLimit != nil {
+		onLimit()
+	}
+	// Keep draining child pipes after the cap so the child cannot block on a full pipe.
+	return len(p), nil
+}
+
+func (w *restoreCommandOutputWriter) bytes() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]byte(nil), w.buffer.Bytes()...)
+}
+
+func (w *restoreCommandOutputWriter) isExceeded() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.exceeded
 }
 
 func detectSSHPortsFromConfigFile() ([]int, error) {
@@ -514,7 +572,7 @@ func detectSSHPortsFromConfigFile() ([]int, error) {
 	ports := make([]int, 0)
 	seen := map[int]struct{}{}
 	for _, file := range candidates {
-		data, err := os.ReadFile(file)
+		data, err := safefile.ReadRegularFile(file, 1<<20)
 		if err != nil {
 			continue
 		}

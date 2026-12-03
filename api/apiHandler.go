@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"path"
 	"strings"
 
 	"github.com/CatMsg/NovaPanel/logger"
@@ -15,6 +16,8 @@ type APIHandler struct {
 	apiv2 *APIv2Handler
 }
 
+const credentialRotationContextKey = "credential-rotation-status"
+
 func NewAPIHandler(g *gin.RouterGroup, a2 *APIv2Handler) {
 	a := &APIHandler{
 		apiv2: a2,
@@ -24,15 +27,28 @@ func NewAPIHandler(g *gin.RouterGroup, a2 *APIv2Handler) {
 
 func (a *APIHandler) initRouter(g *gin.RouterGroup) {
 	g.Use(noStoreAPIResponses())
+	g.Use(apiRequestConcurrencyLimit())
 	g.Use(sameOriginAPIMiddleware(a.SettingService.GetLoginTrustedProxies))
-	g.Use(func(c *gin.Context) {
-		path := c.Request.URL.Path
-		if !strings.HasSuffix(path, "login") && !strings.HasSuffix(path, "logout") {
-			a.checkLogin(c)
-		}
-	})
+	g.Use(loginActionGate(a.checkLogin))
+	g.Use(apiRequestBodyLimit("importdb", "validateBackup"))
 	g.POST("/:postAction", a.postHandler)
 	g.GET("/:getAction", a.getHandler)
+}
+
+func loginActionGate(check func(*gin.Context)) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		action := c.Param("postAction")
+		if action == "" {
+			action = c.Param("getAction")
+		}
+		if !isLoginExemptAction(action) {
+			check(c)
+		}
+	}
+}
+
+func isLoginExemptAction(action string) bool {
+	return action == "login" || action == "logout"
 }
 
 func (a *APIHandler) checkLogin(c *gin.Context) {
@@ -40,7 +56,7 @@ func (a *APIHandler) checkLogin(c *gin.Context) {
 		if c.GetHeader("X-Requested-With") == "XMLHttpRequest" {
 			pureJsonMsg(c, false, "Invalid login")
 		} else {
-			c.Redirect(http.StatusTemporaryRedirect, "/login")
+			c.Redirect(http.StatusTemporaryRedirect, panelLoginPath(c.FullPath()))
 		}
 		c.Abort()
 	}
@@ -49,21 +65,47 @@ func (a *APIHandler) checkLogin(c *gin.Context) {
 		reject()
 		return
 	}
-	currentEpoch, err := a.UserService.GetAuthSessionEpoch()
+	active, err := SessionActive(c)
 	if err != nil {
-		logger.Warning("validate login session epoch failed: ", err)
+		logger.Warning("validate login session failed: ", err)
 		c.AbortWithStatusJSON(http.StatusServiceUnavailable, Msg{Success: false, Msg: "unable to validate login session"})
 		return
 	}
-	sessionEpoch, valid := getLoginSessionEpoch(c)
-	if !valid || sessionEpoch != currentEpoch {
+	if !active {
 		if err := ClearSession(c); err != nil {
 			logger.Warning("clear stale login session failed: ", err)
 		}
 		reject()
 		return
 	}
+	status, err := a.ApiService.UserService.GetCredentialChangeStatus(GetLoginUser(c))
+	if err != nil {
+		logger.Warning("check default administrator credential status failed: ", err)
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, Msg{Success: false, Msg: "unable to validate administrator credentials"})
+		return
+	}
+	if status.Required {
+		c.Set(credentialRotationContextKey, status)
+		action := c.Param("getAction")
+		if action == "" {
+			action = c.Param("postAction")
+		}
+		if action != "checkLogin" && action != "changePass" {
+			c.AbortWithStatusJSON(http.StatusForbidden, Msg{Success: false, Msg: "administrator credential change required", Obj: status})
+			return
+		}
+	}
 	c.Next()
+}
+
+func panelLoginPath(apiRoute string) string {
+	for _, suffix := range []string{"/api/:getAction", "/api/:postAction"} {
+		if strings.HasSuffix(apiRoute, suffix) {
+			basePath := strings.TrimSuffix(apiRoute, suffix)
+			return path.Join("/", basePath, "login")
+		}
+	}
+	return "/login"
 }
 
 func (a *APIHandler) postHandler(c *gin.Context) {
@@ -198,7 +240,7 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 	case "changes":
 		a.ApiService.CheckChanges(c)
 	case "checkLogin":
-		jsonMsg(c, "", nil)
+		a.ApiService.GetLoginStatus(c)
 	case "keypairs":
 		a.ApiService.GetKeypairs(c)
 	case "getdb":

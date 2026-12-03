@@ -2,15 +2,124 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
 )
+
+func TestApplyManagedForwardPlanRetriesTransientFailure(t *testing.T) {
+	plan := &managedForwardPlan{entries: []managedForwardPlanEntry{{
+		scope: "入站",
+		spec: managedForwardSpec{
+			tag: "retry-test", listenPort: 4100, ports: []int{4100},
+			protocols: []string{"tcp"}, removeProtocols: []string{"tcp", "udp"}, active: true,
+		},
+	}}}
+	var calls []string
+	applyAttempts := 0
+	execute := func(action, tag string, listenPort int, ranges []managedPortRange, protocols []string) error {
+		calls = append(calls, action+":"+tag)
+		if action == "apply" {
+			applyAttempts++
+			if applyAttempts == 1 {
+				return errors.New("temporary firewall command failure")
+			}
+		}
+		return nil
+	}
+
+	if err := applyManagedForwardPlanWithExecutor(plan, execute); err != nil {
+		t.Fatalf("transient failure should recover on retry: %v", err)
+	}
+	want := []string{"apply:retry-test", "remove:retry-test", "apply:retry-test"}
+	if len(calls) != len(want) {
+		t.Fatalf("unexpected executor calls: got %v, want %v", calls, want)
+	}
+	for i := range want {
+		if calls[i] != want[i] {
+			t.Fatalf("unexpected executor calls: got %v, want %v", calls, want)
+		}
+	}
+}
+
+func TestApplyManagedForwardPlanReportsPersistentFailure(t *testing.T) {
+	plan := &managedForwardPlan{entries: []managedForwardPlanEntry{{
+		scope: "入站",
+		spec: managedForwardSpec{
+			tag: "persistent-failure", listenPort: 4101, ports: []int{4101},
+			protocols: []string{"tcp"}, removeProtocols: []string{"tcp", "udp"}, active: true,
+		},
+	}}}
+	applyAttempts := 0
+	cleanupAttempts := 0
+	execute := func(action, tag string, listenPort int, ranges []managedPortRange, protocols []string) error {
+		switch action {
+		case "apply":
+			applyAttempts++
+			return errors.New("persistent apply failure")
+		case "remove":
+			cleanupAttempts++
+			return errors.New("cleanup failure")
+		default:
+			return errors.New("unexpected action")
+		}
+	}
+
+	err := applyManagedForwardPlanWithExecutor(plan, execute)
+	if err == nil || !strings.Contains(err.Error(), "重试应用入站 persistent-failure") || !strings.Contains(err.Error(), "清理重试失败的入站 persistent-failure") {
+		t.Fatalf("expected persistent apply and cleanup errors, got %v", err)
+	}
+	if applyAttempts != 2 || cleanupAttempts != 2 {
+		t.Fatalf("unexpected recovery attempts: apply=%d cleanup=%d", applyAttempts, cleanupAttempts)
+	}
+}
+
+func TestReconcileManagedForwardPlanKeepsExistingRulesWhenApplyFails(t *testing.T) {
+	plan := &managedForwardPlan{issues: []error{errors.New("SSH port conflict")}}
+	pruned := false
+	applyErr := errors.New("apply failed")
+
+	err := reconcileManagedForwardPlan(plan, func() error { return applyErr }, func(*managedForwardPlan) error {
+		pruned = true
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "未清理其余现有规则") || !errors.Is(err, applyErr) {
+		t.Fatalf("expected apply failure and preservation warning, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "SSH port conflict") {
+		t.Fatalf("plan issues should be reported with the apply error, got %v", err)
+	}
+	if pruned {
+		t.Fatal("stale rules must not be pruned after an apply failure")
+	}
+}
+
+func TestReconcileManagedForwardPlanPrunesAfterSuccessfulApply(t *testing.T) {
+	plan := &managedForwardPlan{issues: []error{errors.New("SSH port conflict")}}
+	pruned := false
+	err := reconcileManagedForwardPlan(plan, func() error { return nil }, func(got *managedForwardPlan) error {
+		pruned = true
+		if got != plan {
+			t.Fatal("prune received a different desired-state plan")
+		}
+		return nil
+	})
+	if !pruned {
+		t.Fatal("stale rules should be pruned after successful apply")
+	}
+	if err == nil || !strings.Contains(err.Error(), "SSH port conflict") {
+		t.Fatalf("expected non-fatal plan issue to be reported after prune, got %v", err)
+	}
+}
 
 func TestValidateManagedPanelPorts(t *testing.T) {
 	originalPorts := getSSHListenPorts()
@@ -31,6 +140,372 @@ func TestValidateManagedPanelPorts(t *testing.T) {
 	}
 	if err := ValidateManagedPanelPorts(2095, 2096); err == nil {
 		t.Fatal("expected ssh conflict to be rejected")
+	}
+}
+
+func TestBuildManagedForwardPlanRejectsInvalidLegacyConfigBeforePurge(t *testing.T) {
+	originalPorts := getSSHListenPorts()
+	t.Cleanup(func() {
+		_ = storeSSHListenPorts(originalPorts, nil)
+	})
+	if err := database.InitDB(filepath.Join(t.TempDir(), "managed-forward-plan.db")); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	settingService := &SettingService{}
+	if _, err := settingService.GetAllSetting(); err != nil {
+		t.Fatalf("initialize settings: %v", err)
+	}
+	if err := storeSSHListenPorts(nil, nil); err != nil {
+		t.Fatalf("clear SSH ports: %v", err)
+	}
+	inbound := model.Inbound{
+		Type:    "mixed",
+		Tag:     "legacy-invalid-port",
+		Options: json.RawMessage(`{"listen_port":70000}`),
+	}
+	if err := database.GetDB().Create(&inbound).Error; err != nil {
+		t.Fatalf("create invalid legacy inbound: %v", err)
+	}
+
+	plan, err := buildManagedForwardPlan(settingService, &InboundService{}, &EndpointService{})
+	if err == nil || !strings.Contains(err.Error(), inbound.Tag) {
+		t.Fatalf("expected preflight to reject invalid inbound %q, got %v", inbound.Tag, err)
+	}
+	if plan != nil {
+		t.Fatalf("invalid desired state must not produce an applicable plan: %#v", plan)
+	}
+}
+
+func TestBuildManagedForwardPlanSkipsAndReportsSSHConflicts(t *testing.T) {
+	originalPorts := getSSHListenPorts()
+	t.Cleanup(func() {
+		_ = storeSSHListenPorts(originalPorts, nil)
+	})
+	if err := storeSSHListenPorts([]int{2222}, nil); err != nil {
+		t.Fatalf("set test SSH port: %v", err)
+	}
+	if err := database.InitDB(filepath.Join(t.TempDir(), "managed-forward-ssh-conflict.db")); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	settingService := &SettingService{}
+	if _, err := settingService.GetAllSetting(); err != nil {
+		t.Fatalf("initialize settings: %v", err)
+	}
+	inbound := model.Inbound{
+		Type:    "mixed",
+		Tag:     "legacy-ssh-conflict",
+		Options: json.RawMessage(`{"listen_port":2222}`),
+	}
+	if err := database.GetDB().Create(&inbound).Error; err != nil {
+		t.Fatalf("create SSH-conflicting inbound: %v", err)
+	}
+
+	plan, err := buildManagedForwardPlan(settingService, &InboundService{}, nil)
+	if err != nil {
+		t.Fatalf("SSH conflict should be reported as a skipped entry, not block the whole plan: %v", err)
+	}
+	if len(plan.issues) != 1 || !strings.Contains(plan.issues[0].Error(), inbound.Tag) {
+		t.Fatalf("expected one tagged SSH conflict issue, got %#v", plan.issues)
+	}
+	if len(plan.entries) != 2 {
+		t.Fatalf("panel forwarding should remain in the plan while the conflicting inbound is skipped: got %d entries", len(plan.entries))
+	}
+}
+
+func TestManagedPortForwardingReadWaitsForBatchLock(t *testing.T) {
+	portForwardingBatchMu.Lock()
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			portForwardingBatchMu.Unlock()
+		}
+	})
+	started := make(chan struct{})
+	finished := make(chan error, 1)
+	go func() {
+		close(started)
+		finished <- withManagedPortForwardingReadLock(func() error { return nil })
+	}()
+	<-started
+	select {
+	case err := <-finished:
+		t.Fatalf("read operation passed through an exclusive rebuild lock: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	portForwardingBatchMu.Unlock()
+	locked = false
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatalf("read operation failed after rebuild lock released: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read operation did not resume after rebuild lock released")
+	}
+}
+
+func TestManagedPortForwardingReplaceHoldsReadLockUntilApplyFinishes(t *testing.T) {
+	originalPorts := getSSHListenPorts()
+	if err := storeSSHListenPorts(nil, nil); err != nil {
+		t.Fatalf("clear SSH ports: %v", err)
+	}
+	t.Cleanup(func() { _ = storeSSHListenPorts(originalPorts, nil) })
+
+	oldSpec := managedForwardSpec{
+		tag: "replace-lock-test", listenPort: 31001, ports: []int{31001},
+		protocols: []string{"tcp"}, active: true,
+	}
+	newSpec := managedForwardSpec{
+		tag: "replace-lock-test", listenPort: 31002, ports: []int{31002},
+		protocols: []string{"tcp"}, active: true,
+	}
+	removeStarted := make(chan struct{})
+	applyStarted := make(chan struct{})
+	releaseRemove := make(chan struct{})
+	releaseApply := make(chan struct{})
+	var releaseRemoveOnce, releaseApplyOnce sync.Once
+	releaseRemoveGate := func() { releaseRemoveOnce.Do(func() { close(releaseRemove) }) }
+	releaseApplyGate := func() { releaseApplyOnce.Do(func() { close(releaseApply) }) }
+	defer func() {
+		releaseRemoveGate()
+		releaseApplyGate()
+	}()
+
+	execute := func(action, _ string, _ int, _ []managedPortRange, _ []string) error {
+		switch action {
+		case "remove":
+			close(removeStarted)
+			<-releaseRemove
+		case "apply":
+			close(applyStarted)
+			<-releaseApply
+		default:
+			t.Errorf("unexpected forwarding action %q", action)
+		}
+		return nil
+	}
+	mutationDone := make(chan error, 1)
+	go func() { mutationDone <- syncManagedForwardSpecsWithExecutor(oldSpec, newSpec, execute) }()
+	select {
+	case <-removeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("replace did not begin by removing the old rule")
+	}
+
+	rebuildAcquired := make(chan struct{})
+	go func() {
+		portForwardingBatchMu.Lock()
+		close(rebuildAcquired)
+		portForwardingBatchMu.Unlock()
+	}()
+	assertRebuildBlocked := func(stage string) {
+		t.Helper()
+		select {
+		case <-rebuildAcquired:
+			t.Fatalf("rebuild interleaved with port replacement during %s", stage)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	assertRebuildBlocked("old-rule removal")
+
+	releaseRemoveGate()
+	select {
+	case <-applyStarted:
+	case <-time.After(time.Second):
+		t.Fatal("replace did not proceed to applying the new rule")
+	}
+	assertRebuildBlocked("new-rule application")
+	releaseApplyGate()
+	select {
+	case err := <-mutationDone:
+		if err != nil {
+			t.Fatalf("replace failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replace did not finish after its commands were released")
+	}
+	select {
+	case <-rebuildAcquired:
+	case <-time.After(time.Second):
+		t.Fatal("rebuild did not resume after the replacement completed")
+	}
+}
+
+func TestManagedPortForwardingReplacementsAreSerialized(t *testing.T) {
+	originalPorts := getSSHListenPorts()
+	if err := storeSSHListenPorts(nil, nil); err != nil {
+		t.Fatalf("clear SSH ports: %v", err)
+	}
+	t.Cleanup(func() { _ = storeSSHListenPorts(originalPorts, nil) })
+
+	firstOld := managedForwardSpec{tag: "serial-replace-test", listenPort: 31101, ports: []int{31101}, protocols: []string{"tcp"}, active: true}
+	firstNew := managedForwardSpec{tag: "serial-replace-test", listenPort: 31102, ports: []int{31102}, protocols: []string{"tcp"}, active: true}
+	secondOld := firstNew
+	secondNew := managedForwardSpec{tag: "serial-replace-test", listenPort: 31103, ports: []int{31103}, protocols: []string{"tcp"}, active: true}
+	firstRemoveStarted := make(chan struct{})
+	firstApplyStarted := make(chan struct{})
+	secondCommandStarted := make(chan struct{})
+	releaseFirstRemove := make(chan struct{})
+	releaseFirstApply := make(chan struct{})
+	var releaseRemoveOnce, releaseApplyOnce, secondCommandOnce sync.Once
+	releaseRemove := func() { releaseRemoveOnce.Do(func() { close(releaseFirstRemove) }) }
+	releaseApply := func() { releaseApplyOnce.Do(func() { close(releaseFirstApply) }) }
+	defer func() {
+		releaseRemove()
+		releaseApply()
+	}()
+
+	firstExecutor := func(action, _ string, _ int, _ []managedPortRange, _ []string) error {
+		switch action {
+		case "remove":
+			close(firstRemoveStarted)
+			<-releaseFirstRemove
+		case "apply":
+			close(firstApplyStarted)
+			<-releaseFirstApply
+		}
+		return nil
+	}
+	secondExecutor := func(string, string, int, []managedPortRange, []string) error {
+		secondCommandOnce.Do(func() { close(secondCommandStarted) })
+		return nil
+	}
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- syncManagedForwardSpecsWithExecutor(firstOld, firstNew, firstExecutor) }()
+	select {
+	case <-firstRemoveStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first replacement did not start")
+	}
+	secondCallStarted := make(chan struct{})
+	secondDone := make(chan error, 1)
+	go func() {
+		close(secondCallStarted)
+		secondDone <- syncManagedForwardSpecsWithExecutor(secondOld, secondNew, secondExecutor)
+	}()
+	<-secondCallStarted
+	select {
+	case <-secondCommandStarted:
+		t.Fatal("second replacement interleaved before the first removed its old rule")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releaseRemove()
+	select {
+	case <-firstApplyStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first replacement did not reach new-rule application")
+	}
+	select {
+	case <-secondCommandStarted:
+		t.Fatal("second replacement interleaved before the first applied its new rule")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releaseApply()
+	select {
+	case err := <-firstDone:
+		if err != nil {
+			t.Fatalf("first replacement failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first replacement did not finish")
+	}
+	select {
+	case <-secondCommandStarted:
+	case <-time.After(time.Second):
+		t.Fatal("second replacement did not begin after the first completed")
+	}
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second replacement failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second replacement did not finish")
+	}
+}
+
+func TestManagedPanelPortForwardingKeepsOneBatchLockAcrossBothPorts(t *testing.T) {
+	originalPorts := getSSHListenPorts()
+	if err := storeSSHListenPorts(nil, nil); err != nil {
+		t.Fatalf("clear SSH ports: %v", err)
+	}
+	t.Cleanup(func() { _ = storeSSHListenPorts(originalPorts, nil) })
+
+	webApplyStarted := make(chan struct{})
+	subApplyStarted := make(chan struct{})
+	releaseWebApply := make(chan struct{})
+	releaseSubApply := make(chan struct{})
+	var releaseWebOnce, releaseSubOnce sync.Once
+	releaseWeb := func() { releaseWebOnce.Do(func() { close(releaseWebApply) }) }
+	releaseSub := func() { releaseSubOnce.Do(func() { close(releaseSubApply) }) }
+	defer func() {
+		releaseWeb()
+		releaseSub()
+	}()
+
+	execute := func(action, tag string, _ int, _ []managedPortRange, _ []string) error {
+		if action != "apply" {
+			return nil
+		}
+		switch tag {
+		case managedWebPortForwardTag:
+			close(webApplyStarted)
+			<-releaseWebApply
+		case managedSubPortForwardTag:
+			close(subApplyStarted)
+			<-releaseSubApply
+		}
+		return nil
+	}
+	transactionDone := make(chan error, 1)
+	go func() {
+		transactionDone <- syncManagedPanelPortForwardingTransaction(2095, 3000, 2096, 3001, execute)
+	}()
+	select {
+	case <-webApplyStarted:
+	case <-time.After(time.Second):
+		t.Fatal("panel transaction did not apply the web port first")
+	}
+
+	rebuildAcquired := make(chan struct{})
+	go func() {
+		portForwardingBatchMu.Lock()
+		close(rebuildAcquired)
+		portForwardingBatchMu.Unlock()
+	}()
+	assertRebuildBlocked := func(stage string) {
+		t.Helper()
+		select {
+		case <-rebuildAcquired:
+			t.Fatalf("rebuild interleaved with panel port transaction during %s", stage)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	assertRebuildBlocked("web-port apply")
+
+	releaseWeb()
+	select {
+	case <-subApplyStarted:
+	case <-time.After(time.Second):
+		t.Fatal("panel transaction did not proceed to the subscription port")
+	}
+	assertRebuildBlocked("subscription-port apply")
+	releaseSub()
+	select {
+	case err := <-transactionDone:
+		if err != nil {
+			t.Fatalf("panel port transaction failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("panel port transaction did not finish")
+	}
+	select {
+	case <-rebuildAcquired:
+	case <-time.After(time.Second):
+		t.Fatal("rebuild did not resume after panel port transaction")
 	}
 }
 
@@ -624,7 +1099,7 @@ printf '%s\n' "$*" >> "${HY2_MOCK_LOG:?}"
 	}
 }
 
-func TestRebuildAllManagedPortForwardingPurgesBeforeRebuild(t *testing.T) {
+func TestRebuildAllManagedPortForwardingAppliesBeforePrune(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("managed port forwarding is only exercised on linux")
 	}
@@ -648,9 +1123,13 @@ func TestRebuildAllManagedPortForwardingPurgesBeforeRebuild(t *testing.T) {
 	}
 
 	logFile := filepath.Join(workDir, "rebuild-all.log")
+	keepFile := filepath.Join(workDir, "rebuild-all.keep")
 	script := `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >> "${HY2_MOCK_LOG:?}"
+if [[ "${1:-}" == "prune" ]]; then
+  cat "${3:?}" > "${HY2_MOCK_KEEP_LOG:?}"
+fi
 `
 	if err := os.WriteFile(filepath.Join(scriptsDir, "hy2-forward.sh"), []byte(script), 0o755); err != nil {
 		t.Fatalf("write script: %v", err)
@@ -661,6 +1140,7 @@ printf '%s\n' "$*" >> "${HY2_MOCK_LOG:?}"
 		t.Fatalf("mkdir bin dir: %v", err)
 	}
 	writeExecutable(t, filepath.Join(binDir, "iptables"), "#!/bin/sh\nexit 0\n")
+	writeExecutable(t, filepath.Join(binDir, "ufw"), "#!/bin/sh\nprintf 'Status: inactive\\n'\n")
 
 	oldWd, err := os.Getwd()
 	if err != nil {
@@ -672,6 +1152,7 @@ printf '%s\n' "$*" >> "${HY2_MOCK_LOG:?}"
 	}
 
 	t.Setenv("HY2_MOCK_LOG", logFile)
+	t.Setenv("HY2_MOCK_KEEP_LOG", keepFile)
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
 	db := database.GetDB()
@@ -708,9 +1189,9 @@ printf '%s\n' "$*" >> "${HY2_MOCK_LOG:?}"
 	if err != nil {
 		t.Fatalf("read log file: %v", err)
 	}
-	lines := strings.Fields(strings.TrimSpace(string(data)))
-	if len(lines) < 1 || lines[0] != "purge" {
-		t.Fatalf("expected first command to purge existing rules, got %q", string(data))
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 1 || lines[0] == "purge" {
+		t.Fatalf("rebuild must not globally purge rules before applying, got %q", string(data))
 	}
 
 	log := string(data)
@@ -725,5 +1206,33 @@ printf '%s\n' "$*" >> "${HY2_MOCK_LOG:?}"
 	}
 	if !strings.Contains(log, "apply endpoint-a 4200 4200 udp") {
 		t.Fatalf("endpoint port forwarding was not rebuilt:\n%s", log)
+	}
+	pruneIndex := -1
+	for i, line := range lines {
+		if strings.HasPrefix(line, "prune iptables ") {
+			pruneIndex = i
+			break
+		}
+	}
+	if pruneIndex < 0 {
+		t.Fatalf("rebuild did not prune stale rules after apply:\n%s", log)
+	}
+	for i, line := range lines {
+		if strings.HasPrefix(line, "apply ") && i > pruneIndex {
+			t.Fatalf("apply must complete before prune: %q", log)
+		}
+	}
+	keepData, err := os.ReadFile(keepFile)
+	if err != nil {
+		t.Fatalf("read prune keep list: %v", err)
+	}
+	wantKeep := []string{
+		managedForwardChainName(managedWebPortForwardTag),
+		managedForwardChainName(managedSubPortForwardTag),
+		managedForwardChainName("inbound-a"),
+		managedForwardChainName("endpoint-a"),
+	}
+	if got := strings.Split(strings.TrimSpace(string(keepData)), "\n"); !reflect.DeepEqual(got, wantKeep) {
+		t.Fatalf("prune keep list mismatch: got %v want %v", got, wantKeep)
 	}
 }

@@ -40,20 +40,20 @@ fi
 if [[ -z "${NOVAPANEL_MIHOMO_TEST_BINARY:-}" ]]; then
   case "$(uname -s)/$(uname -m)" in
     Darwin/arm64)
-      asset="mihomo-darwin-arm64-v1.19.31.gz"
-      digest="d131f44b3deb2a8356f7ac75048ad67a10d53243323951c4f3cda7b672922963"
+      asset="mihomo-darwin-arm64-v1.19.34.gz"
+      digest="1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c"
       ;;
     Linux/x86_64)
-      asset="mihomo-linux-amd64-v1.19.31.gz"
-      digest="d5e74bbddbdfff49a1aef7775bf5911da59f0d7196ed509a0ac914b3653dd5f1"
+      asset="mihomo-linux-amd64-v1.19.34.gz"
+      digest="223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc"
       ;;
     *) printf 'Set NOVAPANEL_MIHOMO_TEST_BINARY for this platform.\n' >&2; exit 1 ;;
   esac
   if [[ "$use_gh_api" == 1 ]]; then
-    gh api repos/MetaCubeX/mihomo/releases/tags/v1.19.31 > "$temporary/release.json"
+    gh api repos/MetaCubeX/mihomo/releases/tags/v1.19.34 > "$temporary/release.json"
   else
     curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 30 \
-      "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.19.31" -o "$temporary/release.json"
+      "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.19.34" -o "$temporary/release.json"
   fi
   asset_id="$(release_asset_id "$temporary/release.json" "$asset")"
   if [[ ! "$asset_id" =~ ^[0-9]+$ ]]; then

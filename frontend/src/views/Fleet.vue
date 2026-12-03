@@ -611,6 +611,7 @@ import { i18n } from '@/locales'
 import FleetTrafficHistory from '@/components/FleetTrafficHistory.vue'
 import FleetInboundDraftEditor from '@/components/FleetInboundDraftEditor.vue'
 import { createInbound, type Inbound } from '@/types/inbounds'
+import { dispatchFleetBatch, selectFleetBatchTargets } from '@/types/fleetBatch'
 import {
   trafficBudgetCap as resolveTrafficBudgetCap,
   trafficBudgetPercent as resolveTrafficBudgetPercent,
@@ -1363,44 +1364,40 @@ const openLogs = async (server: FleetServer) => {
 
 const runBatchAction = async (action: 'update' | 'restart') => {
   if (batchAction.value) return
-  const remoteTargets = remoteServers.value.filter((server) => server.reachable && server.enabled)
-  const localTarget = servers.value.find((server) => server.id === 'local' && server.reachable)
-  const targets = [...remoteTargets, ...(localTarget ? [localTarget] : [])]
+  const { targets, unavailableRemotes, localTarget } = selectFleetBatchTargets(servers.value)
+  const unavailableRemoteNames = unavailableRemotes
+    .map((server) => `${server.name} (${t('ui.fleet.batchOffline')})`)
+  const actionLabel = action === 'update' ? t('ui.common.update') : t('ui.common.restart')
   if (!targets.length) {
     batchMessageType.value = 'warning'
-    batchMessage.value = t('ui.fleet.noTargets')
+    batchMessage.value = unavailableRemoteNames.length
+      ? t('ui.fleet.remoteFailed', { names: unavailableRemoteNames.join('、'), action: actionLabel })
+      : t('ui.fleet.noTargets')
     return
   }
-  const actionLabel = action === 'update' ? t('ui.common.update') : t('ui.common.restart')
   const targetNames = targets.map((server) => server.name).join('、')
-  if (!window.confirm(t('ui.fleet.confirmBatch', { action: actionLabel, targets: targetNames }))) return
+  const unavailableNotice = unavailableRemoteNames.length
+    ? `${t('ui.fleet.remoteFailed', { names: unavailableRemoteNames.join('、'), action: actionLabel })}\n\n`
+    : ''
+  if (!window.confirm(unavailableNotice + t('ui.fleet.confirmBatch', { action: actionLabel, targets: targetNames }))) return
 
   batchAction.value = action
   batchMessageType.value = 'info'
   batchMessage.value = t('ui.fleet.preparing', { action: actionLabel, count: targets.length })
-  let remoteFailed = false
-  let localFailed = false
-  const failedRemoteNames: string[] = []
-
-  for (let index = 0; index < targets.length; index += 1) {
-    const server = targets[index]
-    if (server.id === 'local' && remoteFailed) break
-    batchMessage.value = t('ui.fleet.runningAction', { action: actionLabel, name: server.name, current: index + 1, total: targets.length })
-    const response = await HttpUtils.post('api/fleetAction', { id: server.id, action })
-    if (!response.success) {
-      if (server.id !== 'local') {
-        remoteFailed = true
-        failedRemoteNames.push(server.name)
-      }
-      else localFailed = true
+  const { failedRemoteNames, localFailed } = await dispatchFleetBatch(
+    targets,
+    server => HttpUtils.post('api/fleetAction', { id: server.id, action }),
+    (server, index) => {
+      batchMessage.value = t('ui.fleet.runningAction', { action: actionLabel, name: server.name, current: index + 1, total: targets.length })
+    },
+    (server, message) => {
       batchMessageType.value = 'error'
-      batchMessage.value = t('ui.fleet.actionFailed', { name: server.name, action: actionLabel, message: response.msg })
-      if (server.id !== 'local') continue
-      break
-    }
-  }
+      batchMessage.value = t('ui.fleet.actionFailed', { name: server.name, action: actionLabel, message })
+    },
+    unavailableRemoteNames,
+  )
 
-  if (remoteFailed) {
+  if (failedRemoteNames.length > 0) {
     batchAction.value = ''
     batchMessageType.value = 'warning'
     batchMessage.value = t('ui.fleet.remoteFailed', { names: failedRemoteNames.join(', '), action: actionLabel })

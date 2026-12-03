@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -49,6 +50,14 @@ type JsonService struct {
 	LinkService
 }
 
+type jsonSubscriptionSnapshot struct {
+	client         *model.Client
+	inbounds       []*model.Inbound
+	visibilityKey  string
+	otherConfig    string
+	updateInterval int
+}
+
 func (j *JsonService) GetJson(subId string, format string) (*string, []string, error) {
 	return j.GetJsonContext(context.Background(), subId, format)
 }
@@ -60,16 +69,34 @@ func (j *JsonService) GetJsonContext(ctx context.Context, subId string, format s
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	client, inDatas, err := j.getData(subId)
+	snapshot, err := readSubscriptionSnapshot(func() (jsonSubscriptionSnapshot, error) {
+		client, inbounds, err := j.getData(subId)
+		if err != nil {
+			return jsonSubscriptionSnapshot{}, err
+		}
+		visibilityKey, err := subscriptionVisibilityCacheKey(client)
+		if err != nil {
+			return jsonSubscriptionSnapshot{}, err
+		}
+		otherConfig, err := j.SettingService.GetSubJsonExt()
+		if err != nil {
+			return jsonSubscriptionSnapshot{}, err
+		}
+		updateInterval, err := j.SettingService.GetSubUpdates()
+		if err != nil {
+			return jsonSubscriptionSnapshot{}, err
+		}
+		return jsonSubscriptionSnapshot{
+			client: client, inbounds: inbounds, visibilityKey: visibilityKey,
+			otherConfig: otherConfig, updateInterval: updateInterval,
+		}, nil
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	visibilityKey, err := subscriptionVisibilityCacheKey(client)
-	if err != nil {
-		return nil, nil, err
-	}
-	cacheKey := "json:" + strings.TrimSpace(subId) + ":" + visibilityKey
-	if body, headers, ok := getCachedSubResult(cacheKey); ok {
+	client, inDatas := snapshot.Data.client, snapshot.Data.inbounds
+	cacheKey := "json:" + strings.TrimSpace(subId) + ":" + snapshot.Data.visibilityKey
+	if body, headers, ok := getCachedSubResultAtVersion(cacheKey, snapshot.Version); ok {
 		return body, headers, nil
 	}
 
@@ -111,7 +138,7 @@ func (j *JsonService) GetJsonContext(ctx context.Context, subId string, format s
 	}
 
 	// Add other objects from settings
-	if err := j.addOthers(&jsonConfig); err != nil {
+	if err := j.addOthersWithConfig(&jsonConfig, snapshot.Data.otherConfig); err != nil {
 		return nil, nil, err
 	}
 
@@ -125,13 +152,9 @@ func (j *JsonService) GetJsonContext(ctx context.Context, subId string, format s
 	}
 	resultStr := string(result)
 
-	updateInterval, err := j.SettingService.GetSubUpdates()
-	if err != nil {
-		return nil, nil, err
-	}
-	headers := getClientSubscriptionHeaders(client, updateInterval)
+	headers := getClientSubscriptionHeaders(client, snapshot.Data.updateInterval)
 
-	storeCachedSubResult(cacheKey, resultStr, headers)
+	storeCachedSubResultAtVersion(cacheKey, resultStr, headers, snapshot.Version)
 	return &resultStr, headers, nil
 }
 
@@ -193,9 +216,14 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 			}
 			var pass string
 			if method == "2022-blake3-aes-128-gcm" {
-				pass, _ = configs["shadowsocks16"].(map[string]interface{})["password"].(string)
+				credentials, _ := configs["shadowsocks16"].(map[string]interface{})
+				pass, _ = credentials["password"].(string)
 			} else {
-				pass, _ = configs["shadowsocks"].(map[string]interface{})["password"].(string)
+				credentials, _ := configs["shadowsocks"].(map[string]interface{})
+				pass, _ = credentials["password"].(string)
+			}
+			if pass == "" {
+				return nil, nil, fmt.Errorf("shadowsocks credentials missing for inbound %q", inData.Tag)
 			}
 			userPass = append(userPass, pass)
 			outbound["password"] = strings.Join(userPass, ":")
@@ -310,7 +338,14 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 					return nil, nil, fmt.Errorf("copy outbound for inbound %q address %d: %w", inData.Tag, index+1, err)
 				}
 				// Change and push copied config.
-				newOut["server"], _ = addr["server"].(string)
+				server, _ := addr["server"].(string)
+				if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
+					unwrapped := server[1 : len(server)-1]
+					if ip, parseErr := netip.ParseAddr(unwrapped); parseErr == nil && ip.Is6() {
+						server = unwrapped
+					}
+				}
+				newOut["server"] = server
 				port, _ := addr["server_port"].(float64)
 				newOut["server_port"] = int(port)
 
@@ -472,7 +507,7 @@ func (j *JsonService) addDefaultOutbounds(outbounds *[]map[string]interface{}, o
 	*outbounds = append(outbound, *outbounds...)
 }
 
-func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
+func (j *JsonService) addOthersWithConfig(jsonConfig *map[string]interface{}, othersStr string) error {
 	rules_start := []interface{}{
 		map[string]interface{}{
 			"action": "sniff",
@@ -496,17 +531,12 @@ func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
 		"rules":                 rules_start,
 	}
 
-	othersStr, err := j.SettingService.GetSubJsonExt()
-	if err != nil {
-		return err
-	}
 	if len(othersStr) == 0 {
 		(*jsonConfig)["route"] = route
 		return nil
 	}
 	var othersJson map[string]interface{}
-	err = json.Unmarshal([]byte(othersStr), &othersJson)
-	if err != nil {
+	if err := json.Unmarshal([]byte(othersStr), &othersJson); err != nil {
 		return err
 	}
 	if _, ok := othersJson["log"]; ok {

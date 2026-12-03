@@ -3,6 +3,7 @@ package sub
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/CatMsg/NovaPanel/database/model"
@@ -64,6 +65,15 @@ const ProxyGroups = `- name: Proxy
   tolerance: 50
 `
 
+type clashSubscriptionSnapshot struct {
+	client         *model.Client
+	inbounds       []*model.Inbound
+	visibilityKey  string
+	showInfo       bool
+	basicConfig    string
+	updateInterval int
+}
+
 func (s *ClashService) GetClash(subId string, requestHosts ...string) (*string, []string, error) {
 	return s.GetClashContext(context.Background(), subId, requestHosts...)
 }
@@ -79,15 +89,37 @@ func (s *ClashService) GetClashContext(ctx context.Context, subId string, reques
 	if len(requestHosts) > 0 {
 		hostname = strings.TrimSpace(requestHosts[0])
 	}
-	client, inDatas, err := s.getData(subId)
+	snapshot, err := readSubscriptionSnapshot(func() (clashSubscriptionSnapshot, error) {
+		client, inbounds, err := s.getData(subId)
+		if err != nil {
+			return clashSubscriptionSnapshot{}, err
+		}
+		visibilityKey, err := subscriptionVisibilityCacheKey(client)
+		if err != nil {
+			return clashSubscriptionSnapshot{}, err
+		}
+		showInfo, err := s.SettingService.GetSubShowInfo()
+		if err != nil {
+			return clashSubscriptionSnapshot{}, err
+		}
+		basicConfig, err := s.getClashConfig()
+		if err != nil || len(basicConfig) == 0 {
+			basicConfig = basicClashConfig
+		}
+		updateInterval, err := s.SettingService.GetSubUpdates()
+		if err != nil {
+			return clashSubscriptionSnapshot{}, err
+		}
+		return clashSubscriptionSnapshot{
+			client: client, inbounds: inbounds, visibilityKey: visibilityKey,
+			showInfo: showInfo, basicConfig: basicConfig, updateInterval: updateInterval,
+		}, nil
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	visibilityKey, err := subscriptionVisibilityCacheKey(client)
-	if err != nil {
-		return nil, nil, err
-	}
-	cacheKey := "clash:" + strings.TrimSpace(subId) + ":" + hostname + ":" + visibilityKey
+	client, inDatas := snapshot.Data.client, snapshot.Data.inbounds
+	cacheKey := "clash:" + strings.TrimSpace(subId) + ":" + hostname + ":" + snapshot.Data.visibilityKey
 	cacheable := true
 	for _, inbound := range inDatas {
 		if inbound.Type == "masque" && strings.Contains(string(inbound.OutJson), `"nova_mihomo"`) {
@@ -97,7 +129,7 @@ func (s *ClashService) GetClashContext(ctx context.Context, subId string, reques
 		}
 	}
 	if cacheable {
-		if body, headers, ok := getCachedSubResult(cacheKey); ok {
+		if body, headers, ok := getCachedSubResultAtVersion(cacheKey, snapshot.Version); ok {
 			return body, headers, nil
 		}
 	}
@@ -129,24 +161,17 @@ func (s *ClashService) GetClashContext(ctx context.Context, subId string, reques
 			*outTags = append(*outTags, tag)
 		}
 	}
-	showInfo, _ := s.SettingService.GetSubShowInfo()
-	decorateSubscriptionOutboundTags(outbounds, outTags, client, showInfo)
+	decorateSubscriptionOutboundTags(outbounds, outTags, client, snapshot.Data.showInfo)
 
-	basicConfig, err := s.getClashConfig()
-	if err != nil || len(basicConfig) == 0 {
-		basicConfig = basicClashConfig
-	}
-
-	resultStr, err := s.ConvertToClashMeta(outbounds, basicConfig)
+	resultStr, err := s.ConvertToClashMeta(outbounds, snapshot.Data.basicConfig)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	updateInterval, _ := s.SettingService.GetSubUpdates()
-	headers := getClientSubscriptionHeaders(client, updateInterval)
+	headers := getClientSubscriptionHeaders(client, snapshot.Data.updateInterval)
 
 	if cacheable {
-		storeCachedSubResult(cacheKey, resultStr, headers)
+		storeCachedSubResultAtVersion(cacheKey, resultStr, headers, snapshot.Version)
 	}
 	return &resultStr, headers, nil
 }
@@ -385,7 +410,7 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 			}
 
 			// Add reality if exists
-			if reality, ok := tls["reality"].(map[string]interface{}); ok && reality["enabled"].(bool) {
+			if reality, ok := tls["reality"].(map[string]interface{}); ok && reality["enabled"] == true {
 				reality_opts := make(map[string]interface{})
 				if pbk, ok := reality["public_key"].(string); ok {
 					reality_opts["public-key"] = pbk
@@ -413,11 +438,15 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 				proxy["skip-cert-verify"] = insecure
 			}
 			// ech outbounds
-			if ech, ok := tls["ech"].(map[string]interface{}); ok && ech["enabled"].(bool) {
+			if ech, ok := tls["ech"].(map[string]interface{}); ok && ech["enabled"] == true {
 				ech_config, _ := ech["config"].([]interface{})
 				ech_string := ""
 				for i := 1; i < len(ech_config)-1; i++ {
-					ech_string += ech_config[i].(string)
+					line, ok := ech_config[i].(string)
+					if !ok {
+						return "", fmt.Errorf("proxy %q has invalid ECH config entry", obMap["tag"])
+					}
+					ech_string += line
 				}
 				proxy["ech-opts"] = map[string]interface{}{
 					"enable": true,
@@ -432,12 +461,12 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 			switch tt {
 			case "http":
 				httpOpts := make(map[string]interface{})
-				if path, ok := transport["path"].([]interface{}); ok {
+				if path, ok := transport["path"].([]interface{}); ok && len(path) > 0 {
 					httpOpts["path"] = path[0]
 				} else if path, ok := transport["path"].(string); ok {
 					httpOpts["path"] = path
 				}
-				if host, ok := transport["host"].([]interface{}); ok {
+				if host, ok := transport["host"].([]interface{}); ok && len(host) > 0 {
 					httpOpts["host"] = host[0]
 				}
 				if isTls {
@@ -445,7 +474,14 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 					proxy["h2-opts"] = httpOpts
 				} else {
 					proxy["network"] = "http"
-					proxy["http-opts"] = map[string]interface{}{"path": []interface{}{httpOpts["path"]}, "host": httpOpts["host"]}
+					plainOpts := make(map[string]interface{})
+					if path, ok := httpOpts["path"]; ok {
+						plainOpts["path"] = []interface{}{path}
+					}
+					if host, ok := httpOpts["host"]; ok {
+						plainOpts["host"] = host
+					}
+					proxy["http-opts"] = plainOpts
 				}
 			case "ws", "httpupgrade":
 				proxy["network"] = "ws"

@@ -13,7 +13,7 @@ type Inbound struct {
 
 	// Foreign key to tls table
 	TlsId uint `json:"tls_id" form:"tls_id"`
-	Tls   *Tls `json:"tls" form:"tls" gorm:"foreignKey:TlsId;references:Id"`
+	Tls   *Tls `json:"tls" form:"tls" gorm:"foreignKey:TlsId;references:Id;-:migration"`
 
 	// MASQUE owns its ECDSA identity. Keep the private material out of every
 	// API/subscription JSON representation while persisting it with the inbound.

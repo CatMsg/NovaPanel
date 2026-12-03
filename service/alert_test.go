@@ -56,6 +56,56 @@ func TestSaveAlertSettingsRequiresTelegramAndPreservesToken(t *testing.T) {
 	}
 }
 
+func TestSaveAlertSettingsRejectsOversizedCredentialsWithoutReplacingExistingValues(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "alerts-size-limit.db")); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	svc := &AlertService{}
+	if err := svc.SaveAlertSettings(AlertSettings{
+		Enabled: true, TelegramToken: "valid-token", TelegramChatID: "123456",
+		IntervalMinutes: 5, CooldownMinutes: 60,
+	}); err != nil {
+		t.Fatalf("save baseline settings: %v", err)
+	}
+
+	for _, test := range []struct {
+		name     string
+		settings AlertSettings
+	}{
+		{
+			name: "token",
+			settings: AlertSettings{
+				Enabled: true, TelegramToken: strings.Repeat("t", maxAlertTelegramTokenBytes+1), TelegramChatID: "654321",
+				IntervalMinutes: 5, CooldownMinutes: 60,
+			},
+		},
+		{
+			name: "chat ID",
+			settings: AlertSettings{
+				Enabled: true, TelegramChatID: strings.Repeat("c", maxAlertTelegramChatIDBytes+1),
+				IntervalMinutes: 5, CooldownMinutes: 60,
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := svc.SaveAlertSettings(test.settings); err == nil {
+				t.Fatal("oversized credential was accepted")
+			}
+			storedToken, err := svc.getString("alertTelegramToken")
+			if err != nil {
+				t.Fatalf("read stored token: %v", err)
+			}
+			storedChatID, err := svc.getString("alertTelegramChatID")
+			if err != nil {
+				t.Fatalf("read stored chat ID: %v", err)
+			}
+			if storedToken != "valid-token" || storedChatID != "123456" {
+				t.Fatalf("rejected update changed stored values: token=%q chatID=%q", storedToken, storedChatID)
+			}
+		})
+	}
+}
+
 func TestPostAlertJSON(t *testing.T) {
 	var payload map[string]string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

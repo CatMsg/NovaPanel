@@ -2,15 +2,17 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CatMsg/NovaPanel/database/model"
 )
@@ -96,11 +98,91 @@ func TestHy2ForwardScriptAllowsPurgeWithoutTag(t *testing.T) {
 	}
 }
 
-func TestRunHy2ForwardScriptIptables(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("hy2 forwarding script is only exercised on linux")
+func TestHy2ForwardScriptFailsClosedWhenUFWStatusCannotBeRead(t *testing.T) {
+	repoRoot := mustRepoRoot(t)
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
 	}
+	installSha256sumCompat(t, binDir)
+	logFile := filepath.Join(workDir, "iptables.log")
+	for _, name := range []string{"iptables", "ip6tables"} {
+		script := `#!/bin/sh
+printf '%s\n' "$*" >> "$HY2_MOCK_LOG"
+`
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755); err != nil {
+			t.Fatalf("write mock %s: %v", name, err)
+		}
+	}
+	ufw := `#!/bin/sh
+echo 'simulated status permission failure' >&2
+exit 7
+`
+	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte(ufw), 0o755); err != nil {
+		t.Fatalf("write failing UFW mock: %v", err)
+	}
+	env := append(os.Environ(),
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"HY2_FORWARD_BACKEND=auto",
+		"HY2_MOCK_LOG="+logFile,
+	)
+	err := runHy2ForwardScriptWithEnv(repoRoot, env, "apply", "ufw-status-failure", 12345, []int{443})
+	if err == nil || !strings.Contains(err.Error(), "failed to inspect UFW status (exit 7)") {
+		t.Fatalf("expected an explicit UFW status error instead of backend fallback, got %v", err)
+	}
+	if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+		t.Fatalf("iptables was touched after UFW status failed: %v", err)
+	}
+}
 
+func TestReadUFWStateRequiresAnExactStatusLine(t *testing.T) {
+	script, err := os.ReadFile(filepath.Join(mustRepoRoot(t), "scripts", "hy2-forward.sh"))
+	if err != nil {
+		t.Fatalf("read forwarding script: %v", err)
+	}
+	text := string(script)
+	start := strings.Index(text, "read_ufw_state() {")
+	if start < 0 {
+		t.Fatal("read_ufw_state function not found")
+	}
+	relativeEnd := strings.Index(text[start:], "\n}\n")
+	if relativeEnd < 0 {
+		t.Fatal("read_ufw_state function is not terminated")
+	}
+	function := text[start : start+relativeEnd+3]
+
+	tests := []struct {
+		name    string
+		status  string
+		want    string
+		wantErr bool
+	}{
+		{name: "active", status: "Status: active", want: "active"},
+		{name: "inactive", status: "Status: inactive", want: "inactive"},
+		{name: "trimmed case-insensitive active", status: "  status: ACTIVE  ", want: "active"},
+		{name: "active prefix is not a valid state", status: "Status: actively enabled", wantErr: true},
+		{name: "unknown state", status: "Status: disabled", wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := exec.Command("bash", "-c", "ufw() { printf '%s\\n' \"${UFW_TEST_STATUS}\"; }\n"+function+"\nread_ufw_state")
+			cmd.Env = append(os.Environ(), "UFW_TEST_STATUS="+test.status)
+			output, err := cmd.CombinedOutput()
+			if test.wantErr {
+				if err == nil || !strings.Contains(string(output), "failed to determine UFW status") {
+					t.Fatalf("expected unknown UFW state to fail closed, err=%v output=%q", err, output)
+				}
+				return
+			}
+			if err != nil || string(output) != test.want {
+				t.Fatalf("read_ufw_state() = %q, %v; want %q", output, err, test.want)
+			}
+		})
+	}
+}
+
+func TestRunHy2ForwardScriptIptables(t *testing.T) {
 	repoRoot := mustRepoRoot(t)
 	oldWd, _ := os.Getwd()
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
@@ -117,6 +199,7 @@ func TestRunHy2ForwardScriptIptables(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatalf("mkdir state: %v", err)
 	}
+	installSha256sumCompat(t, binDir)
 
 	logFile := filepath.Join(workDir, "iptables.log")
 	mockIptables := mockIptablesScript(t)
@@ -126,8 +209,8 @@ func TestRunHy2ForwardScriptIptables(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(binDir, "ip6tables"), []byte(mockIptables), 0o755); err != nil {
 		t.Fatalf("write mock ip6tables: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte("#!/usr/bin/env bash\nexit 1\n"), 0o755); err != nil {
-		t.Fatalf("write unavailable ufw mock: %v", err)
+	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte("#!/usr/bin/env bash\nprintf 'Status: inactive\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write inactive ufw mock: %v", err)
 	}
 
 	env := append(os.Environ(),
@@ -174,11 +257,139 @@ func TestRunHy2ForwardScriptIptables(t *testing.T) {
 	}
 }
 
-func TestRunHy2ForwardScriptNftables(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("hy2 forwarding script is only exercised on linux")
+func TestRunHy2ForwardScriptIptablesSurfacesChainSetupFailures(t *testing.T) {
+	repoRoot := mustRepoRoot(t)
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	stateDir := filepath.Join(workDir, "state")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	installSha256sumCompat(t, binDir)
+	for _, bin := range []string{"iptables", "ip6tables"} {
+		if err := os.WriteFile(filepath.Join(binDir, bin), []byte(mockIptablesScript(t)), 0o755); err != nil {
+			t.Fatalf("write mock %s: %v", bin, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte("#!/usr/bin/env bash\nprintf 'Status: inactive\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write inactive ufw mock: %v", err)
 	}
 
+	baseEnv := append(os.Environ(),
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"HY2_FORWARD_BACKEND=iptables",
+		"HY2_MOCK_LOG="+filepath.Join(workDir, "iptables.log"),
+		"HY2_MOCK_STATE_DIR="+stateDir,
+	)
+	createFailureEnv := append(append([]string(nil), baseEnv...), "HY2_MOCK_FAIL_CREATE=1")
+	if err := runHy2ForwardScriptWithEnv(repoRoot, createFailureEnv, "apply", "iptables-create-failure", 12345, []int{443}); err == nil || !strings.Contains(err.Error(), "failed to create managed firewall chain") {
+		t.Fatalf("expected chain-create failure to be surfaced, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "iptables.chain_name")); !os.IsNotExist(err) {
+		t.Fatalf("failed chain creation unexpectedly left state: %v", err)
+	}
+
+	if err := runHy2ForwardScriptWithEnv(repoRoot, baseEnv, "apply", "iptables-flush-failure", 12345, []int{443}); err != nil {
+		t.Fatalf("seed existing chain: %v", err)
+	}
+	flushFailureEnv := append(append([]string(nil), baseEnv...), "HY2_MOCK_FAIL_FLUSH=1")
+	if err := runHy2ForwardScriptWithEnv(repoRoot, flushFailureEnv, "apply", "iptables-flush-failure", 12345, []int{8443}); err == nil || !strings.Contains(err.Error(), "failed to flush managed firewall chain") {
+		t.Fatalf("expected chain-flush failure to be surfaced, got %v", err)
+	}
+}
+
+func TestHy2ForwardPurgeFailsPromptlyWhenIptablesDeleteFails(t *testing.T) {
+	repoRoot := mustRepoRoot(t)
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	stateDir := filepath.Join(workDir, "state")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	installSha256sumCompat(t, binDir)
+	for _, bin := range []string{"iptables", "ip6tables"} {
+		if err := os.WriteFile(filepath.Join(binDir, bin), []byte(mockIptablesScript(t)), 0o755); err != nil {
+			t.Fatalf("write mock %s: %v", bin, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte("#!/usr/bin/env bash\nprintf 'Status: inactive\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write inactive ufw mock: %v", err)
+	}
+	env := append(os.Environ(),
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"HY2_FORWARD_BACKEND=iptables",
+		"HY2_MOCK_LOG="+filepath.Join(workDir, "iptables.log"),
+		"HY2_MOCK_STATE_DIR="+stateDir,
+	)
+	if err := runHy2ForwardScriptWithEnv(repoRoot, env, "apply", "purge-failure", 12345, []int{443}); err != nil {
+		t.Fatalf("seed managed firewall rules: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", filepath.Join(repoRoot, "scripts", "hy2-forward.sh"), "purge")
+	cmd.Env = append(env, "HY2_MOCK_FAIL_DELETE=1")
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("purge unexpectedly succeeded despite failed iptables deletion: %s", output)
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("purge hung after iptables deletion failed: %s", output)
+	}
+	if !strings.Contains(string(output), "failed to remove firewall rule") {
+		t.Fatalf("purge did not report the failed deletion: %v\n%s", err, output)
+	}
+}
+
+func TestHy2ForwardPurgeFailsWhenIptablesChainInspectionFails(t *testing.T) {
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	for _, name := range []string{"iptables", "ip6tables"} {
+		mock := "#!/bin/sh\necho 'mocked chain listing failure' >&2\nexit 7\n"
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(mock), 0o755); err != nil {
+			t.Fatalf("write mock %s: %v", name, err)
+		}
+	}
+
+	cmd := exec.Command("bash", filepath.Join(mustRepoRoot(t), "scripts", "hy2-forward.sh"), "purge")
+	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+	output, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "failed to inspect managed iptables chains before purge (exit 7)") {
+		t.Fatalf("purge must report chain-list failure rather than treating it as empty: err=%v output=%q", err, output)
+	}
+}
+
+func TestHy2ForwardPurgeAllowsMissingIptablesNatTable(t *testing.T) {
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	for _, name := range []string{"iptables", "ip6tables"} {
+		mock := "#!/bin/sh\necho \"iptables v1.8.9 (nf_tables): table 'nat' does not exist\" >&2\nexit 3\n"
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(mock), 0o755); err != nil {
+			t.Fatalf("write mock %s: %v", name, err)
+		}
+	}
+
+	cmd := exec.Command("bash", filepath.Join(mustRepoRoot(t), "scripts", "hy2-forward.sh"), "purge")
+	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("purge should treat a missing NAT table as empty, got %v: %s", err, output)
+	}
+}
+
+func TestRunHy2ForwardScriptNftables(t *testing.T) {
 	repoRoot := mustRepoRoot(t)
 	oldWd, _ := os.Getwd()
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
@@ -195,14 +406,15 @@ func TestRunHy2ForwardScriptNftables(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatalf("mkdir state: %v", err)
 	}
+	installSha256sumCompat(t, binDir)
 
 	logFile := filepath.Join(workDir, "nft.log")
 	mockNft := mockNftScript(t)
 	if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte(mockNft), 0o755); err != nil {
 		t.Fatalf("write mock nft: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte("#!/usr/bin/env bash\nexit 1\n"), 0o755); err != nil {
-		t.Fatalf("write unavailable ufw mock: %v", err)
+	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte("#!/usr/bin/env bash\nprintf 'Status: inactive\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write inactive ufw mock: %v", err)
 	}
 
 	env := append(os.Environ(),
@@ -229,6 +441,81 @@ func TestRunHy2ForwardScriptNftables(t *testing.T) {
 
 	if err := runHy2ForwardScriptWithEnv(repoRoot, env, "remove", tag, 0, nil); err != nil {
 		t.Fatalf("remove failed: %v", err)
+	}
+}
+
+func TestRunHy2ForwardScriptNftablesSurfacesSetupFailures(t *testing.T) {
+	repoRoot := mustRepoRoot(t)
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	stateDir := filepath.Join(workDir, "state")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	installSha256sumCompat(t, binDir)
+	if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte(mockNftScript(t)), 0o755); err != nil {
+		t.Fatalf("write mock nft: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte("#!/usr/bin/env bash\nprintf 'Status: inactive\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write inactive ufw mock: %v", err)
+	}
+
+	baseEnv := append(os.Environ(),
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"HY2_FORWARD_BACKEND=nftables",
+		"HY2_MOCK_LOG="+filepath.Join(workDir, "nft.log"),
+		"HY2_MOCK_STATE_DIR="+stateDir,
+	)
+	tableFailureEnv := append(append([]string(nil), baseEnv...), "HY2_MOCK_FAIL_NFT_ADD_TABLE=1")
+	if err := runHy2ForwardScriptWithEnv(repoRoot, tableFailureEnv, "apply", "nft-table-failure", 12345, []int{443}); err == nil || !strings.Contains(err.Error(), "failed to create nftables ip nat table") {
+		t.Fatalf("expected nft table-create failure to be surfaced, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "ip.table")); !os.IsNotExist(err) {
+		t.Fatalf("failed nft table creation unexpectedly left state: %v", err)
+	}
+
+	if err := runHy2ForwardScriptWithEnv(repoRoot, baseEnv, "apply", "nft-chain-failure", 12345, []int{443}); err != nil {
+		t.Fatalf("seed nft table and chain: %v", err)
+	}
+	deleteFailureEnv := append(append([]string(nil), baseEnv...), "HY2_MOCK_FAIL_NFT_DELETE=1")
+	if err := runHy2ForwardScriptWithEnv(repoRoot, deleteFailureEnv, "apply", "nft-chain-failure", 12345, []int{8443}); err == nil || !strings.Contains(err.Error(), "failed to replace nftables ip nat chain") {
+		t.Fatalf("expected nft chain-replacement failure to be surfaced, got %v", err)
+	}
+}
+
+func TestRunHy2ForwardScriptNftablesSurfacesRemoveFailure(t *testing.T) {
+	repoRoot := mustRepoRoot(t)
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	stateDir := filepath.Join(workDir, "state")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	installSha256sumCompat(t, binDir)
+	if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte(mockNftScript(t)), 0o755); err != nil {
+		t.Fatalf("write mock nft: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte("#!/usr/bin/env bash\nprintf 'Status: inactive\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write inactive ufw mock: %v", err)
+	}
+	baseEnv := append(os.Environ(),
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"HY2_FORWARD_BACKEND=nftables",
+		"HY2_MOCK_LOG="+filepath.Join(workDir, "nft.log"),
+		"HY2_MOCK_STATE_DIR="+stateDir,
+	)
+	if err := runHy2ForwardScriptWithEnv(repoRoot, baseEnv, "apply", "nft-remove-failure", 12345, []int{443}); err != nil {
+		t.Fatalf("seed nft table and chain: %v", err)
+	}
+	deleteFailureEnv := append(append([]string(nil), baseEnv...), "HY2_MOCK_FAIL_NFT_DELETE=1")
+	if err := runHy2ForwardScriptWithEnv(repoRoot, deleteFailureEnv, "remove", "nft-remove-failure", 12345, []int{443}); err == nil || !strings.Contains(err.Error(), "failed to delete nftables ip nat chain") || !strings.Contains(err.Error(), "(exit 2)") {
+		t.Fatalf("expected nft chain-remove failure to be surfaced, got %v", err)
 	}
 }
 
@@ -344,6 +631,189 @@ COMMIT
 	}
 	if bytes.Contains(cleanedUserRules, []byte(markerHex)) || !bytes.Contains(cleanedUserRules, []byte("--dport 9527")) {
 		t.Fatalf("ufw remove did not selectively clean managed allow rules:\n%s", string(cleanedUserRules))
+	}
+}
+
+func TestHy2ForwardPrunePreservesCurrentAndUnmanagedUFWRules(t *testing.T) {
+	repoRoot := mustRepoRoot(t)
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	etcDir := filepath.Join(workDir, "etc", "ufw")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.MkdirAll(etcDir, 0o755); err != nil {
+		t.Fatalf("mkdir ufw: %v", err)
+	}
+
+	logFile := filepath.Join(workDir, "ufw-prune.log")
+	for name, content := range map[string]string{
+		"ufw":       mockUfwScript(t),
+		"iptables":  "#!/bin/sh\nexit 0\n",
+		"ip6tables": "#!/bin/sh\nexit 0\n",
+		"nft":       "#!/bin/sh\necho 'No such file or directory' >&2\nexit 1\n",
+		"chmod":     "#!/bin/sh\nexit 0\n",
+		"chown":     "#!/bin/sh\nexit 0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(content), 0o755); err != nil {
+			t.Fatalf("write mock %s: %v", name, err)
+		}
+	}
+
+	stale := hy2ChainName("prune-stale")
+	kept := hy2ChainName("prune-kept")
+	unknown := "NPHY2_not-a-hash"
+	state := strings.Join([]string{
+		"443/tcp|NovaPanel " + stale,
+		"8443/tcp|NovaPanel " + kept,
+		"9443/tcp|NovaPanel " + unknown,
+	}, "\n") + "\n"
+	if err := os.WriteFile(logFile+".state", []byte(state), 0o600); err != nil {
+		t.Fatalf("seed UFW rule state: %v", err)
+	}
+
+	beforeRules := strings.Join([]string{
+		"*nat",
+		":PREROUTING ACCEPT [0:0]",
+		"# NOVAPANEL HY2 BEGIN " + stale,
+		"-A PREROUTING -p tcp --dport 443 -j REDIRECT --to-ports 8443",
+		"# NOVAPANEL HY2 END " + stale,
+		"# NOVAPANEL HY2 BEGIN " + kept,
+		"-A PREROUTING -p tcp --dport 8443 -j REDIRECT --to-ports 8443",
+		"# NOVAPANEL HY2 END " + kept,
+		"# NOVAPANEL HY2 BEGIN " + unknown,
+		"-A PREROUTING -p tcp --dport 9443 -j REDIRECT --to-ports 8443",
+		"# NOVAPANEL HY2 END " + unknown,
+		"-A PREROUTING -p tcp --dport 22 -j ACCEPT # administrator rule",
+		"COMMIT",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(etcDir, "before.rules"), []byte(beforeRules), 0o644); err != nil {
+		t.Fatalf("seed UFW before.rules: %v", err)
+	}
+
+	scriptCopy, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "hy2-forward.sh"))
+	if err != nil {
+		t.Fatalf("read firewall script: %v", err)
+	}
+	replaced := strings.NewReplacer(
+		"/etc/ufw/before.rules", filepath.Join(etcDir, "before.rules"),
+		"/etc/ufw/before6.rules", filepath.Join(etcDir, "before6.rules"),
+		"/etc/ufw/user.rules", filepath.Join(etcDir, "user.rules"),
+		"/etc/ufw/user6.rules", filepath.Join(etcDir, "user6.rules"),
+	).Replace(string(scriptCopy))
+	scriptPath := filepath.Join(workDir, "hy2-forward.sh")
+	if err := os.WriteFile(scriptPath, []byte(replaced), 0o755); err != nil {
+		t.Fatalf("write firewall script copy: %v", err)
+	}
+	keepPath := filepath.Join(workDir, "keep.list")
+	if err := os.WriteFile(keepPath, []byte(kept+"\n"), 0o600); err != nil {
+		t.Fatalf("write keep list: %v", err)
+	}
+
+	cmd := exec.Command("bash", scriptPath, "prune", "ufw", keepPath)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(),
+		"PATH="+binDir+":/usr/bin:/bin",
+		"HY2_MOCK_LOG="+logFile,
+		"HY2_FORWARD_BACKEND=auto",
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("prune UFW failed: %v\n%s", err, output)
+	}
+
+	cleaned, err := os.ReadFile(filepath.Join(etcDir, "before.rules"))
+	if err != nil {
+		t.Fatalf("read pruned UFW rules: %v", err)
+	}
+	content := string(cleaned)
+	if strings.Contains(content, "BEGIN "+stale) || !strings.Contains(content, "BEGIN "+kept) || !strings.Contains(content, "BEGIN "+unknown) || !strings.Contains(content, "administrator rule") {
+		t.Fatalf("prune did not preserve only desired and unmanaged UFW blocks:\n%s", content)
+	}
+
+	cleanedState, err := os.ReadFile(logFile + ".state")
+	if err != nil {
+		t.Fatalf("read pruned UFW allow rules: %v", err)
+	}
+	if strings.Contains(string(cleanedState), stale) || !strings.Contains(string(cleanedState), kept) || !strings.Contains(string(cleanedState), unknown) {
+		t.Fatalf("prune changed the wrong UFW allow rules:\n%s", cleanedState)
+	}
+}
+
+func TestHy2ForwardPurgeSurfacesUFWDeleteFailures(t *testing.T) {
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	etcDir := filepath.Join(workDir, "etc", "ufw")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.MkdirAll(etcDir, 0o755); err != nil {
+		t.Fatalf("mkdir ufw: %v", err)
+	}
+	logFile := filepath.Join(workDir, "ufw.log")
+	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte(mockUfwScript(t)), 0o755); err != nil {
+		t.Fatalf("write mock ufw: %v", err)
+	}
+	scriptCopy, err := os.ReadFile(filepath.Join(mustRepoRoot(t), "scripts", "hy2-forward.sh"))
+	if err != nil {
+		t.Fatalf("read script: %v", err)
+	}
+	replaced := strings.NewReplacer(
+		"/etc/ufw/before.rules", filepath.Join(etcDir, "before.rules"),
+		"/etc/ufw/before6.rules", filepath.Join(etcDir, "before6.rules"),
+		"/etc/ufw/user.rules", filepath.Join(etcDir, "user.rules"),
+		"/etc/ufw/user6.rules", filepath.Join(etcDir, "user6.rules"),
+	).Replace(string(scriptCopy))
+	scriptPath := filepath.Join(workDir, "hy2-forward.sh")
+	if err := os.WriteFile(scriptPath, []byte(replaced), 0o755); err != nil {
+		t.Fatalf("write script copy: %v", err)
+	}
+	if err := os.WriteFile(logFile+".state", []byte("443/tcp|NovaPanel NPHY2_deadbeef\n"), 0o644); err != nil {
+		t.Fatalf("seed UFW state: %v", err)
+	}
+
+	cmd := exec.Command("bash", scriptPath, "purge")
+	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "HY2_MOCK_LOG="+logFile, "HY2_MOCK_FAIL_UFW_DELETE=1")
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("purge unexpectedly succeeded despite failed UFW deletion: %s", output)
+	}
+	if !strings.Contains(string(output), "failed to delete managed UFW rule") {
+		t.Fatalf("purge did not report the failed UFW deletion: %v\n%s", err, output)
+	}
+}
+
+func TestHy2ForwardPurgeSurfacesNftablesDeleteFailures(t *testing.T) {
+	repoRoot := mustRepoRoot(t)
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	stateDir := filepath.Join(workDir, "state")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	installSha256sumCompat(t, binDir)
+	if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte(mockNftScript(t)), 0o755); err != nil {
+		t.Fatalf("write mock nft: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte("#!/usr/bin/env bash\nprintf 'Status: inactive\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write inactive ufw mock: %v", err)
+	}
+	env := append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "HY2_FORWARD_BACKEND=nftables", "HY2_MOCK_LOG="+filepath.Join(workDir, "nft.log"), "HY2_MOCK_STATE_DIR="+stateDir)
+	if err := runHy2ForwardScriptWithEnv(repoRoot, env, "apply", "nft-purge-failure", 12345, []int{443}); err != nil {
+		t.Fatalf("seed nftables chain: %v", err)
+	}
+
+	cmd := exec.Command("bash", filepath.Join(repoRoot, "scripts", "hy2-forward.sh"), "purge")
+	cmd.Env = append(env, "HY2_MOCK_FAIL_NFT_DELETE=1")
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("purge unexpectedly succeeded despite failed nftables deletion: %s", output)
+	}
+	if !strings.Contains(string(output), "failed to delete NovaPanel nftables chain") {
+		t.Fatalf("purge did not report the failed nftables deletion: %v\n%s", err, output)
 	}
 }
 
@@ -486,6 +956,21 @@ func mustRepoRoot(t *testing.T) string {
 	return filepath.Clean(filepath.Join(wd, ".."))
 }
 
+func installSha256sumCompat(t *testing.T, binDir string) {
+	t.Helper()
+	if _, err := exec.LookPath("sha256sum"); err == nil {
+		return
+	}
+	shasumPath, err := exec.LookPath("shasum")
+	if err != nil {
+		t.Fatalf("neither sha256sum nor shasum is available for the mocked firewall test: %v", err)
+	}
+	shim := fmt.Sprintf("#!/bin/sh\nexec %q -a 256 \"$@\"\n", shasumPath)
+	if err := os.WriteFile(filepath.Join(binDir, "sha256sum"), []byte(shim), 0o755); err != nil {
+		t.Fatalf("write sha256sum compatibility shim: %v", err)
+	}
+}
+
 func runHy2ForwardScriptWithEnv(repoRoot string, env []string, action string, tag string, listenPort int, ports []int) error {
 	workDir, err := os.MkdirTemp("", "hy2-forward-test-*")
 	if err != nil {
@@ -549,10 +1034,22 @@ fi
 
 case "${1:-}" in
   -N)
+    if [[ "${HY2_MOCK_FAIL_CREATE:-0}" == "1" ]]; then
+      echo "mocked iptables chain-create failure" >&2
+      exit 2
+    fi
+    if [[ -f "$chain_name_file" ]]; then
+      echo "chain already exists" >&2
+      exit 1
+    fi
     printf '%s' "${2:-}" > "$chain_name_file"
     : > "$rules_file"
     ;;
   -F)
+    if [[ "${HY2_MOCK_FAIL_FLUSH:-0}" == "1" ]]; then
+      echo "mocked iptables chain-flush failure" >&2
+      exit 2
+    fi
     : > "$rules_file"
     ;;
   -X)
@@ -569,9 +1066,17 @@ case "${1:-}" in
     fi
     ;;
   -D)
+    if [[ "${HY2_MOCK_FAIL_DELETE:-0}" == "1" ]]; then
+      echo "mocked iptables delete failure" >&2
+      exit 2
+    fi
     rm -f "$jump_file"
     ;;
   -S)
+    if [[ -n "${2:-}" && ( ! -f "$chain_name_file" || "$(cat "$chain_name_file")" != "${2}" ) ]]; then
+      echo "chain does not exist" >&2
+      exit 1
+    fi
     if [[ -f "$chain_name_file" ]]; then
       chain="$(cat "$chain_name_file")"
       printf ':%s - [0:0]\n' "$chain"
@@ -597,18 +1102,41 @@ log_file="${HY2_MOCK_LOG:?}"
 cmd="$(basename "$0")"
 printf '%s %s\n' "$cmd" "$*" >> "$log_file"
 
-family="${2:-}"
+family="${3:-}"
+table_file="${state_dir}/${family}.table"
 chain_name_file="${state_dir}/${family}.chain_name"
 rules_file="${state_dir}/${family}.rules"
 
 case "${1:-}" in
+  list|-a)
+    if [[ "${1:-}" == "-a" ]]; then
+      shift
+    fi
+    if [[ "${1:-}" == "list" && "${2:-}" == "table" ]]; then
+      family="${3:-}"
+      table_file="${state_dir}/${family}.table"
+      chain_name_file="${state_dir}/${family}.chain_name"
+      if [[ ! -f "$table_file" ]]; then
+        echo "Error: No such file or directory" >&2
+        exit 1
+      fi
+      printf 'table %s nat {\n' "$family"
+      if [[ -f "$chain_name_file" ]]; then
+        printf 'chain %s {\n' "$(cat "$chain_name_file")"
+      fi
+    fi
+    ;;
   add)
     case "${2:-}" in
       table)
-        : > /dev/null
+        if [[ "${HY2_MOCK_FAIL_NFT_ADD_TABLE:-0}" == "1" ]]; then
+          echo "mocked nft table-create failure" >&2
+          exit 2
+        fi
+        : > "$table_file"
         ;;
       chain)
-        printf '%s' "${4:-}" > "$chain_name_file"
+        printf '%s' "${5:-}" > "$chain_name_file"
         : > "$rules_file"
         ;;
       rule)
@@ -617,10 +1145,16 @@ case "${1:-}" in
     esac
     ;;
   delete)
+    if [[ "${HY2_MOCK_FAIL_NFT_DELETE:-0}" == "1" ]]; then
+      echo "mocked nft delete failure" >&2
+      exit 2
+    fi
     rm -f "$chain_name_file" "$rules_file"
     ;;
   -a)
     if [[ "${2:-}" == "list" && "${3:-}" == "table" ]]; then
+      family="${4:-}"
+      chain_name_file="${state_dir}/${family}.chain_name"
       if [[ -f "$chain_name_file" ]]; then
         printf 'chain %s {\n' "$(cat "$chain_name_file")"
       fi
@@ -655,6 +1189,10 @@ case "${1:-}" in
     printf '%s|%s\n' "${2:-}" "${4:-}" >> "$state_file"
     ;;
   --force)
+    if [[ "${HY2_MOCK_FAIL_UFW_DELETE:-0}" == "1" ]]; then
+      echo "mocked UFW delete failure" >&2
+      exit 2
+    fi
     if [[ "${2:-}" == "delete" && "${3:-}" =~ ^[0-9]+$ && -f "$state_file" ]]; then
       awk -v number="${3}" 'NR != number' "$state_file" > "${state_file}.tmp"
       mv "${state_file}.tmp" "$state_file"

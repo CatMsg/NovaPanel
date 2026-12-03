@@ -2,27 +2,50 @@ package service
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/CatMsg/NovaPanel/internal/safefile"
 )
 
 func detectFirewallBackend() string {
-	if isUFWActive() {
-		return "UFW"
+	backend, err := detectFirewallBackendDetailed()
+	if err != nil {
+		return "unknown"
+	}
+	return backend
+}
+
+func detectFirewallBackendDetailed() (string, error) {
+	if commandExists("ufw") {
+		output, err := runCommandOutput(5*time.Second, "ufw", "status")
+		if err != nil {
+			return "", fmt.Errorf("read UFW status: %w", err)
+		}
+		switch parseUFWStatus(string(output)) {
+		case "active":
+			return "UFW", nil
+		case "inactive":
+			// Keep compatibility with installations that explicitly disabled UFW.
+		default:
+			return "", fmt.Errorf("unable to determine UFW status: %s", strings.TrimSpace(string(output)))
+		}
 	}
 	if commandExists("iptables") || commandExists("ip6tables") {
-		return "iptables"
+		return "iptables", nil
 	}
 	if commandExists("nft") {
-		return "nftables"
+		return "nftables", nil
 	}
-	return "unknown"
+	return "unknown", nil
 }
 
 func ensureFirewallBackend() (string, error) {
-	backend := detectFirewallBackend()
+	backend, err := detectFirewallBackendDetailed()
+	if err != nil {
+		return "", err
+	}
 	if backend != "unknown" {
 		return backend, nil
 	}
@@ -31,7 +54,10 @@ func ensureFirewallBackend() (string, error) {
 		return "", err
 	}
 
-	backend = detectFirewallBackend()
+	backend, err = detectFirewallBackendDetailed()
+	if err != nil {
+		return "", err
+	}
 	if backend == "unknown" {
 		return "", fmt.Errorf("firewall backend still unavailable after installation")
 	}
@@ -39,15 +65,16 @@ func ensureFirewallBackend() (string, error) {
 	return backend, nil
 }
 
-func isUFWActive() bool {
-	if !commandExists("ufw") {
-		return false
+func parseUFWStatus(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "status: active":
+			return "active"
+		case "status: inactive":
+			return "inactive"
+		}
 	}
-	output, err := runCommandOutput(5*time.Second, "ufw", "status")
-	if err != nil {
-		return false
-	}
-	return strings.Contains(string(output), "Status: active")
+	return "unknown"
 }
 
 func commandExists(name string) bool {
@@ -97,7 +124,7 @@ func installFirewallBackend() error {
 
 func osReleaseID() (string, error) {
 	for _, file := range []string{"/etc/os-release", "/usr/lib/os-release"} {
-		data, err := os.ReadFile(file)
+		data, err := safefile.ReadRegularFile(file, 1<<20)
 		if err != nil {
 			continue
 		}

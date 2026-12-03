@@ -275,7 +275,11 @@ func RepairPortDriftIssue(issueID string) error {
 
 	clearServerStatusCache("ports", "sys")
 	natIPv4, natIPv6, collectionErrors := collectNatEntries()
-	report := detectPortDrift(natIPv4, natIPv6, detectFirewallBackend(), collectionErrors)
+	backend, backendErr := detectFirewallBackendDetailed()
+	if backendErr != nil {
+		return fmt.Errorf("检查防火墙后端失败，未修改规则: %w", backendErr)
+	}
+	report := detectPortDrift(natIPv4, natIPv6, backend, collectionErrors)
 	var issue *PortDriftIssue
 	for index := range report.Issues {
 		if report.Issues[index].ID == issueID {
@@ -313,7 +317,11 @@ func RepairPortDriftIssue(issueID string) error {
 
 	clearServerStatusCache("ports", "sys")
 	natIPv4, natIPv6, collectionErrors = collectNatEntries()
-	refreshed := detectPortDrift(natIPv4, natIPv6, detectFirewallBackend(), collectionErrors)
+	backend, backendErr = detectFirewallBackendDetailed()
+	if backendErr != nil {
+		return fmt.Errorf("规则已应用，但重新检查防火墙后端失败: %w", backendErr)
+	}
+	refreshed := detectPortDrift(natIPv4, natIPv6, backend, collectionErrors)
 	for _, current := range refreshed.Issues {
 		if current.ID == issueID {
 			return fmt.Errorf("单项修复后问题仍然存在，请使用全部重建: %s", current.Detail)
@@ -362,13 +370,15 @@ func removeManagedOrphanChain(chain, family string) error {
 	if family != "ipv4" && family != "ipv6" && family != "ip" && family != "ip6" {
 		return fmt.Errorf("无效地址族: %s", family)
 	}
-	portForwardingMu.Lock()
-	defer portForwardingMu.Unlock()
-	_, err := runCommandOutput(externalCommandTimeout, "bash", hy2ForwardScriptPath(), "remove-chain", chain, family)
-	if err != nil {
-		return formatExternalCommandError("remove orphan port chain failed", err)
-	}
-	return nil
+	return withManagedPortForwardingReadLock(func() error {
+		portForwardingMu.Lock()
+		defer portForwardingMu.Unlock()
+		_, err := runCommandOutput(externalCommandTimeout, "bash", hy2ForwardScriptPath(), "remove-chain", chain, family)
+		if err != nil {
+			return formatExternalCommandError("remove orphan port chain failed", err)
+		}
+		return nil
+	})
 }
 
 func portDriftDesiredRuleKey(rule portDriftRule, backend string) string {

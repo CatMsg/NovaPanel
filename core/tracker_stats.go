@@ -27,6 +27,25 @@ type StatsTracker struct {
 	users     map[string]Counter
 }
 
+type statsSnapshotDelta struct {
+	counter *atomic.Int64
+	traffic int64
+}
+
+type statsSnapshotCounter struct {
+	resource string
+	tag      string
+	counter  Counter
+}
+
+type StatsSnapshot struct {
+	mu        sync.Mutex
+	counters  []statsSnapshotCounter
+	records   []model.Stats
+	deltas    []statsSnapshotDelta
+	committed bool
+}
+
 func NewStatsTracker() *StatsTracker {
 	return &StatsTracker{
 		inbounds:  make(map[string]Counter),
@@ -88,71 +107,80 @@ func (c *StatsTracker) RoutedFlow(context.Context, adapter.InboundContext, adapt
 	return nil
 }
 
-func (c *StatsTracker) GetStats() *[]model.Stats {
+func (c *StatsTracker) SnapshotStats() *StatsSnapshot {
 	c.access.Lock()
 	defer c.access.Unlock()
 
-	dt := time.Now().Unix()
+	snapshot := &StatsSnapshot{}
+	for tag, counter := range c.inbounds {
+		snapshot.add("inbound", tag, counter)
+	}
+	for tag, counter := range c.outbounds {
+		snapshot.add("outbound", tag, counter)
+	}
+	for tag, counter := range c.users {
+		snapshot.add("user", tag, counter)
+	}
+	return snapshot
+}
 
-	s := []model.Stats{}
-	for inbound, counter := range c.inbounds {
-		down := counter.write.Swap(0)
-		up := counter.read.Swap(0)
-		if down > 0 || up > 0 {
-			s = append(s, model.Stats{
-				DateTime:  dt,
-				Resource:  "inbound",
-				Tag:       inbound,
-				Direction: false,
-				Traffic:   down,
-			}, model.Stats{
-				DateTime:  dt,
-				Resource:  "inbound",
-				Tag:       inbound,
-				Direction: true,
-				Traffic:   up,
-			})
+func (s *StatsSnapshot) add(resource, tag string, counter Counter) {
+	if counter.read == nil || counter.write == nil {
+		return
+	}
+	s.counters = append(s.counters, statsSnapshotCounter{resource: resource, tag: tag, counter: counter})
+}
+
+func (s *StatsSnapshot) Records() []model.Stats {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.committed {
+		return nil
+	}
+	s.records = s.records[:0]
+	s.deltas = s.deltas[:0]
+	timestamp := time.Now().Unix()
+	for _, item := range s.counters {
+		up := item.counter.read.Load()
+		down := item.counter.write.Load()
+		if up <= 0 && down <= 0 {
+			continue
+		}
+		s.records = append(s.records,
+			model.Stats{DateTime: timestamp, Resource: item.resource, Tag: item.tag, Traffic: down},
+			model.Stats{DateTime: timestamp, Resource: item.resource, Tag: item.tag, Direction: true, Traffic: up},
+		)
+		s.deltas = append(s.deltas,
+			statsSnapshotDelta{counter: item.counter.write, traffic: down},
+			statsSnapshotDelta{counter: item.counter.read, traffic: up},
+		)
+	}
+	return append([]model.Stats(nil), s.records...)
+}
+
+func (s *StatsSnapshot) Commit() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.committed {
+		return
+	}
+	for _, delta := range s.deltas {
+		if delta.traffic > 0 {
+			delta.counter.Add(-delta.traffic)
 		}
 	}
+	s.committed = true
+}
 
-	for outbound, counter := range c.outbounds {
-		down := counter.write.Swap(0)
-		up := counter.read.Swap(0)
-		if down > 0 || up > 0 {
-			s = append(s, model.Stats{
-				DateTime:  dt,
-				Resource:  "outbound",
-				Tag:       outbound,
-				Direction: false,
-				Traffic:   down,
-			}, model.Stats{
-				DateTime:  dt,
-				Resource:  "outbound",
-				Tag:       outbound,
-				Direction: true,
-				Traffic:   up,
-			})
-		}
-	}
-
-	for user, counter := range c.users {
-		down := counter.write.Swap(0)
-		up := counter.read.Swap(0)
-		if down > 0 || up > 0 {
-			s = append(s, model.Stats{
-				DateTime:  dt,
-				Resource:  "user",
-				Tag:       user,
-				Direction: false,
-				Traffic:   down,
-			}, model.Stats{
-				DateTime:  dt,
-				Resource:  "user",
-				Tag:       user,
-				Direction: true,
-				Traffic:   up,
-			})
-		}
-	}
-	return &s
+func (c *StatsTracker) GetStats() *[]model.Stats {
+	snapshot := c.SnapshotStats()
+	stats := snapshot.Records()
+	snapshot.Commit()
+	return &stats
 }

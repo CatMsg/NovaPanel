@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
@@ -46,7 +48,14 @@ func backupAPIRouter(t *testing.T, stub *backupAPIStub, authenticated bool) *gin
 	r := gin.New()
 	r.Use(sessions.Sessions("backup-test", cookie.NewStore([]byte("synthetic-session-key-only-for-tests"))))
 	if authenticated {
-		r.Use(func(c *gin.Context) { sessions.Default(c).Set(loginUser, "test-admin"); c.Next() })
+		r.Use(func(c *gin.Context) {
+			session := sessions.Default(c)
+			session.Set(loginUser, "test-admin")
+			session.Set(loginSessionEpoch, strconv.FormatUint(initialSessionEpoch, 10))
+			session.Set(loginSessionID, strings.Repeat("a", 64))
+			session.Set(loginSessionExpires, strconv.FormatInt(sessionExpiryUnix(0, time.Now()), 10))
+			c.Next()
+		})
 	}
 	NewAPIHandler(r.Group("/api"), nil)
 	return r
@@ -101,6 +110,9 @@ func TestRemoteBackupAPIMasksSettingsAndRejectsCorruptDownload(t *testing.T) {
 	sqlDB, _ := database.GetDB().DB()
 	defer sqlDB.Close()
 	if err := database.GetDB().Create(&model.Setting{Key: "test-marker", Value: "untouched"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.GetDB().Create(&model.User{Username: "test-admin"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	stub := &backupAPIStub{}

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +47,17 @@ func TestSettingServiceFileExistsStrict(t *testing.T) {
 	}
 	if err := svc.fileExists(dirPath); err == nil {
 		t.Fatal("expected directory path to fail")
+	}
+
+	largeFile := filepath.Join(workDir, "large.pem")
+	if err := os.WriteFile(largeFile, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write oversized test file: %v", err)
+	}
+	if err := os.Truncate(largeFile, maxTLSMaterialBytes+1); err != nil {
+		t.Fatalf("truncate oversized test file: %v", err)
+	}
+	if err := svc.fileExists(largeFile); err == nil {
+		t.Fatal("expected oversized file to fail")
 	}
 }
 
@@ -356,6 +368,120 @@ func TestGetAllSettingInitializesAnEmptySettingsTable(t *testing.T) {
 	}
 }
 
+func TestEffectivePanelListenAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		devAdmin string
+		listen   string
+		want     string
+	}{
+		{name: "development empty address is loopback", devAdmin: "1", listen: "", want: "127.0.0.1"},
+		{name: "development IPv4 wildcard is loopback", devAdmin: "1", listen: "0.0.0.0", want: "127.0.0.1"},
+		{name: "development IPv6 wildcard is loopback", devAdmin: "1", listen: "::", want: "127.0.0.1"},
+		{name: "development LAN address is loopback", devAdmin: "1", listen: "192.168.50.1", want: "127.0.0.1"},
+		{name: "production empty address is preserved", devAdmin: "", listen: "", want: ""},
+		{name: "production wildcard remains explicit", devAdmin: "", listen: "::", want: "::"},
+		{name: "production explicit address remains explicit", devAdmin: "", listen: "192.168.50.1", want: "192.168.50.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NOVAS_DEVELOPMENT_DEFAULT_ADMIN", tc.devAdmin)
+			if got := effectivePanelListenAddress(tc.listen); got != tc.want {
+				t.Fatalf("effectivePanelListenAddress(%q) = %q, want %q", tc.listen, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDevelopmentListenGettersDefaultUnsetListenersToLoopback(t *testing.T) {
+	t.Setenv("NOVAS_DEVELOPMENT_DEFAULT_ADMIN", "1")
+	if err := database.InitDB(filepath.Join(t.TempDir(), "development-listeners.db")); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	settings := &SettingService{}
+	if err := settings.ResetSettings(); err != nil {
+		t.Fatalf("initialize settings: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		get  func() (string, error)
+	}{
+		{name: "panel", get: settings.GetListen},
+		{name: "subscription", get: settings.GetSubListen},
+	} {
+		got, err := tc.get()
+		if err != nil || got != "127.0.0.1" {
+			t.Fatalf("%s listener = %q, err=%v; want loopback", tc.name, got, err)
+		}
+	}
+
+	stored, err := settings.GetAllSetting()
+	if err != nil {
+		t.Fatalf("read stored settings: %v", err)
+	}
+	if (*stored)["webListen"] != "" || (*stored)["subListen"] != "" {
+		t.Fatalf("runtime default modified persisted settings: web=%q sub=%q", (*stored)["webListen"], (*stored)["subListen"])
+	}
+}
+
+func TestResetSettingsPreservesAuthSessionEpoch(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "reset-session-epoch.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.GetDB().Transaction(database.RotateAuthSessionEpoch); err != nil {
+		t.Fatal(err)
+	}
+	before, err := database.GetAuthSessionEpoch(database.GetDB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RevokeSession(database.GetDB(), "id:test-session"); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&SettingService{}).ResetSettings(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := database.GetAuthSessionEpoch(database.GetDB())
+	if err != nil || after != before {
+		t.Fatalf("session epoch before=%d after=%d err=%v", before, after, err)
+	}
+	settings, err := (&SettingService{}).GetAllSetting()
+	if err != nil {
+		t.Fatalf("restore defaults after reset: %v", err)
+	}
+	if revoked, err := database.IsSessionRevoked(database.GetDB(), "id:test-session"); err != nil || !revoked {
+		t.Fatalf("reset lost session revocation: %v %v", revoked, err)
+	}
+	for key := range *settings {
+		if strings.HasPrefix(key, database.SessionRevocationPrefix) {
+			t.Fatalf("internal revocation leaked into settings: %q", key)
+		}
+	}
+}
+
+func TestSettingSaveRejectsInternalSessionSecurityKeys(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "internal-session-settings.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.GetDB().Transaction(database.RotateAuthSessionEpoch); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{
+		`{"authSessionEpoch":"1"}`,
+		`{"auth-revoked:synthetic":"1"}`,
+	} {
+		tx := database.GetDB().Begin()
+		_, err := (&SettingService{}).Save(tx, json.RawMessage(body))
+		tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "internal session security") {
+			t.Fatalf("internal setting accepted: %s, err=%v", body, err)
+		}
+	}
+	if epoch, err := database.GetAuthSessionEpoch(database.GetDB()); err != nil || epoch != database.InitialAuthSessionEpoch+1 {
+		t.Fatalf("session epoch changed: %d, %v", epoch, err)
+	}
+}
+
 func TestGetAllSettingRejectsPartialSettingsWithoutRepairing(t *testing.T) {
 	if err := database.InitDB(filepath.Join(t.TempDir(), "partial-settings.db")); err != nil {
 		t.Fatal(err)
@@ -504,6 +630,86 @@ func TestRoutePathPrefixesRejectUnsafeGinAndURLSyntax(t *testing.T) {
 	for _, path := range invalid {
 		if err := validateRoutePathPrefix(path); err == nil {
 			t.Errorf("unsafe path %q accepted", path)
+		}
+	}
+}
+
+func TestSessionMaxAgeValidationPreventsCookieSecondsOverflow(t *testing.T) {
+	svc := &SettingService{}
+	maxMinutes := int(^uint(0)>>1) / 60
+	valid := []string{"0", "1", strconv.Itoa(maxMinutes)}
+	for _, value := range valid {
+		if err := svc.validateSettingValue("sessionMaxAge", value); err != nil {
+			t.Errorf("valid sessionMaxAge %q rejected: %v", value, err)
+		}
+	}
+
+	invalid := []string{"-1", "not-a-number", strconv.Itoa(maxMinutes + 1)}
+	for _, value := range invalid {
+		if err := svc.validateSettingValue("sessionMaxAge", value); err == nil {
+			t.Errorf("invalid sessionMaxAge %q accepted", value)
+		}
+	}
+}
+
+func TestTimeLocationValidationRejectsInvalidZones(t *testing.T) {
+	svc := &SettingService{}
+	for _, value := range []string{"UTC", "Asia/Shanghai", " America/Los_Angeles "} {
+		if err := svc.validateSettingValue("timeLocation", value); err != nil {
+			t.Errorf("valid timeLocation %q rejected: %v", value, err)
+		}
+	}
+	for _, value := range []string{"", "   ", "Not/A_Real_Zone"} {
+		if err := svc.validateSettingValue("timeLocation", value); err == nil {
+			t.Errorf("invalid timeLocation %q accepted", value)
+		}
+	}
+	if got := svc.normalizeSettingValue("timeLocation", "  Asia/Shanghai  "); got != "Asia/Shanghai" {
+		t.Fatalf("timeLocation normalization = %q, want trimmed IANA name", got)
+	}
+	if !hasTrafficBudgetSettingChange(map[string]string{"timeLocation": "UTC"}) {
+		t.Fatal("time-zone changes must reconcile the VPS traffic budget")
+	}
+}
+
+func TestGetAllSettingHidesTrafficBudgetCycleIdentity(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "traffic-budget-internal-setting.db")); err != nil {
+		t.Fatal(err)
+	}
+	svc := &SettingService{}
+	if _, err := svc.GetAllSetting(); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.saveSetting(trafficBudgetCycleIdentityKey, "v1|1|0|Asia/Shanghai"); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := svc.GetAllSetting()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := (*settings)[trafficBudgetCycleIdentityKey]; exists {
+		t.Fatal("internal traffic budget cycle identity was exposed in panel settings")
+	}
+}
+
+func TestRestoreSettingRequirementsMatchPanelDefaults(t *testing.T) {
+	defaultKeys := make(map[string]struct{}, len(defaultValueMap))
+	for key := range defaultValueMap {
+		defaultKeys[key] = struct{}{}
+	}
+	requiredKeys := make(map[string]struct{})
+	for _, key := range database.CurrentRequiredSettingKeys() {
+		if _, duplicate := requiredKeys[key]; duplicate {
+			t.Errorf("duplicate restore-required setting key %q", key)
+		}
+		requiredKeys[key] = struct{}{}
+		if _, exists := defaultKeys[key]; !exists {
+			t.Errorf("restore requires setting %q without a panel default", key)
+		}
+	}
+	for key := range defaultKeys {
+		if _, exists := requiredKeys[key]; !exists {
+			t.Errorf("panel default setting %q is not required by restore validation", key)
 		}
 	}
 }

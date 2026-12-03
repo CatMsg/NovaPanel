@@ -2,6 +2,7 @@ package app
 
 import (
 	"log"
+	"sync"
 
 	"github.com/CatMsg/NovaPanel/config"
 	"github.com/CatMsg/NovaPanel/core"
@@ -17,6 +18,7 @@ import (
 
 type APP struct {
 	service.SettingService
+	deferredStartup sync.WaitGroup
 	configService   *service.ConfigService
 	masqueService   *service.MasqueService
 	mieruService    *service.MieruService
@@ -74,29 +76,61 @@ func (a *APP) Init() error {
 	return nil
 }
 
-func (a *APP) Start() error {
-	if err := service.GetTrafficBudgetService().Initialize(); err != nil {
-		logger.Warning("initialize VPS traffic budget protection failed:", err)
+func (a *APP) Start() (startErr error) {
+	var cleanup []func()
+	developmentSafeMode := config.IsDevelopmentSafeMode()
+	defer func() {
+		if startErr == nil {
+			return
+		}
+		for i := len(cleanup) - 1; i >= 0; i-- {
+			cleanup[i]()
+		}
+	}()
+
+	if !developmentSafeMode {
+		if err := service.GetTrafficBudgetService().Initialize(); err != nil {
+			logger.Warning("initialize VPS traffic budget protection failed:", err)
+		}
 	}
 	loc, err := a.SettingService.GetTimeLocation()
 	if err != nil {
 		return err
 	}
 
-	err = a.cronJob.Start(loc)
-	if err != nil {
-		return err
+	cleanup = append(cleanup, a.cronJob.Stop)
+	if !developmentSafeMode {
+		err = a.cronJob.Start(loc)
+		if err != nil {
+			return err
+		}
 	}
 
+	cleanup = append(cleanup, func() {
+		if err := a.webServer.Stop(); err != nil {
+			logger.Warning("rollback Web Server start err:", err)
+		}
+	})
 	err = a.webServer.Start()
 	if err != nil {
 		return err
 	}
 
+	cleanup = append(cleanup, func() {
+		if err := a.subServer.Stop(); err != nil {
+			logger.Warning("rollback Sub Server start err:", err)
+		}
+	})
 	err = a.subServer.Start()
 	if err != nil {
 		return err
 	}
+	if developmentSafeMode {
+		logger.Info("local development safe mode: proxy listeners, scheduled jobs, remote backups, and host firewall changes are disabled")
+		cleanup = nil
+		return nil
+	}
+	cleanup = append(cleanup, service.StopRemoteBackupScheduler)
 	service.StartRemoteBackupScheduler()
 
 	err = a.configService.StartCore()
@@ -104,9 +138,18 @@ func (a *APP) Start() error {
 		logger.Error(err)
 	}
 
-	go a.runDeferredStartupTasks()
+	a.launchBackgroundStartup(a.runDeferredStartupTasks)
+	cleanup = nil
 
 	return nil
+}
+
+func (a *APP) launchBackgroundStartup(task func()) {
+	a.deferredStartup.Add(1)
+	go func() {
+		defer a.deferredStartup.Done()
+		task()
+	}()
 }
 
 func (a *APP) runDeferredStartupTasks() {
@@ -134,32 +177,36 @@ func (a *APP) runDeferredStartupTasks() {
 }
 
 func (a *APP) Stop() {
+	a.deferredStartup.Wait()
 	service.StopRemoteBackupScheduler()
 	if a.failoverService != nil {
 		a.failoverService.Stop()
 	}
-	a.cronJob.Stop()
-	err := a.subServer.Stop()
-	if err != nil {
-		logger.Warning("stop Sub Server err:", err)
+	if a.cronJob != nil {
+		a.cronJob.Stop()
 	}
-	err = a.webServer.Stop()
-	if err != nil {
-		logger.Warning("stop Web Server err:", err)
+	if a.subServer != nil {
+		if err := a.subServer.Stop(); err != nil {
+			logger.Warning("stop Sub Server err:", err)
+		}
 	}
-	err = a.configService.StopCore()
-	if err != nil {
-		logger.Warning("stop Core err:", err)
+	if a.webServer != nil {
+		if err := a.webServer.Stop(); err != nil {
+			logger.Warning("stop Web Server err:", err)
+		}
+	}
+	if a.configService != nil {
+		if err := a.configService.StopCore(); err != nil {
+			logger.Warning("stop Core err:", err)
+		}
 	}
 	if a.masqueService != nil {
-		err = a.masqueService.Stop()
-		if err != nil {
+		if err := a.masqueService.Stop(); err != nil {
 			logger.Warning("stop Masque Service err:", err)
 		}
 	}
 	if a.mieruService != nil {
-		err = a.mieruService.Stop()
-		if err != nil {
+		if err := a.mieruService.Stop(); err != nil {
 			logger.Warning("stop Mieru Service err:", err)
 		}
 	}

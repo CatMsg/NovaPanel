@@ -203,4 +203,16 @@ describe('data store load lifecycle', () => {
 
     expect(store.lastLoad).toBe(1_791_417_600_000)
   })
+
+  it('returns the requested client and rejects failed or mismatched detail reads', async () => {
+    const client = { id: 17, name: 'alice', autoReset: true, nextReset: 1_800_000_000 }
+    vi.mocked(HttpUtils.get).mockResolvedValueOnce(response({ clients: [client] }))
+    await expect(store.loadClients(17)).resolves.toEqual(client)
+
+    vi.mocked(HttpUtils.get).mockResolvedValueOnce({ success: false, msg: 'database unavailable', obj: null })
+    await expect(store.loadClients(17)).rejects.toThrow('database unavailable')
+
+    vi.mocked(HttpUtils.get).mockResolvedValueOnce(response({ clients: [{ ...client, id: 18 }] }))
+    await expect(store.loadClients(17)).rejects.toThrow('Client 17 was not returned by the API')
+  })
 })

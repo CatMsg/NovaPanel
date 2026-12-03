@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -198,6 +199,40 @@ func TestExternalSubscriptionContextCancelsUpstreamRequest(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("canceling the request context did not stop the upstream fetch")
+	}
+}
+
+func TestFetchExternalSubscriptionReturnsSanitizedUpstreamError(t *testing.T) {
+	allowLocalExternalSubscriptionServer(t)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		http.Error(writer, "failure", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	rawURL := strings.Replace(server.URL+"/sub?token=must-not-leak", "http://", "internal+http://", 1)
+
+	data, _, err := FetchExternalLinkWithHeadersContext(context.Background(), rawURL, time.Second)
+	if data != "" || !errors.Is(err, ErrExternalSubscriptionFetch) {
+		t.Fatalf("fetch result = %q, %v; want empty data and external fetch error", data, err)
+	}
+	if !strings.Contains(err.Error(), "HTTP 503") || strings.Contains(err.Error(), "must-not-leak") {
+		t.Fatalf("upstream error is missing status or leaks URL credentials: %v", err)
+	}
+}
+
+func TestGetExternalSubRejectsJSONWithoutOutbounds(t *testing.T) {
+	allowLocalExternalSubscriptionServer(t)
+	for _, body := range []string{`{"type":"config"}`, `{"outbounds":"invalid"}`} {
+		t.Run(body, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				_, _ = writer.Write([]byte(body))
+			}))
+			defer server.Close()
+			rawURL := strings.Replace(server.URL, "http://", "internal+http://", 1)
+			result, err := GetExternalSub(rawURL)
+			if err == nil || result != nil {
+				t.Fatalf("JSON without an outbound array returned result=%#v err=%v, want an error", result, err)
+			}
+		})
 	}
 }
 

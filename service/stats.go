@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/CatMsg/NovaPanel/core"
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
 
@@ -19,19 +20,40 @@ type onlines struct {
 
 var onlineResources = &onlines{}
 var onlineResourcesMu sync.RWMutex
+var statsSaveMu sync.Mutex
+var pendingStats *pendingStatsBatch
+
+type pendingStatsBatch struct {
+	records       []model.Stats
+	refresh       func() []model.Stats
+	onlines       onlines
+	enableTraffic bool
+	acknowledge   func()
+}
 
 type StatsService struct {
 }
 
 func (s *StatsService) SaveStats(enableTraffic bool) error {
+	if !statsSaveMu.TryLock() {
+		return nil
+	}
+	defer statsSaveMu.Unlock()
+
+	// Keep one bounded batch until its database transaction succeeds. In
+	// particular, do not resample counters while a previous snapshot is pending.
+	if pendingStats != nil {
+		return flushPendingStatsLocked()
+	}
+
 	stats := make([]model.Stats, 0)
+	var coreRecords []model.Stats
+	var coreSnapshot *core.StatsSnapshot
 	if corePtr != nil && corePtr.IsRunning() {
 		box := corePtr.GetInstance()
 		if box != nil && box.StatsTracker() != nil {
-			coreStats := box.StatsTracker().GetStats()
-			if coreStats != nil {
-				stats = append(stats, (*coreStats)...)
-			}
+			coreSnapshot = box.StatsTracker().SnapshotStats()
+			coreRecords = coreSnapshot.Records()
 		}
 	}
 
@@ -56,13 +78,64 @@ func (s *StatsService) SaveStats(enableTraffic bool) error {
 		}
 	}
 
-	if len(stats) == 0 {
+	if len(stats) == 0 && len(coreRecords) == 0 {
 		onlineResourcesMu.Lock()
 		*onlineResources = sampled
 		onlineResourcesMu.Unlock()
 		return collectionErr
 	}
+	for _, stat := range append(coreRecords, stats...) {
+		if !stat.Direction {
+			continue
+		}
+		switch stat.Resource {
+		case "inbound":
+			sampled.Inbound = append(sampled.Inbound, stat.Tag)
+		case "outbound":
+			sampled.Outbound = append(sampled.Outbound, stat.Tag)
+		case "user":
+			sampled.User = append(sampled.User, stat.Tag)
+		}
+	}
 
+	var acknowledge func()
+	var refresh func() []model.Stats
+	if coreSnapshot != nil {
+		acknowledge = coreSnapshot.Commit
+		refresh = coreSnapshot.Records
+	}
+	pendingStats = &pendingStatsBatch{
+		records:       stats,
+		refresh:       refresh,
+		onlines:       sampled,
+		enableTraffic: enableTraffic,
+		acknowledge:   acknowledge,
+	}
+	err := flushPendingStatsLocked()
+	return errors.Join(err, collectionErr)
+}
+
+// flushPendingStatsLocked must be called with statsSaveMu held.
+func flushPendingStatsLocked() error {
+	batch := pendingStats
+	if batch == nil {
+		return nil
+	}
+	records := append([]model.Stats(nil), batch.records...)
+	if batch.refresh != nil {
+		records = append(batch.refresh(), records...)
+	}
+	if err := persistStatsBatch(records, batch.enableTraffic, batch.acknowledge); err != nil {
+		return err
+	}
+	onlineResourcesMu.Lock()
+	*onlineResources = batch.onlines
+	onlineResourcesMu.Unlock()
+	pendingStats = nil
+	return nil
+}
+
+func persistStatsBatch(stats []model.Stats, enableTraffic bool, acknowledge func()) error {
 	err := retryWriteTx(func(tx *gorm.DB) error {
 		for _, stat := range stats {
 			if stat.Resource == "user" {
@@ -78,16 +151,6 @@ func (s *StatsService) SaveStats(enableTraffic bool) error {
 					return err
 				}
 			}
-			if stat.Direction {
-				switch stat.Resource {
-				case "inbound":
-					sampled.Inbound = append(sampled.Inbound, stat.Tag)
-				case "outbound":
-					sampled.Outbound = append(sampled.Outbound, stat.Tag)
-				case "user":
-					sampled.User = append(sampled.User, stat.Tag)
-				}
-			}
 		}
 
 		if !enableTraffic {
@@ -95,12 +158,13 @@ func (s *StatsService) SaveStats(enableTraffic bool) error {
 		}
 		return tx.Create(&stats).Error
 	})
-	if err == nil {
-		onlineResourcesMu.Lock()
-		*onlineResources = sampled
-		onlineResourcesMu.Unlock()
+	if err != nil {
+		return err
 	}
-	return errors.Join(err, collectionErr)
+	if acknowledge != nil {
+		acknowledge()
+	}
+	return nil
 }
 
 func (s *StatsService) GetStats(resource string, tag string, limit int) ([]model.Stats, error) {

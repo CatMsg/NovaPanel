@@ -14,13 +14,15 @@ The baseline is `github.com/sagernet/sing-box v1.15.0-alpha.13`, tag commit
 - Module go.mod sum: `h1:ZammbTArdjjUecHmXdXatOHMWI4lZNgKh/i+yvY+rng=`.
 - Module ZIP SHA-256: `8a037ba62bde6b1fd70bde56fee523e90ca36aa9d36d62fb6f0d3fa4740d0b7e`.
 
-Of the ZIP's 1,566 files, two have audited MASQUE integration hooks and one
-has a URLTest selection race fix; the other 1,563 remain byte-identical to the ZIP. Native authentication,
+Of the ZIP's 1,566 files, two have audited MASQUE integration hooks, one has a
+URLTest selection race fix, and four carry separately audited rule-set
+diagnostic metadata and synchronization changes; the other 1,559 remain
+byte-identical to the ZIP. Native authentication,
 CONNECT-IP, HTTP/3, the internal stack, and packet/session processing remain
 upstream implementations. Optional embedding hooks adapt authentication,
 address allocation and accepted route announcements, not the data plane.
 
-The patch is deliberately limited to:
+The MASQUE integration patch is deliberately limited to:
 
 - `protocol/masque/server.go`: pass the optional typed
   `ServerSessionObserver` from the embedding context to the native transport,
@@ -41,6 +43,13 @@ The patch is deliberately limited to:
   synchronize with those writes. A QUIC-enabled aggregated MASQUE profile
   reproduced the race between URLTest updates and the reference manager.
   The same real-start regression passed 20 times under `-race` after the fix.
+- `adapter/router.go` and `route/rule/rule_set.go`: expose a rule-set revision
+  and identify predicates that need connection context for accurate routing
+  diagnostics. `route/rule/rule_set_local.go` and
+  `route/rule/rule_set_remote.go`: increment revisions on replacement/clear
+  and take synchronized rule snapshots for matching and display. These four
+  changes are isolated in a second exact-replay patch; they do not expand the
+  MASQUE patch allowlist.
 
 Embedding policy, accounting, and runtime behavior are reviewed and tested
 separately by the parent integration task. The source gate does not prove
@@ -53,11 +62,21 @@ authentication, traffic accounting, quotas, or session behavior at runtime.
 | `protocol/masque/server.go` | `9403cf920cf5c6cfa7b35aaa77924298037125b3ad8c1bacba12210ddb9cd15a` | `3269efd045bedc4cc7f800abda8f3b78d001c519cb1d7870441647956c231163` |
 | `transport/masque/server.go` | `eedbba857ea834f38ca5873b039c7ae7a8d7034c37ea70525fbcfb0da197ddbc` | `9d293dc4e545292e6995a858f5185453b6f8cda2870f66987e49540b02cc2c04` |
 | `protocol/group/urltest.go` | `88ecf28c540d9eeebec0ea6463306d23cdb16231f45d91dd1cd5d57b8073bf98` | `bad4a29061ed4505b44aa91444ddc1837c1ac3a2d1f06f28d38b3f8c22f0c8de` |
+| `adapter/router.go` | `a7695580482ceb2b48be2096240c1a4d59fcdf7b33c392bbaf244b30d39e1e65` | `3b8cf947c9249ecf9b8859bf7dcf203bc5f2eb9857c825f08fcbdbcc40777b29` |
+| `route/rule/rule_set.go` | `1b636c5117c38f922055a0e55ba0cb2a6e7a21fb49c8107502852a90711f9086` | `ee3e3a32894530a24251c10916cf33f170ad1461e0fb7f3eab2d3f2c352f2d04` |
+| `route/rule/rule_set_local.go` | `41e913b1d2e006985054b0b3d348c8c23dff74a1dc1d58c317e7fe94620b631a` | `e258aea8a80812f8c55f3a8ef0080244cd24da6acf1ca4cf53dea43e67a6ee4b` |
+| `route/rule/rule_set_remote.go` | `17356cedbd5d731e6a5665769ade0e38c39a18df0dd7691f6834b99b23b28b92` | `0e990c040b0644366b2f3c66daf1d55563c6b11002e58de61b8fc8e9c878a5c6` |
 
 Artifact:
 `docs/patches/sing-box-v1.15.0-alpha.13-masque-integration.patch`.
 Artifact SHA-256:
 `790ea3fb2fe68faa77ff84b32037c63fb9e55f214afb6af01cd33fc45a8db6fa`.
+
+The rule-set diagnostics patch is separate and limited to the four files above.
+Artifact:
+`docs/patches/sing-box-v1.15.0-alpha.13-rule-set-diagnostics.patch`.
+Artifact SHA-256:
+`8a53e5db8b150159210bd052577e662fd42b3387046bd2d0342a1d977bc79327`.
 
 The sole added vendor file is the existing regression test
 `route/network_started_test.go`, SHA-256
@@ -66,14 +85,15 @@ It is now pinned byte-for-byte, not merely required to be nonempty.
 
 The verifier first authenticates module identity, cached module sums, and ZIP
 SHA-256, then recomputes both Go `h1` sums from ZIP contents. It authenticates
-the patch SHA and all three baseline file SHAs before replaying the unified patch.
-Replay requires the fixed three paths in order, exact offsets/counts/context,
-and exact patched SHAs. It has no fuzzy matching, wildcard exclusions,
-rename/removal support, or arbitrary allowlist supplied by an external file.
+each patch SHA and each patch's baseline file SHAs before replaying the unified
+patches independently. Replay requires the fixed ordered paths, exact
+offsets/counts/context, and exact patched SHAs. It has no fuzzy matching,
+wildcard exclusions, rename/removal support, or arbitrary allowlist supplied
+by an external file.
 
 Every source file must match the resulting expectation. Missing, unknown,
-nonregular, ignored/untracked, or changed files fail, including the three
-approved files and the added regression test. The patch must also be
+nonregular, ignored/untracked, or changed files fail, including all seven
+approved vendor files and the added regression test. Both patch artifacts must be
 Git-visible. Working source and `--source` use the same exact expectation.
 As before, nonignored untracked files are considered Git-visible for
 pre-commit validation; this is not proof they are present in a committed
@@ -110,14 +130,29 @@ git -C "$baseline" apply "$artifact"
 for source_file in protocol/masque/server.go transport/masque/server.go protocol/group/urltest.go; do
   cmp "$baseline/$source_file" "third_party/sing-box/$source_file"
 done
+ruleset_artifact="$PWD/docs/patches/sing-box-v1.15.0-alpha.13-rule-set-diagnostics.patch"
+(
+  for source_file in adapter/router.go route/rule/rule_set.go route/rule/rule_set_local.go route/rule/rule_set_remote.go; do
+    diff_status=0
+    LC_ALL=C diff -u -L "a/$source_file" -L "b/$source_file" \
+      "$baseline/$source_file" "third_party/sing-box/$source_file" || diff_status=$?
+    if [ "$diff_status" -ne 1 ]; then exit 1; fi
+  done
+) > "$tmp/reproduced-ruleset.patch"
+cmp "$tmp/reproduced-ruleset.patch" "$ruleset_artifact"
+git -C "$baseline" apply --check "$ruleset_artifact"
+git -C "$baseline" apply "$ruleset_artifact"
+for source_file in adapter/router.go route/rule/rule_set.go route/rule/rule_set_local.go route/rule/rule_set_remote.go; do
+  cmp "$baseline/$source_file" "third_party/sing-box/$source_file"
+done
 cp third_party/sing-box/route/network_started_test.go "$baseline/route/"
 go run -mod=readonly ./scripts/verify-sing-box.go --source "$baseline"
 ```
 
-The timestamp-free unified artifact uses three context lines and explicit
-`a/`/`b/` labels, in the listed file order. The verifier replays the artifact
+The timestamp-free unified artifacts use three context lines and explicit
+`a/`/`b/` labels, in their listed file order. The verifier replays each artifact
 without invoking an external patch utility. The independent `git apply`
-check above confirms interoperability. Any future hook change requires a
+checks above confirm interoperability. Any future hook change requires a
 new review of the diff, artifact, and all integrity pins; do not
 refresh hashes just to make a failing gate pass.
 
@@ -143,7 +178,7 @@ linkname-compatible tags required for the full feature suite. The ordinary
 CONNECT-UDP support skip when that build tag is absent, while the tagged race
 gate requires the H2 and H3 cases to pass.
 
-Tests cover the real pinned ZIP and checksums, exact patch replay, altered
+Tests cover the real pinned ZIP and checksums, exact replay of both patches, altered
 baseline/patched hashes, artifact tampering, unknown/reordered allowlists,
 path traversal, file creation/removal, changed context/offsets/counts,
 truncation, integer overflow, symlinks, missing/extra files, and Cronet drift.

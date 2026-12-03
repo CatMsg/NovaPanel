@@ -2,7 +2,6 @@ package service
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/CatMsg/NovaPanel/database/model"
+	"github.com/CatMsg/NovaPanel/internal/safefile"
 )
 
 var (
@@ -110,7 +110,7 @@ func detectSSHPortsFromConfig() ([]int, error) {
 	ports := make([]int, 0)
 	seen := map[int]struct{}{}
 	for _, file := range candidates {
-		data, err := os.ReadFile(file)
+		data, err := safefile.ReadRegularFile(file, 1<<20)
 		if err != nil {
 			continue
 		}

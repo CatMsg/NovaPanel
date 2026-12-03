@@ -2,6 +2,7 @@ package sub
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -164,6 +165,7 @@ func TestSubscriptionHandlerBrowserAndLegacyFormats(t *testing.T) {
 	if browser.Header().Get("Cache-Control") != "private, no-store" || browser.Header().Get("Content-Security-Policy") == "" || browser.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatalf("user center security headers are incomplete: %v", browser.Header())
 	}
+	firstNonce := assertUserCenterScriptNonce(t, browser)
 	if got := browser.Header().Get("Vary"); !strings.Contains(got, "Accept") || !strings.Contains(got, "User-Agent") {
 		t.Fatalf("browser negotiation must vary on Accept and User-Agent: %q", got)
 	}
@@ -187,6 +189,9 @@ func TestSubscriptionHandlerBrowserAndLegacyFormats(t *testing.T) {
 	disabledInfo := request("/sub/disabled?format=info", "*/*", "curl/8.7.1")
 	if disabledInfo.Code != http.StatusOK || !strings.Contains(disabledInfo.Body.String(), `data-testid="enabled-state"><span class="dot"></span>已停用`) {
 		t.Fatalf("disabled client info did not render: status=%d body=%q", disabledInfo.Code, disabledInfo.Body.String())
+	}
+	if secondNonce := assertUserCenterScriptNonce(t, disabledInfo); secondNonce == firstNonce {
+		t.Fatal("user-center script nonce was reused across responses")
 	}
 	assertSensitiveSubscriptionHeaders(t, disabledInfo)
 
@@ -231,6 +236,96 @@ func TestSubscriptionHandlerBrowserAndLegacyFormats(t *testing.T) {
 		t.Fatalf("aggregate JSON HEAD response regressed: status=%d headers=%v", aggregateJSONHead.Code, aggregateJSONHead.Header())
 	}
 	assertSensitiveSubscriptionHeaders(t, aggregateJSONHead)
+}
+
+func TestSubscriptionHandlerBoundsCacheAcrossUntrustedClashHosts(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	if err := database.InitDB(filepath.Join(t.TempDir(), "subscription-host-cache.db")); err != nil {
+		t.Fatalf("init database: %v", err)
+	}
+	seedSubscriptionTestSettings(t,
+		model.Setting{Key: "subShowInfo", Value: "false"},
+		model.Setting{Key: "subClashExt", Value: ""},
+		model.Setting{Key: "subUpdates", Value: "24"},
+	)
+	client := model.Client{
+		Enable:   true,
+		Name:     "cache-user",
+		Config:   []byte(`{}`),
+		Inbounds: []byte(`[]`),
+		Links:    []byte(`[]`),
+	}
+	if err := database.GetDB().Create(&client).Error; err != nil {
+		t.Fatalf("create test client: %v", err)
+	}
+
+	previousCache := subResultCache
+	subResultCache = newSubscriptionResultCache()
+	t.Cleanup(func() { subResultCache = previousCache })
+	router := gin.New()
+	NewSubHandler(router.Group("/sub"))
+	for i := 0; i < subCacheMaxEntries+16; i++ {
+		request := httptest.NewRequest(http.MethodGet, "/sub/cache-user?format=clash", nil)
+		request.Host = fmt.Sprintf("attacker-%d.example", i)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("request with host %q returned %d: %s", request.Host, response.Code, response.Body.String())
+		}
+	}
+	if len(subResultCache.entries) > subCacheMaxEntries || subResultCache.bytes > subCacheMaxBytes {
+		t.Fatalf("untrusted Host values exceeded cache bounds: entries=%d bytes=%d", len(subResultCache.entries), subResultCache.bytes)
+	}
+}
+
+func assertUserCenterScriptNonce(t *testing.T, response *httptest.ResponseRecorder) string {
+	t.Helper()
+	const prefix = "script-src 'nonce-"
+	policy := response.Header().Get("Content-Security-Policy")
+	start := strings.Index(policy, prefix)
+	if start < 0 {
+		t.Fatalf("CSP does not allow a per-response script nonce: %q", policy)
+	}
+	start += len(prefix)
+	end := strings.IndexByte(policy[start:], '\'')
+	if end < 0 {
+		t.Fatalf("CSP nonce directive is malformed: %q", policy)
+	}
+	nonce := policy[start : start+end]
+	if nonce == "" || strings.Contains(policy, "script-src 'unsafe-inline'") {
+		t.Fatalf("CSP nonce is empty or inline scripts remain unrestricted: %q", policy)
+	}
+	if !strings.Contains(response.Body.String(), `<script nonce="`+nonce+`">`) {
+		t.Fatal("HTML inline script nonce does not match the CSP header")
+	}
+	return nonce
+}
+
+func TestSubscriptionHandlerReportsUnavailableUpstreamAsBadGateway(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	if err := database.InitDB(filepath.Join(t.TempDir(), "subscription-upstream-error.db")); err != nil {
+		t.Fatalf("init database: %v", err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		http.Error(writer, "temporarily unavailable", http.StatusServiceUnavailable)
+	}))
+	defer upstream.Close()
+	seedSubscriptionTestSettings(t,
+		model.Setting{Key: "subMode", Value: "master"},
+		model.Setting{Key: "subMasterSources", Value: testInternalSourceURL(upstream.URL)},
+	)
+
+	router := gin.New()
+	NewSubHandler(router.Group("/sub"))
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/sub/aggregate", nil)
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("aggregate status = %d, want 502; body=%q", response.Code, response.Body.String())
+	}
+	if response.Header().Get("Retry-After") != "5" {
+		t.Fatalf("Retry-After = %q, want 5", response.Header().Get("Retry-After"))
+	}
 }
 
 func TestAggregateRequestLimitReturnsRetryableUnavailable(t *testing.T) {
@@ -287,17 +382,66 @@ func TestUserSubscriptionRequestLimitReturnsRetryableUnavailable(t *testing.T) {
 		}
 	}()
 
-	recorder := httptest.NewRecorder()
-	ginContext, _ := gin.CreateTestContext(recorder)
-	ginContext.Request = httptest.NewRequest(http.MethodGet, "/sub/alice?format=raw", nil)
-	ginContext.Params = gin.Params{{Key: "subid", Value: "alice"}}
-	(&SubHandler{}).subs(ginContext)
+	handler := &SubHandler{}
+	for _, test := range []struct {
+		name    string
+		method  string
+		handler func(*gin.Context)
+	}{
+		{name: "GET", method: http.MethodGet, handler: handler.subs},
+		{name: "HEAD", method: http.MethodHead, handler: handler.subHeaders},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ginContext, _ := gin.CreateTestContext(recorder)
+			ginContext.Request = httptest.NewRequest(test.method, "/sub/alice?format=raw", nil)
+			ginContext.Params = gin.Params{{Key: "subid", Value: "alice"}}
+			test.handler(ginContext)
 
-	if recorder.Code != http.StatusServiceUnavailable {
-		t.Fatalf("overloaded user subscription status = %d, want 503", recorder.Code)
+			if recorder.Code != http.StatusServiceUnavailable {
+				t.Fatalf("overloaded user subscription status = %d, want 503", recorder.Code)
+			}
+			if recorder.Header().Get("Retry-After") != "3" {
+				t.Fatalf("overloaded user subscription Retry-After = %q, want 3", recorder.Header().Get("Retry-After"))
+			}
+		})
 	}
-	if recorder.Header().Get("Retry-After") != "3" {
-		t.Fatalf("overloaded user subscription Retry-After = %q, want 3", recorder.Header().Get("Retry-After"))
+}
+
+func TestUserCenterRequestUsesUserSubscriptionLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for range cap(userSubscriptionRequestSlots) {
+		userSubscriptionRequestSlots <- struct{}{}
+	}
+	defer func() {
+		for range cap(userSubscriptionRequestSlots) {
+			<-userSubscriptionRequestSlots
+		}
+	}()
+
+	router := gin.New()
+	NewSubHandler(router.Group("/sub"))
+	for _, request := range []struct {
+		name   string
+		target string
+		accept string
+	}{
+		{name: "explicit info format", target: "/sub/alice?format=info", accept: "*/*"},
+		{name: "browser negotiated format", target: "/sub/alice", accept: "text/html"},
+	} {
+		t.Run(request.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, request.target, nil)
+			req.Header.Set("Accept", request.accept)
+			router.ServeHTTP(recorder, req)
+
+			if recorder.Code != http.StatusServiceUnavailable {
+				t.Fatalf("overloaded user-center status = %d, want 503", recorder.Code)
+			}
+			if recorder.Header().Get("Retry-After") != "3" {
+				t.Fatalf("overloaded user-center Retry-After = %q, want 3", recorder.Header().Get("Retry-After"))
+			}
+		})
 	}
 }
 

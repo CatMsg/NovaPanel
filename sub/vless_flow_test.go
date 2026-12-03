@@ -1,8 +1,12 @@
 package sub
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -10,6 +14,107 @@ import (
 	"github.com/CatMsg/NovaPanel/database/model"
 	"gopkg.in/yaml.v3"
 )
+
+func TestMihomoVLESSIPv6GeneratedNodeAcceptedByBinary(t *testing.T) {
+	binary := os.Getenv("NOVAPANEL_MIHOMO_TEST_BINARY")
+	if binary == "" {
+		t.Skip("requires Mihomo binary")
+	}
+	inbound := &model.Inbound{Type: "vless", Tag: "ipv6", TlsId: 1,
+		Options: json.RawMessage(`{"transport":{"type":"ws"}}`),
+		Addrs:   json.RawMessage(`[{"server":"[::1]","server_port":8443}]`),
+		OutJson: json.RawMessage(`{"type":"vless","tag":"ipv6","tls":{"enabled":true,"server_name":"localhost"},"transport":{"type":"ws","path":"/ws","headers":{"Host":"localhost"}}}`)}
+	nodes, _, err := (&JsonService{}).getOutbounds(json.RawMessage(`{"vless":{"uuid":"a2cdc14a-4c54-4781-9c14-3736bc1e8945"}}`), []*model.Inbound{inbound})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := (&ClashService{}).ConvertToClashMeta(nodes, "mode: rule\nrules:\n  - MATCH,ipv6\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "clash.yaml")
+	if err := os.WriteFile(path, []byte(profile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(binary, "-t", "-d", dir, "-f", path).CombinedOutput(); err != nil {
+		t.Fatalf("Mihomo rejected generated IPv6 configuration: %v: %s", err, output)
+	}
+}
+
+func TestLegacyNaiveIPv6Normalization(t *testing.T) {
+	encode := func(v string) string { return base64.StdEncoding.EncodeToString([]byte(v)) }
+	legacy := "http2://" + encode("user:pass@2001:db8::1:8443") + "?peer=edge.example#node"
+	want := "http2://" + encode("user:pass@[2001:db8::1]:8443") + "?peer=edge.example#node"
+	if got := normalizeLegacyIPv6Link(legacy); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	legacyWithAt := "http2://" + encode("user:pa@ss@2001:db8::1:8443") + "?peer=edge.example#node"
+	wantWithAt := "http2://" + encode("user:pa@ss@[2001:db8::1]:8443") + "?peer=edge.example#node"
+	if got := normalizeLegacyIPv6Link(legacyWithAt); got != wantWithAt {
+		t.Fatalf("password containing @: got %q, want %q", got, wantWithAt)
+	}
+	for _, input := range []string{want, "http2://invalid%encoding#node", "http2://" + encode("user:pass@example.com:8443") + "#node"} {
+		if got := normalizeLegacyIPv6Link(input); got != input {
+			t.Fatalf("changed %q to %q", input, got)
+		}
+	}
+}
+
+func TestSubscriptionLinkInputErrors(t *testing.T) {
+	svc := &LinkService{}
+	for _, input := range []*json.RawMessage{nil, new(json.RawMessage)} {
+		if links, err := svc.GetLinksContext(context.Background(), input, "all", ""); err != nil || len(links) != 0 {
+			t.Fatalf("empty input: links=%v err=%v", links, err)
+		}
+	}
+	invalid := json.RawMessage(`[{`)
+	if _, err := svc.GetLinksContext(context.Background(), &invalid, "all", ""); err == nil {
+		t.Fatal("invalid subscription links should return an error")
+	}
+}
+
+func TestShadowsocksMissingUserCredentialsReturnsError(t *testing.T) {
+	for _, method := range []string{"aes-256-gcm", "2022-blake3-aes-128-gcm"} {
+		inbound := &model.Inbound{Type: "shadowsocks", Tag: "ss", Options: json.RawMessage(`{"method":"` + method + `"}`), Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"type":"shadowsocks","tag":"ss","server":"example.com","server_port":443}`)}
+		if _, _, err := (&JsonService{}).getOutbounds(json.RawMessage(`{}`), []*model.Inbound{inbound}); err == nil {
+			t.Errorf("method %s: expected missing credentials error", method)
+		}
+	}
+}
+
+func TestClashMalformedOptionalTransportDoesNotPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		tls, transport map[string]interface{}
+		wantErr        bool
+	}{
+		{"empty options", map[string]interface{}{"enabled": true, "reality": map[string]interface{}{}, "ech": map[string]interface{}{}}, map[string]interface{}{"type": "http", "path": []interface{}{}, "host": []interface{}{}}, false},
+		{"invalid ECH entry", map[string]interface{}{"enabled": true, "ech": map[string]interface{}{"enabled": true, "config": []interface{}{"BEGIN", 123, "END"}}}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outbounds := []map[string]interface{}{{"type": "vless", "tag": "edge", "server": "example.com", "server_port": 443, "uuid": "id", "tls": tc.tls, "transport": tc.transport}}
+			_, err := (&ClashService{}).ConvertToClashMeta(&outbounds, basicClashConfig)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, want error %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestLegacyIPv6LinksNormalizeLocalOnly(t *testing.T) {
+	links := json.RawMessage(`[{"type":"local","uri":"vless://id@2001:db8::1:8443?security=tls#local"},{"type":"external","uri":"vless://id@2001:db8::1:8443?security=tls#external"},{"type":"local","uri":"vless://id@[2001:db8::2]:8443#valid"},{"type":"local","uri":"vless://id@example.com:8443#domain"}]`)
+	got, err := (&LinkService{}).GetLinksContext(context.Background(), &links, "all", "")
+	if err != nil || len(got) != 4 {
+		t.Fatalf("links: %v, %v", got, err)
+	}
+	want := []string{"vless://id@[2001:db8::1]:8443?security=tls#local", "vless://id@2001:db8::1:8443?security=tls#external", "vless://id@[2001:db8::2]:8443#valid", "vless://id@example.com:8443#domain"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("link %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
 
 func TestManagedVLESSFlowInJSONAndClash(t *testing.T) {
 	const vision = "xtls-rprx-vision"
@@ -81,6 +186,35 @@ func TestManagedVLESSFlowInJSONAndClash(t *testing.T) {
 	}
 }
 
+func TestManagedVLESSIPv6InJSONAndClash(t *testing.T) {
+	inbound := &model.Inbound{
+		Type: "vless", Tag: "edge", TlsId: 1,
+		Options: json.RawMessage(`{"transport":{"type":"ws"}}`),
+		Addrs:   json.RawMessage(`[{"server":"[2001:db8::1]","server_port":8443}]`),
+		OutJson: json.RawMessage(`{"type":"vless","tag":"edge","tls":{"enabled":true,"server_name":"edge.example"},"transport":{"type":"ws","path":"/ws","headers":{"Host":"edge.example"}}}`),
+	}
+	outbounds, _, err := (&JsonService{}).getOutbounds(json.RawMessage(`{"vless":{"uuid":"test-id"}}`), []*model.Inbound{inbound})
+	if err != nil || len(*outbounds) != 1 {
+		t.Fatalf("outbounds: %v, %v", outbounds, err)
+	}
+	if got := (*outbounds)[0]["server"]; got != "2001:db8::1" {
+		t.Fatalf("JSON server: %v", got)
+	}
+	clash, err := (&ClashService{}).ConvertToClashMeta(outbounds, basicClashConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		Proxies []map[string]interface{} `yaml:"proxies"`
+	}
+	if err := yaml.Unmarshal([]byte(clash), &config); err != nil || len(config.Proxies) != 1 {
+		t.Fatalf("Clash: %v, %v", config.Proxies, err)
+	}
+	if got := config.Proxies[0]["server"]; got != "2001:db8::1" {
+		t.Fatalf("Clash server: %v", got)
+	}
+}
+
 func TestManagedVLESSLinkUpdatesStoredFlowAndHost(t *testing.T) {
 	const saved = "vless://test-id@edge.example:8443?security=tls&type=ws&path=%2Fws&flow=xtls-rprx-vision#edge"
 	if err := database.InitDB(filepath.Join(t.TempDir(), "vless-links.db")); err != nil {
@@ -91,7 +225,7 @@ func TestManagedVLESSLinkUpdatesStoredFlowAndHost(t *testing.T) {
 		t.Cleanup(func() { _ = sqlDB.Close() })
 	}
 	inbound := model.Inbound{
-		Type: "vless", Tag: "edge", TlsId: 1,
+		Type: "vless", Tag: "edge",
 		Options: json.RawMessage(`{"transport":{"type":"ws","headers":{"Host":"ws.edge.example"}}}`),
 	}
 	if err := db.Create(&inbound).Error; err != nil {

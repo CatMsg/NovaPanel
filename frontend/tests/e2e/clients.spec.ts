@@ -125,6 +125,149 @@ test('client auto-reset is fixed to the first of each month', async ({ page }) =
   expect(savedClient?.resetDays).toBe(30)
 })
 
+test('a newly created monthly-reset client can be opened in edit immediately', async ({ page }) => {
+  await installBaseMocks(page, true)
+  let createdClient: Record<string, any> | undefined
+  const submittedClients: Record<string, any>[] = []
+  const resetDate = new Date()
+  resetDate.setDate(1)
+  resetDate.setHours(0, 0, 0, 0)
+  if (resetDate.getTime() <= Date.now()) resetDate.setMonth(resetDate.getMonth() + 1)
+  const nextReset = Math.floor(resetDate.getTime() / 1000)
+
+  await page.route('**/api/load**', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: json({ ...pageData, clients: [] }),
+  }))
+  await page.route('**/api/clients**', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: json({ clients: createdClient ? [createdClient] : [] }),
+  }))
+  await page.route('**/api/preflight**', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: json({ changed: true, warnings: [] }),
+  }))
+  await page.route('**/api/save**', async route => {
+    const body = route.request().postDataJSON()
+    const submittedClient = JSON.parse(body.data)
+    submittedClients.push(submittedClient)
+    createdClient = {
+      ...submittedClient,
+      id: 41,
+      nextReset,
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: json({ clients: [createdClient] }),
+    })
+  })
+
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/app/clients')
+  await page.getByRole('button', { name: '添加', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('textbox', { name: '名称' }).fill('monthly-new-client')
+  await dialog.getByRole('checkbox', { name: '自动重置' }).check()
+  const saveResponse = page.waitForResponse(response => {
+    const url = new URL(response.url())
+    return url.pathname.endsWith('/api/save') && response.request().method() === 'POST'
+  })
+  await dialog.getByRole('button', { name: '保存', exact: true }).click()
+  await saveResponse
+
+  expect(submittedClients[0]?.autoReset).toBe(true)
+  expect(submittedClients[0]?.nextReset).toBe(0)
+  const row = page.getByRole('row', { name: /monthly-new-client/ })
+  await expect(row).toBeVisible()
+  await row.getByRole('button', { name: '编辑', exact: true }).click()
+  const editDialog = page.getByRole('dialog')
+  await expect(page.getByTestId('client-reset-monthly')).toContainText('每月 1 日 00:00 按面板时区重置')
+  await expect(page.getByText(new Date(nextReset * 1000).toLocaleString('zh-cn'), { exact: true })).toBeVisible()
+  await editDialog.getByRole('textbox', { name: '描述' }).fill('saved after immediate edit')
+  const editSaveResponse = page.waitForResponse(response => {
+    const url = new URL(response.url())
+    return url.pathname.endsWith('/api/save') && response.request().method() === 'POST'
+  })
+  await editDialog.getByRole('button', { name: '保存', exact: true }).click()
+  await editSaveResponse
+  expect(submittedClients[1]?.autoReset).toBe(true)
+  expect(submittedClients[1]?.nextReset).toBe(nextReset)
+  expect(submittedClients[1]?.desc).toBe('saved after immediate edit')
+})
+
+test('monthly reset can be enabled on the first edit after client creation', async ({ page }) => {
+  await installBaseMocks(page, true)
+  let storedClient: Record<string, any> | undefined
+  const submittedClients: Record<string, any>[] = []
+  const resetDate = new Date()
+  resetDate.setDate(1)
+  resetDate.setHours(0, 0, 0, 0)
+  if (resetDate.getTime() <= Date.now()) resetDate.setMonth(resetDate.getMonth() + 1)
+  const nextReset = Math.floor(resetDate.getTime() / 1000)
+
+  await page.route('**/api/load**', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: json({ ...pageData, clients: [] }),
+  }))
+  await page.route('**/api/clients**', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: json({ clients: storedClient ? [storedClient] : [] }),
+  }))
+  await page.route('**/api/preflight**', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: json({ changed: true, warnings: [] }),
+  }))
+  await page.route('**/api/save**', async route => {
+    const body = route.request().postDataJSON()
+    const submittedClient = JSON.parse(body.data)
+    submittedClients.push(submittedClient)
+    storedClient = {
+      ...submittedClient,
+      id: 42,
+      nextReset: submittedClient.autoReset ? nextReset : 0,
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: json({ clients: [storedClient] }),
+    })
+  })
+
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/app/clients')
+  await page.getByRole('button', { name: '添加', exact: true }).click()
+  const createDialog = page.getByRole('dialog')
+  await createDialog.getByRole('textbox', { name: '名称' }).fill('monthly-edit-enable-client')
+  await createDialog.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByRole('row', { name: /monthly-edit-enable-client/ })).toBeVisible()
+  expect(submittedClients[0]?.autoReset).toBe(false)
+
+  await page.getByRole('row', { name: /monthly-edit-enable-client/ })
+    .getByRole('button', { name: '编辑', exact: true }).click()
+  const editDialog = page.getByRole('dialog')
+  const resetSwitch = editDialog.getByRole('checkbox', { name: '自动重置' })
+  await resetSwitch.check()
+  await expect(page.getByTestId('client-reset-monthly')).toContainText('每月 1 日 00:00 按面板时区重置')
+  const editSaveResponse = page.waitForResponse(response => {
+    const url = new URL(response.url())
+    return url.pathname.endsWith('/api/save') && response.request().method() === 'POST'
+  })
+  await editDialog.getByRole('button', { name: '保存', exact: true }).click()
+  await editSaveResponse
+
+  expect(submittedClients[1]?.autoReset).toBe(true)
+  expect(submittedClients[1]?.resetScheduleChanged).toBe(true)
+  expect(submittedClients[1]?.nextReset).toBe(0)
+  await expect(page.getByRole('row', { name: /monthly-edit-enable-client/ })).toBeVisible()
+})
+
 const shareClient = {
   ...pageData.clients[0],
   config: {},

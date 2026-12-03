@@ -39,8 +39,8 @@ readonly NOVAS_UPDATE_PID="${NOVAS_UPDATE_STATE_DIR}/update.pid"
 readonly NOVAS_UPDATE_LOCK_DIR="${NOVAS_UPDATE_STATE_DIR}/update.lock"
 readonly NOVAS_UPDATE_UNIT_FILE="${NOVAS_UPDATE_STATE_DIR}/update.unit"
 readonly NOVAS_RELEASE_REPO="CatMsg/NovaPanel"
-readonly NOVAS_RELEASE_GH_VERSION="2.103.2"
-readonly NOVAS_RELEASE_GH_SHA256="62ccf747115ddc61237efffdde66a3c8f70ba249433dc64f70801089b59c59c8"
+readonly NOVAS_RELEASE_GH_VERSION="2.106.0"
+readonly NOVAS_RELEASE_GH_SHA256="a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033"
 NOVAS_RELEASE_GH_PATH=""
 # Update only after reviewing the official release and verifying its archive digest.
 readonly ACME_SH_VERSION="3.1.6"
@@ -94,7 +94,7 @@ valid_release_tag() {
 
 get_latest_release_tag() {
     local tag
-    tag=$(curl --proto '=https' --proto-redir '=https' -fsSL --max-time 30 "https://api.github.com/repos/CatMsg/NovaPanel/releases/latest" | sed -nE 's/^[[:space:]]*"tag_name":[[:space:]]*"([^"]+)".*/\1/p' | head -n1)
+    tag=$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 --max-time 30 "https://api.github.com/repos/CatMsg/NovaPanel/releases/latest" | sed -nE 's/^[[:space:]]*"tag_name":[[:space:]]*"([^"]+)".*/\1/p' | head -n1)
     valid_release_tag "${tag}" || return 1
     printf '%s' "${tag}"
 }
@@ -107,7 +107,7 @@ release_source_url() {
 }
 
 release_download_to_file() {
-    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$2" "$1"
+    curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 --retry 3 --retry-delay 2 --max-time 60 -o "$2" "$1"
 }
 
 release_asset_id() {
@@ -145,7 +145,7 @@ release_download_asset() {
         LOGE "Release API 未返回资产 ${asset_name} 的有效 ID" >&2
         return 1
     fi
-    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 --max-time 180 \
+    curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 --retry 3 --retry-delay 2 --max-time 180 \
         -H 'Accept: application/octet-stream' \
         -o "$output" "https://api.github.com/repos/${repo}/releases/assets/${asset_id}"
 }
@@ -154,7 +154,7 @@ release_gh_version_supported() {
     local version="$1" major minor patch
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
     IFS=. read -r major minor patch <<< "$version"
-    ((major > 2 || (major == 2 && minor > 103) || (major == 2 && minor == 103 && patch >= 2)))
+    ((major > 2 || (major == 2 && minor >= 106)))
 }
 
 ensure_release_gh() {
@@ -271,20 +271,66 @@ update() {
     return 1
 }
 
+prepare_update_state_dir() {
+	local file lock_owner
+	[[ ! -L "${NOVAS_UPDATE_STATE_DIR}" ]] || return 1
+	mkdir -p "${NOVAS_UPDATE_STATE_DIR}" || return 1
+	[[ -d "${NOVAS_UPDATE_STATE_DIR}" && ! -L "${NOVAS_UPDATE_STATE_DIR}" ]] || return 1
+	chmod 700 "${NOVAS_UPDATE_STATE_DIR}" || return 1
+	for file in "${NOVAS_UPDATE_STATUS}" "${NOVAS_UPDATE_PID}" "${NOVAS_UPDATE_LOG}" "${NOVAS_UPDATE_UNIT_FILE}" "${NOVAS_UPDATE_STATE_DIR}/update-launch.lock"; do
+		[[ -e "${file}" || -L "${file}" ]] || continue
+		[[ -f "${file}" && ! -L "${file}" ]] || return 1
+		chmod 600 "${file}" || return 1
+	done
+	if [[ -e "${NOVAS_UPDATE_LOCK_DIR}" || -L "${NOVAS_UPDATE_LOCK_DIR}" ]]; then
+		[[ -d "${NOVAS_UPDATE_LOCK_DIR}" && ! -L "${NOVAS_UPDATE_LOCK_DIR}" ]] || return 1
+		chmod 700 "${NOVAS_UPDATE_LOCK_DIR}" || return 1
+		lock_owner="${NOVAS_UPDATE_LOCK_DIR}/owner"
+		if [[ -e "${lock_owner}" || -L "${lock_owner}" ]]; then
+			[[ -f "${lock_owner}" && ! -L "${lock_owner}" ]] || return 1
+			chmod 600 "${lock_owner}" || return 1
+		fi
+	fi
+}
+
 write_update_status() {
     local state="$1"
     local message="${2:-}"
-    mkdir -p "${NOVAS_UPDATE_STATE_DIR}"
+    prepare_update_state_dir || return 1
     {
         printf 'state=%s\n' "${state}"
         printf 'updated_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         printf 'run_id=%s\n' "${NOVAS_UPDATE_RUN_ID:-}"
         printf 'message=%s\n' "${message}"
     } > "${NOVAS_UPDATE_STATUS}"
+    chmod 600 "${NOVAS_UPDATE_STATUS}"
+}
+
+update_lock_owner_matches() {
+	local expected="${1:-}" owner=""
+	[[ -n "${expected}" && -f "${NOVAS_UPDATE_LOCK_DIR}/owner" && ! -L "${NOVAS_UPDATE_LOCK_DIR}/owner" ]] || return 1
+	IFS= read -r owner < "${NOVAS_UPDATE_LOCK_DIR}/owner" || return 1
+	[[ "${owner}" == "${expected}" ]]
+}
+
+cleanup_update_worker() {
+	local token="${NOVAS_UPDATE_LOCK_TOKEN:-}"
+	[[ -n "${token}" ]] || return 0
+	exec 9>"${NOVAS_UPDATE_STATE_DIR}/update-launch.lock" || return 0
+	flock 9 || return 0
+	update_lock_owner_matches "${token}" || return 0
+	# Remove owned status pointers before releasing the lock so a new launcher
+	# cannot publish its PID and have this older worker delete it afterward.
+	rm -f "${NOVAS_UPDATE_PID}" "${NOVAS_UPDATE_UNIT_FILE}"
+	rm -rf "${NOVAS_UPDATE_LOCK_DIR}"
 }
 
 run_update_worker() {
-	trap 'rm -rf "${NOVAS_UPDATE_LOCK_DIR}"; rm -f "${NOVAS_UPDATE_PID}" "${NOVAS_UPDATE_UNIT_FILE}"' EXIT
+	if ! update_lock_owner_matches "${NOVAS_UPDATE_LOCK_TOKEN:-}"; then
+		LOGE "更新任务所有权校验失败，拒绝执行"
+		return 1
+	fi
+	trap 'cleanup_update_worker' EXIT
 	write_update_status "running" "正在后台更新"
 	NOVAS_AUTO_UPGRADE=1 update
     local status=$?
@@ -307,7 +353,10 @@ is_update_running() {
 }
 
 start_background_update() {
-	mkdir -p "${NOVAS_UPDATE_STATE_DIR}"
+	if ! prepare_update_state_dir; then
+		LOGE "更新状态目录不安全或不可写"
+		return 1
+	fi
 	exec 8>"${NOVAS_UPDATE_STATE_DIR}/update-launch.lock"
 	flock -n 8 || { LOGI "已有更新任务正在启动"; return 0; }
 	if [[ -d "${NOVAS_UPDATE_LOCK_DIR}" ]]; then
@@ -318,11 +367,7 @@ start_background_update() {
 			return 0
 		fi
 		rm -rf "${NOVAS_UPDATE_LOCK_DIR}"
-		rm -f "${NOVAS_UPDATE_PID}"
-	fi
-	if ! mkdir "${NOVAS_UPDATE_LOCK_DIR}" 2>/dev/null; then
-		LOGI "已有更新任务正在启动，请稍后查看状态"
-		return 0
+		rm -f "${NOVAS_UPDATE_PID}" "${NOVAS_UPDATE_UNIT_FILE}"
 	fi
 	if [[ -f "${NOVAS_UPDATE_PID}" ]]; then
 		local pid
@@ -331,9 +376,31 @@ start_background_update() {
 			LOGI "已有更新任务运行中，PID=${pid}"
 			return 0
 		fi
-		rm -f "${NOVAS_UPDATE_PID}"
+		rm -f "${NOVAS_UPDATE_PID}" "${NOVAS_UPDATE_UNIT_FILE}"
 	fi
+	if ! mkdir "${NOVAS_UPDATE_LOCK_DIR}" 2>/dev/null; then
+		LOGI "已有更新任务正在启动，请稍后查看状态"
+		return 0
+	fi
+	local lock_token
+	lock_token=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d '[:space:]')
+	if [[ ! "${lock_token}" =~ ^[0-9a-f]{32}$ ]]; then
+		rmdir "${NOVAS_UPDATE_LOCK_DIR}" 2>/dev/null || true
+		LOGE "无法生成更新任务所有权令牌"
+		return 1
+	fi
+	if ! printf '%s\n' "${lock_token}" > "${NOVAS_UPDATE_LOCK_DIR}/owner"; then
+		rm -rf "${NOVAS_UPDATE_LOCK_DIR}"
+		LOGE "无法写入更新任务所有权令牌"
+		return 1
+	fi
+	chmod 700 "${NOVAS_UPDATE_LOCK_DIR}" && chmod 600 "${NOVAS_UPDATE_LOCK_DIR}/owner" || {
+		rm -rf "${NOVAS_UPDATE_LOCK_DIR}"
+		LOGE "无法保护更新任务所有权文件"
+		return 1
+	}
 	: > "${NOVAS_UPDATE_LOG}"
+	chmod 600 "${NOVAS_UPDATE_LOG}"
 	write_update_status "queued" "已提交后台更新任务"
 	local worker_unit="novas-update"
 	local worker_command
@@ -342,14 +409,17 @@ start_background_update() {
 	if [[ -n "${NOVAS_UPDATE_RUN_ID:-}" ]]; then
 		worker_env+=("--setenv=NOVAS_UPDATE_RUN_ID=${NOVAS_UPDATE_RUN_ID}")
 	fi
+	worker_env+=("--setenv=NOVAS_UPDATE_LOCK_TOKEN=${lock_token}")
 	if command -v systemd-run >/dev/null 2>&1 && systemd-run "${worker_env[@]}" --unit="${worker_unit}" --collect --no-block /bin/bash -c "${worker_command}" >/dev/null; then
 		printf '%s\n' "systemd:${worker_unit}" > "${NOVAS_UPDATE_PID}"
 		printf '%s\n' "${worker_unit}" > "${NOVAS_UPDATE_UNIT_FILE}"
+		chmod 600 "${NOVAS_UPDATE_PID}" "${NOVAS_UPDATE_UNIT_FILE}"
 		local display_pid="systemd:${worker_unit}"
 	else
-		nohup setsid bash "$0" update --worker >> "${NOVAS_UPDATE_LOG}" 2>&1 < /dev/null &
+		NOVAS_UPDATE_LOCK_TOKEN="${lock_token}" nohup setsid bash "$0" update --worker >> "${NOVAS_UPDATE_LOG}" 2>&1 < /dev/null 8>&- &
 		local pid=$!
 		printf '%s\n' "${pid}" > "${NOVAS_UPDATE_PID}"
+		chmod 600 "${NOVAS_UPDATE_PID}"
 		rm -f "${NOVAS_UPDATE_UNIT_FILE}"
 		local display_pid="${pid}"
 	fi
@@ -1269,6 +1339,28 @@ install_acme() {
     install_acme_payload
 }
 
+run_acme_domain_action() {
+    local action="${1:-}" domain="${2:-}" acme_bin="${HOME}/.acme.sh/acme.sh"
+    local -a args=()
+
+    if ! validate_cf_domain "${domain}"; then
+        LOGE "无效域名：${domain}"
+        return 1
+    fi
+    if [[ ! -x "${acme_bin}" ]]; then
+        LOGE "未找到可执行的 acme.sh：${acme_bin}"
+        return 1
+    fi
+
+    case "${action}" in
+        revoke) args=(--revoke -d "${domain}") ;;
+        renew) args=(--renew -d "${domain}" --force) ;;
+        *) LOGE "无效证书操作：${action}"; return 1 ;;
+    esac
+
+    "${acme_bin}" "${args[@]}"
+}
+
 ssl_cert_issue_main() {
     echo -e "${green}\t1.${plain} 获取 SSL"
     echo -e "${green}\t2.${plain} 吊销证书"
@@ -1280,13 +1372,15 @@ ssl_cert_issue_main() {
         2)
             local domain=""
             read -p "请输入要吊销证书的域名： " domain
-            ~/.acme.sh/acme.sh --revoke -d ${domain}
+            run_acme_domain_action revoke "${domain}" || return 1
             LOGI "证书已吊销"
             ;;
         3)
             local domain=""
             read -p "请输入要强制续签 SSL 证书的域名： " domain
-            ~/.acme.sh/acme.sh --renew -d ${domain} --force ;;
+            run_acme_domain_action renew "${domain}" || return 1
+            LOGI "证书续签完成"
+            ;;
         4)
             generate_self_signed_cert
             ;;

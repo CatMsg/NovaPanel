@@ -106,10 +106,22 @@
                   <v-icon icon="mdi-download" color="success" /><span class="text-success">{{ down }}</span>
                 </v-col>
               </v-row>
-              <v-row v-if="id >0 && client.autoReset">
+              <v-row v-if="id >0 && client.autoReset && !client.delayStart">
                 <v-col cols="12" sm="6" md="4">
                   <div class="text-medium-emphasis">{{ $t('client.nextReset') }}</div>
                   <div dir="ltr">{{ nextResetFormatted }}</div>
+                  <v-btn
+                    class="mt-2"
+                    size="small"
+                    variant="tonal"
+                    data-testid="client-recalculate-reset"
+                    @click="recalculateNextReset"
+                  >{{ $t('client.resetRecalculate') }}</v-btn>
+                  <div
+                    v-if="client.resetScheduleChanged && client.nextReset === 0"
+                    class="text-caption text-medium-emphasis mt-1"
+                    data-testid="client-reset-recalculate-pending"
+                  >{{ $t('client.resetRecalculatePending') }}</div>
                 </v-col>
                 <v-col cols="12" sm="6" md="4">
                   <div class="text-medium-emphasis">{{ $t('main.stats.totalUsage') }}</div>
@@ -248,6 +260,7 @@ export default {
       client: createClient(),
       title: "add",
       loading: false,
+      loadSequence: 0,
       tab: "t1",
       clientConfig: <any>[],
       links: <Link[]>[],
@@ -257,13 +270,21 @@ export default {
   },
   methods: {
     async updateData(id: number) {
+      const sequence = ++this.loadSequence
       if (id > 0) {
         this.loading = true
-        const newData = await Data().loadClients(id)
-        this.client = createClient(newData)
-        this.title = "edit"
-        this.clientConfig = this.client.config
-        this.loading = false
+        try {
+          const newData = await Data().loadClients(id)
+          if (sequence !== this.loadSequence) return
+          this.client = createClient(newData)
+          this.title = "edit"
+          this.clientConfig = this.client.config
+        } catch {
+          if (sequence === this.loadSequence) this.$emit('close')
+          return
+        } finally {
+          if (sequence === this.loadSequence) this.loading = false
+        }
       }
       else {
         this.client = createClient()
@@ -314,6 +335,10 @@ export default {
       this.client.up = 0
       this.client.down = 0
       this.client.resetUsage = true
+    },
+    recalculateNextReset() {
+      this.client.resetScheduleChanged = true
+      this.client.nextReset = 0
     },
   },
   computed: {
@@ -373,9 +398,9 @@ export default {
     totalDown() :string { return HumanReadable.sizeFormat((this.client.totalDown ?? 0) + this.client.down) },
     nextResetFormatted() :string {
       const ts = this.client.nextReset?? 0
-      if (ts == 0) return '-'
+      if (!Number.isFinite(ts) || ts <= 0) return '-'
       const date = new Date(ts*1000)
-      return date.toLocaleString(locale)
+      return Number.isNaN(date.getTime()) ? '-' : date.toLocaleString(locale)
     },
     percent() :number { return this.client.volume>0 ? Math.round((this.client.up + this.client.down) *100 / this.client.volume) : 0 },
     percentColor() :string { return (this.client.up+this.client.down) >= this.client.volume ? 'error' : this.percent>90 ? 'warning' : 'success' },

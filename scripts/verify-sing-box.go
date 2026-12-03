@@ -26,15 +26,17 @@ import (
 )
 
 const (
-	singBoxModule  = "github.com/sagernet/sing-box"
-	singBoxVersion = "v1.15.0-alpha.13"
-	singBoxSum     = "h1:O6728RBadOUoC186Lsky8Mt0f6Ulca0XcM2EQFVOtEQ="
-	singBoxModSum  = "h1:ZammbTArdjjUecHmXdXatOHMWI4lZNgKh/i+yvY+rng="
-	singBoxZipSHA  = "8a037ba62bde6b1fd70bde56fee523e90ca36aa9d36d62fb6f0d3fa4740d0b7e"
-	singBoxTest    = "route/network_started_test.go"
-	singBoxTestSHA = "2f7b8eb0aa76ccc1348dca086e1ee8bd4eb68d360041a030fc8592b58898c0c2"
-	masquePatch    = "docs/patches/sing-box-v1.15.0-alpha.13-masque-integration.patch"
-	masquePatchSHA = "790ea3fb2fe68faa77ff84b32037c63fb9e55f214afb6af01cd33fc45a8db6fa"
+	singBoxModule   = "github.com/sagernet/sing-box"
+	singBoxVersion  = "v1.15.0-alpha.13"
+	singBoxSum      = "h1:O6728RBadOUoC186Lsky8Mt0f6Ulca0XcM2EQFVOtEQ="
+	singBoxModSum   = "h1:ZammbTArdjjUecHmXdXatOHMWI4lZNgKh/i+yvY+rng="
+	singBoxZipSHA   = "8a037ba62bde6b1fd70bde56fee523e90ca36aa9d36d62fb6f0d3fa4740d0b7e"
+	singBoxTest     = "route/network_started_test.go"
+	singBoxTestSHA  = "2f7b8eb0aa76ccc1348dca086e1ee8bd4eb68d360041a030fc8592b58898c0c2"
+	masquePatch     = "docs/patches/sing-box-v1.15.0-alpha.13-masque-integration.patch"
+	masquePatchSHA  = "790ea3fb2fe68faa77ff84b32037c63fb9e55f214afb6af01cd33fc45a8db6fa"
+	ruleSetPatch    = "docs/patches/sing-box-v1.15.0-alpha.13-rule-set-diagnostics.patch"
+	ruleSetPatchSHA = "8a53e5db8b150159210bd052577e662fd42b3387046bd2d0342a1d977bc79327"
 )
 
 type sourcePatchPin struct {
@@ -46,6 +48,13 @@ var masquePatchPins = [3]sourcePatchPin{
 	{"protocol/masque/server.go", "9403cf920cf5c6cfa7b35aaa77924298037125b3ad8c1bacba12210ddb9cd15a", "3269efd045bedc4cc7f800abda8f3b78d001c519cb1d7870441647956c231163"},
 	{"transport/masque/server.go", "eedbba857ea834f38ca5873b039c7ae7a8d7034c37ea70525fbcfb0da197ddbc", "9d293dc4e545292e6995a858f5185453b6f8cda2870f66987e49540b02cc2c04"},
 	{"protocol/group/urltest.go", "88ecf28c540d9eeebec0ea6463306d23cdb16231f45d91dd1cd5d57b8073bf98", "bad4a29061ed4505b44aa91444ddc1837c1ac3a2d1f06f28d38b3f8c22f0c8de"},
+}
+
+var ruleSetDiagnosticsPins = [4]sourcePatchPin{
+	{"adapter/router.go", "a7695580482ceb2b48be2096240c1a4d59fcdf7b33c392bbaf244b30d39e1e65", "3b8cf947c9249ecf9b8859bf7dcf203bc5f2eb9857c825f08fcbdbcc40777b29"},
+	{"route/rule/rule_set.go", "1b636c5117c38f922055a0e55ba0cb2a6e7a21fb49c8107502852a90711f9086", "ee3e3a32894530a24251c10916cf33f170ad1461e0fb7f3eab2d3f2c352f2d04"},
+	{"route/rule/rule_set_local.go", "41e913b1d2e006985054b0b3d348c8c23dff74a1dc1d58c317e7fe94620b631a", "e258aea8a80812f8c55f3a8ef0080244cd24da6acf1ca4cf53dea43e67a6ee4b"},
+	{"route/rule/rule_set_remote.go", "17356cedbd5d731e6a5665769ade0e38c39a18df0dd7691f6834b99b23b28b92", "0e990c040b0644366b2f3c66daf1d55563c6b11002e58de61b8fc8e9c878a5c6"},
 }
 
 type moduleInfo struct {
@@ -109,6 +118,14 @@ func verifySingBox(archiveSource string) error {
 	if err != nil {
 		return err
 	}
+	ruleSetPatchData, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(ruleSetPatch)))
+	if err != nil {
+		return fmt.Errorf("audited rule-set diagnostics patch: %w", err)
+	}
+	expected, err = verifyAuditedPatchForFiles(expected, ruleSetPatchData, ruleSetPatchSHA, ruleSetDiagnosticsPins[:], ruleSetDiagnosticsPins[:], "rule-set diagnostics")
+	if err != nil {
+		return err
+	}
 	testData, err := os.ReadFile(filepath.Join(source, filepath.FromSlash(singBoxTest)))
 	if err != nil {
 		return err
@@ -128,7 +145,7 @@ func verifySingBox(archiveSource string) error {
 	}
 	// Include untracked, non-ignored files so this gate also works before the
 	// initial commit. A fresh checkout has only tracked entries in this list.
-	visible, err := exec.Command("git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "third_party/sing-box", masquePatch).Output()
+	visible, err := exec.Command("git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "third_party/sing-box", masquePatch, ruleSetPatch).Output()
 	if err != nil {
 		return fmt.Errorf("check Git source visibility: %w", err)
 	}
@@ -147,12 +164,15 @@ func verifySingBox(archiveSource string) error {
 	if !gitFiles[masquePatch] {
 		return fmt.Errorf("Git ignores or omits audited MASQUE patch %s", masquePatch)
 	}
+	if !gitFiles[ruleSetPatch] {
+		return fmt.Errorf("Git ignores or omits audited rule-set diagnostics patch %s", ruleSetPatch)
+	}
 	if archiveSource != "" {
 		if err := verifySourceTree(archiveSource, expected); err != nil {
 			return fmt.Errorf("Git archive: %w", err)
 		}
 	}
-	fmt.Printf("Verified %s %s: official module sums and ZIP SHA-256 intact; %d official files, audited MASQUE core integration changes and 1 URLTest race fix, %d byte-identical official files, one hash-pinned regression test; patch SHA-256 and exact replay verified; Git-visible source complete; release Cronet pin matches official source and module requirements\n", singBoxModule, singBoxVersion, officialCount, officialCount-len(masquePatchPins))
+	fmt.Printf("Verified %s %s: official module sums and ZIP SHA-256 intact; %d official files, audited MASQUE and rule-set diagnostics patches plus 1 URLTest race fix, %d byte-identical official files, one hash-pinned regression test; patch SHA-256 and exact replay verified; Git-visible source complete; release Cronet pin matches official source and module requirements\n", singBoxModule, singBoxVersion, officialCount, officialCount-len(masquePatchPins)-len(ruleSetDiagnosticsPins))
 	return nil
 }
 
@@ -209,22 +229,26 @@ func verifiedOfficialFiles(info moduleInfo, zipBytes []byte) (map[string][]byte,
 }
 
 func verifyAuditedPatch(baseline map[string][]byte, patch []byte, patchSHA string, pins []sourcePatchPin) (map[string][]byte, error) {
+	return verifyAuditedPatchForFiles(baseline, patch, patchSHA, pins, masquePatchPins[:], "MASQUE")
+}
+
+func verifyAuditedPatchForFiles(baseline map[string][]byte, patch []byte, patchSHA string, pins, approved []sourcePatchPin, name string) (map[string][]byte, error) {
 	if sha256Hex(patch) != patchSHA {
-		return nil, fmt.Errorf("audited MASQUE patch SHA-256 mismatch")
+		return nil, fmt.Errorf("audited %s patch SHA-256 mismatch", name)
 	}
-	if len(pins) != len(masquePatchPins) {
-		return nil, fmt.Errorf("audited integration patch must pin exactly three known files")
+	if len(pins) != len(approved) {
+		return nil, fmt.Errorf("audited %s patch must pin exactly %d known files", name, len(approved))
 	}
 	for i, pin := range pins {
-		if pin.path != masquePatchPins[i].path {
-			return nil, fmt.Errorf("unknown or reordered audited MASQUE patch path %q", pin.path)
+		if pin.path != approved[i].path {
+			return nil, fmt.Errorf("unknown or reordered audited %s patch path %q", name, pin.path)
 		}
 		original, exists := baseline[pin.path]
 		if !exists || sha256Hex(original) != pin.baselineSHA {
-			return nil, fmt.Errorf("audited MASQUE baseline SHA-256 mismatch: %s", pin.path)
+			return nil, fmt.Errorf("audited %s baseline SHA-256 mismatch: %s", name, pin.path)
 		}
 	}
-	return applyExactUnifiedPatch(baseline, patch, pins)
+	return applyExactUnifiedPatchNamed(baseline, patch, pins, name)
 }
 
 var unifiedHunk = regexp.MustCompile(`^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@\n$`)
@@ -232,8 +256,12 @@ var unifiedHunk = regexp.MustCompile(`^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,
 // Replay a deliberately restricted unified diff: fixed ordered file headers,
 // exact offsets, counts and context, no fuzzy offsets, renames or file creation.
 func applyExactUnifiedPatch(baseline map[string][]byte, patch []byte, pins []sourcePatchPin) (map[string][]byte, error) {
+	return applyExactUnifiedPatchNamed(baseline, patch, pins, "MASQUE")
+}
+
+func applyExactUnifiedPatchNamed(baseline map[string][]byte, patch []byte, pins []sourcePatchPin, name string) (map[string][]byte, error) {
 	if len(patch) == 0 || patch[len(patch)-1] != '\n' {
-		return nil, fmt.Errorf("audited MASQUE patch must end with a newline")
+		return nil, fmt.Errorf("audited %s patch must end with a newline", name)
 	}
 	lines := strings.SplitAfter(string(patch), "\n")
 	lines = lines[:len(lines)-1]
@@ -244,12 +272,12 @@ func applyExactUnifiedPatch(baseline map[string][]byte, patch []byte, pins []sou
 	index := 0
 	for _, pin := range pins {
 		if index+2 > len(lines) || lines[index] != "--- a/"+pin.path+"\n" || lines[index+1] != "+++ b/"+pin.path+"\n" {
-			return nil, fmt.Errorf("audited MASQUE patch must modify only %s in fixed order", pin.path)
+			return nil, fmt.Errorf("audited %s patch must modify only %s in fixed order", name, pin.path)
 		}
 		index += 2
 		original := string(baseline[pin.path])
 		if original == "" || !strings.HasSuffix(original, "\n") {
-			return nil, fmt.Errorf("audited MASQUE baseline must be newline-terminated: %s", pin.path)
+			return nil, fmt.Errorf("audited %s baseline must be newline-terminated: %s", name, pin.path)
 		}
 		sourceLines := strings.SplitAfter(original, "\n")
 		sourceLines = sourceLines[:len(sourceLines)-1]
@@ -258,7 +286,7 @@ func applyExactUnifiedPatch(baseline map[string][]byte, patch []byte, pins []sou
 		for index < len(lines) && strings.HasPrefix(lines[index], "@@ ") {
 			match := unifiedHunk.FindStringSubmatch(lines[index])
 			if match == nil {
-				return nil, fmt.Errorf("invalid audited MASQUE hunk header: %s", pin.path)
+				return nil, fmt.Errorf("invalid audited %s hunk header: %s", name, pin.path)
 			}
 			var numbers [4]int
 			for i, value := range match[1:] {
@@ -268,7 +296,7 @@ func applyExactUnifiedPatch(baseline map[string][]byte, patch []byte, pins []sou
 				}
 				parsed, err := strconv.Atoi(value)
 				if err != nil {
-					return nil, fmt.Errorf("invalid audited MASQUE hunk number: %s", pin.path)
+					return nil, fmt.Errorf("invalid audited %s hunk number: %s", name, pin.path)
 				}
 				numbers[i] = parsed
 			}
@@ -280,24 +308,24 @@ func applyExactUnifiedPatch(baseline map[string][]byte, patch []byte, pins []sou
 				newStart--
 			}
 			if oldStart < cursor || oldStart > len(sourceLines) || oldCount > len(sourceLines)-oldStart {
-				return nil, fmt.Errorf("audited MASQUE hunk offset out of range: %s", pin.path)
+				return nil, fmt.Errorf("audited %s hunk offset out of range: %s", name, pin.path)
 			}
 			result = append(result, sourceLines[cursor:oldStart]...)
 			cursor = oldStart
 			if newStart != len(result) {
-				return nil, fmt.Errorf("audited MASQUE hunk new offset mismatch: %s", pin.path)
+				return nil, fmt.Errorf("audited %s hunk new offset mismatch: %s", name, pin.path)
 			}
 			index++
 			removed, added := 0, 0
 			for removed < oldCount || added < newCount {
 				if index == len(lines) || len(lines[index]) < 2 {
-					return nil, fmt.Errorf("truncated audited MASQUE hunk: %s", pin.path)
+					return nil, fmt.Errorf("truncated audited %s hunk: %s", name, pin.path)
 				}
 				line := lines[index]
 				switch line[0] {
 				case ' ', '-':
 					if removed >= oldCount || cursor >= len(sourceLines) || sourceLines[cursor] != line[1:] {
-						return nil, fmt.Errorf("audited MASQUE hunk context mismatch: %s", pin.path)
+						return nil, fmt.Errorf("audited %s hunk context mismatch: %s", name, pin.path)
 					}
 					cursor++
 					removed++
@@ -309,10 +337,10 @@ func applyExactUnifiedPatch(baseline map[string][]byte, patch []byte, pins []sou
 					result = append(result, line[1:])
 					added++
 				default:
-					return nil, fmt.Errorf("invalid audited MASQUE hunk line: %s", pin.path)
+					return nil, fmt.Errorf("invalid audited %s hunk line: %s", name, pin.path)
 				}
 				if added > newCount {
-					return nil, fmt.Errorf("audited MASQUE hunk count mismatch: %s", pin.path)
+					return nil, fmt.Errorf("audited %s hunk count mismatch: %s", name, pin.path)
 				}
 				index++
 			}
@@ -321,12 +349,12 @@ func applyExactUnifiedPatch(baseline map[string][]byte, patch []byte, pins []sou
 		result = append(result, sourceLines[cursor:]...)
 		patched := []byte(strings.Join(result, ""))
 		if hunks == 0 || sha256Hex(patched) != pin.patchedSHA || bytes.Equal(patched, baseline[pin.path]) {
-			return nil, fmt.Errorf("audited MASQUE patched SHA-256 mismatch: %s", pin.path)
+			return nil, fmt.Errorf("audited %s patched SHA-256 mismatch: %s", name, pin.path)
 		}
 		expected[pin.path] = patched
 	}
 	if index != len(lines) {
-		return nil, fmt.Errorf("unexpected trailing content in audited MASQUE patch")
+		return nil, fmt.Errorf("unexpected trailing content in audited %s patch", name)
 	}
 	return expected, nil
 }

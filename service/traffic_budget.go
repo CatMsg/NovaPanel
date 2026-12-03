@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/CatMsg/NovaPanel/config"
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/logger"
 	"github.com/CatMsg/NovaPanel/util/common"
@@ -21,9 +23,10 @@ import (
 )
 
 const (
-	TrafficBudgetModeTX   = "tx"
-	TrafficBudgetModeBoth = "rx_tx"
-	TrafficBudgetModeMax  = "max"
+	TrafficBudgetModeTX           = "tx"
+	TrafficBudgetModeBoth         = "rx_tx"
+	TrafficBudgetModeMax          = "max"
+	trafficBudgetCycleIdentityKey = "trafficBudgetCycleIdentity"
 )
 
 var (
@@ -61,6 +64,7 @@ type trafficBudgetState struct {
 	LastRx        uint64
 	LastTx        uint64
 	LastInterface string
+	CycleIdentity string
 }
 
 type TrafficBudgetStatus struct {
@@ -127,6 +131,16 @@ func (s *TrafficBudgetService) reconcileForMaintenanceResume() error {
 }
 
 func (s *TrafficBudgetService) checkAndEnforce() error {
+	if config.IsDevelopmentSafeMode() {
+		trafficBudgetStatusMu.Lock()
+		trafficBudgetLastStatus = TrafficBudgetStatus{
+			Level:     "disabled",
+			Error:     "本地开发安全模式下不执行 VPS 流量保护",
+			SampledAt: time.Now().Format(time.RFC3339),
+		}
+		trafficBudgetStatusMu.Unlock()
+		return nil
+	}
 	trafficBudgetMu.Lock()
 	cfg, err := s.loadTrafficBudgetConfig(database.GetDB())
 	if err != nil {
@@ -169,16 +183,54 @@ func (s *TrafficBudgetService) checkAndEnforce() error {
 	}
 
 	offset := cfg.OffsetBytes
+	cycleIdentity := trafficBudgetCycleIdentity(cfg)
+	resetCounters := false
+	if state.CycleIdentity == cycleIdentity && state.PeriodStart > periodStart.Unix() {
+		trafficBudgetMu.Unlock()
+		return s.failTrafficBudgetClosed(status, fmt.Errorf(
+			"billing period moved backwards from %d to %d; check the server clock",
+			state.PeriodStart, periodStart.Unix(),
+		))
+	}
 	if state.PeriodStart == 0 {
-		state = trafficBudgetState{PeriodStart: periodStart.Unix(), LastRx: rx, LastTx: tx, LastInterface: iface}
+		state = trafficBudgetState{PeriodStart: periodStart.Unix(), LastRx: rx, LastTx: tx, LastInterface: iface, CycleIdentity: cycleIdentity}
+		resetCounters = true
+	} else if (state.CycleIdentity != "" && state.CycleIdentity != cycleIdentity) ||
+		(state.CycleIdentity == "" && state.PeriodStart != periodStart.Unix()) {
+		// Keep accumulated usage when the billing schedule changes. Older versions
+		// did not persist the schedule identity, so their first mismatch is also
+		// handled conservatively rather than mistaken for a real cycle rollover.
+		state.PeriodStart = periodStart.Unix()
+		state.CycleIdentity = cycleIdentity
 	} else if state.PeriodStart != periodStart.Unix() {
-		state = trafficBudgetState{PeriodStart: periodStart.Unix(), LastRx: rx, LastTx: tx, LastInterface: iface}
+		state = trafficBudgetState{PeriodStart: periodStart.Unix(), LastRx: rx, LastTx: tx, LastInterface: iface, CycleIdentity: cycleIdentity}
 		offset = 0
-	} else if state.LastInterface != iface {
-		state.LastRx, state.LastTx, state.LastInterface = rx, tx, iface
+		resetCounters = true
 	} else {
-		state.AccumulatedRx = saturatingAdd(state.AccumulatedRx, counterDelta(state.LastRx, rx))
-		state.AccumulatedTx = saturatingAdd(state.AccumulatedTx, counterDelta(state.LastTx, tx))
+		state.CycleIdentity = cycleIdentity
+	}
+	if !resetCounters && state.LastInterface != iface {
+		if state.LastInterface != "" {
+			previousInterface, previousRx, previousTx, previousErr := trafficBudgetCounterReader(state.LastInterface)
+			if previousErr != nil || previousInterface != state.LastInterface {
+				trafficBudgetMu.Unlock()
+				cause := fmt.Errorf("network interface changed from %q to %q; previous interface counters are unavailable", state.LastInterface, iface)
+				if previousErr != nil {
+					cause = errors.Join(cause, previousErr)
+				}
+				return s.failTrafficBudgetClosed(status, cause)
+			}
+			if err := addTrafficBudgetCounterDeltas(&state, previousRx, previousTx); err != nil {
+				trafficBudgetMu.Unlock()
+				return s.failTrafficBudgetClosed(status, fmt.Errorf("cannot reconcile previous interface %q counters: %w", state.LastInterface, err))
+			}
+		}
+		state.LastRx, state.LastTx, state.LastInterface = rx, tx, iface
+	} else if !resetCounters {
+		if err := addTrafficBudgetCounterDeltas(&state, rx, tx); err != nil {
+			trafficBudgetMu.Unlock()
+			return s.failTrafficBudgetClosed(status, fmt.Errorf("cannot reconcile interface %q counters: %w", iface, err))
+		}
 		state.LastRx, state.LastTx = rx, tx
 	}
 	if err := s.persistTrafficBudgetState(state, offset, offset != cfg.OffsetBytes); err != nil {
@@ -408,18 +460,23 @@ func (s *TrafficBudgetService) loadTrafficBudgetState(db *gorm.DB) (trafficBudge
 	if err != nil {
 		return trafficBudgetState{}, err
 	}
-	return trafficBudgetState{PeriodStart: period, AccumulatedRx: rx, AccumulatedTx: tx, LastRx: lastRx, LastTx: lastTx, LastInterface: iface}, nil
+	var cycleIdentity string
+	if err := db.Raw("SELECT value FROM settings WHERE key = ?", trafficBudgetCycleIdentityKey).Scan(&cycleIdentity).Error; err != nil {
+		return trafficBudgetState{}, err
+	}
+	return trafficBudgetState{PeriodStart: period, AccumulatedRx: rx, AccumulatedTx: tx, LastRx: lastRx, LastTx: lastTx, LastInterface: iface, CycleIdentity: cycleIdentity}, nil
 }
 
 func (s *TrafficBudgetService) persistTrafficBudgetState(state trafficBudgetState, offset uint64, persistOffset bool) error {
 	return retryWriteTx(func(tx *gorm.DB) error {
 		values := map[string]string{
-			"trafficBudgetPeriodStart":   strconv.FormatInt(state.PeriodStart, 10),
-			"trafficBudgetAccumulatedRx": strconv.FormatUint(state.AccumulatedRx, 10),
-			"trafficBudgetAccumulatedTx": strconv.FormatUint(state.AccumulatedTx, 10),
-			"trafficBudgetLastRx":        strconv.FormatUint(state.LastRx, 10),
-			"trafficBudgetLastTx":        strconv.FormatUint(state.LastTx, 10),
-			"trafficBudgetLastInterface": state.LastInterface,
+			"trafficBudgetPeriodStart":    strconv.FormatInt(state.PeriodStart, 10),
+			"trafficBudgetAccumulatedRx":  strconv.FormatUint(state.AccumulatedRx, 10),
+			"trafficBudgetAccumulatedTx":  strconv.FormatUint(state.AccumulatedTx, 10),
+			"trafficBudgetLastRx":         strconv.FormatUint(state.LastRx, 10),
+			"trafficBudgetLastTx":         strconv.FormatUint(state.LastTx, 10),
+			"trafficBudgetLastInterface":  state.LastInterface,
+			trafficBudgetCycleIdentityKey: state.CycleIdentity,
 		}
 		if persistOffset {
 			values["trafficBudgetOffsetBytes"] = strconv.FormatUint(offset, 10)
@@ -431,6 +488,14 @@ func (s *TrafficBudgetService) persistTrafficBudgetState(state trafficBudgetStat
 		}
 		return nil
 	})
+}
+
+func trafficBudgetCycleIdentity(cfg trafficBudgetConfig) string {
+	location := "UTC"
+	if cfg.Location != nil {
+		location = cfg.Location.String()
+	}
+	return fmt.Sprintf("v1|%d|%d|%s", cfg.CycleDay, cfg.CycleHour, location)
 }
 
 func trafficBudgetPeriod(now time.Time, day, hour int, loc *time.Location) (time.Time, time.Time) {
@@ -467,11 +532,25 @@ func trafficBudgetUsage(mode string, rx, tx uint64) uint64 {
 	}
 }
 
-func counterDelta(previous, current uint64) uint64 {
-	if current >= previous {
-		return current - previous
+func counterDelta(previous, current uint64) (uint64, error) {
+	if current < previous {
+		return 0, fmt.Errorf("byte counter decreased from %d to %d", previous, current)
 	}
-	return current
+	return current - previous, nil
+}
+
+func addTrafficBudgetCounterDeltas(state *trafficBudgetState, rx, tx uint64) error {
+	rxDelta, err := counterDelta(state.LastRx, rx)
+	if err != nil {
+		return err
+	}
+	txDelta, err := counterDelta(state.LastTx, tx)
+	if err != nil {
+		return err
+	}
+	state.AccumulatedRx = saturatingAdd(state.AccumulatedRx, rxDelta)
+	state.AccumulatedTx = saturatingAdd(state.AccumulatedTx, txDelta)
+	return nil
 }
 func saturatingAdd(a, b uint64) uint64 {
 	if math.MaxUint64-a < b {
@@ -565,15 +644,45 @@ func readLinuxInterfaceCounters(requested string) (string, uint64, uint64, error
 }
 
 func linuxDefaultRouteInterface() (string, error) {
+	ipv4, err := linuxDefaultIPv4RouteInterface()
+	if err != nil {
+		return "", fmt.Errorf("读取 IPv4 默认路由失败: %w", err)
+	}
+	ipv6, err := linuxDefaultIPv6RouteInterface()
+	if err != nil {
+		return "", fmt.Errorf("读取 IPv6 默认路由失败: %w", err)
+	}
+	return selectLinuxDefaultRouteInterface(ipv4, ipv6)
+}
+
+func selectLinuxDefaultRouteInterface(ipv4, ipv6 string) (string, error) {
+	if ipv4 != "" && ipv6 != "" && ipv4 != ipv6 {
+		return "", fmt.Errorf("IPv4 默认路由网卡 %s 与 IPv6 默认路由网卡 %s 不同，无法用单张网卡准确计量双栈流量；请手动选择符合服务商计费口径的网卡", ipv4, ipv6)
+	}
+	if ipv4 != "" {
+		return ipv4, nil
+	}
+	if ipv6 != "" {
+		return ipv6, nil
+	}
+	return "", common.NewError("无法自动识别默认公网网卡，请手动填写网卡名称")
+}
+
+func linuxDefaultIPv4RouteInterface() (string, error) {
 	file, err := os.Open("/proc/net/route")
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(file)
+	return parseLinuxIPv4DefaultRouteInterface(file)
+}
+
+func parseLinuxIPv4DefaultRouteInterface(r io.Reader) (string, error) {
+	scanner := bufio.NewScanner(r)
 	first := true
 	best := ""
 	bestMetric := int64(math.MaxInt64)
+	ambiguous := false
 	for scanner.Scan() {
 		if first {
 			first = false
@@ -593,30 +702,40 @@ func linuxDefaultRouteInterface() (string, error) {
 		}
 		if best == "" || metric < bestMetric {
 			best, bestMetric = fields[0], metric
+			ambiguous = false
+		} else if metric == bestMetric && fields[0] != best {
+			ambiguous = true
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return "", err
 	}
-	if best != "" {
-		return best, nil
+	if ambiguous {
+		return "", fmt.Errorf("multiple IPv4 default-route interfaces share metric %d", bestMetric)
 	}
-	if ipv6, err := linuxDefaultIPv6RouteInterface(); err == nil && ipv6 != "" {
-		return ipv6, nil
-	}
-	return "", common.NewError("无法自动识别默认公网网卡，请手动填写网卡名称")
+	return best, nil
 }
 
 func linuxDefaultIPv6RouteInterface() (string, error) {
 	file, err := os.Open("/proc/net/ipv6_route")
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if _, interfaceErr := os.Stat("/proc/net/if_inet6"); errors.Is(interfaceErr, os.ErrNotExist) {
+				return "", nil
+			}
+		}
 		return "", err
 	}
 	defer file.Close()
+	return parseLinuxIPv6DefaultRouteInterface(file)
+}
+
+func parseLinuxIPv6DefaultRouteInterface(r io.Reader) (string, error) {
 	zeroDest := strings.Repeat("0", 32)
 	best := ""
 	bestMetric := uint64(math.MaxUint64)
-	scanner := bufio.NewScanner(file)
+	ambiguous := false
+	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) < 10 || fields[0] != zeroDest || strings.TrimLeft(fields[1], "0") != "" {
@@ -636,13 +755,16 @@ func linuxDefaultIPv6RouteInterface() (string, error) {
 		}
 		if best == "" || metric < bestMetric {
 			best, bestMetric = iface, metric
+			ambiguous = false
+		} else if metric == bestMetric && iface != best {
+			ambiguous = true
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return "", err
 	}
-	if best == "" {
-		return "", common.NewError("no IPv6 default route")
+	if ambiguous {
+		return "", fmt.Errorf("multiple IPv6 default-route interfaces share metric %d", bestMetric)
 	}
 	return best, nil
 }

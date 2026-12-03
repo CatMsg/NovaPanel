@@ -888,3 +888,34 @@ func TestInboundRuntimeRollbackRemovesReplacementTag(t *testing.T) {
 		})
 	}
 }
+
+func TestInboundPortForwardRebuildPreservesSSHConflictingInbound(t *testing.T) {
+	db, svc := setupInboundRuntimeTest(t)
+	previousSSHPorts := getSSHListenPorts()
+	t.Cleanup(func() {
+		if err := storeSSHListenPorts(previousSSHPorts, nil); err != nil {
+			t.Errorf("restore SSH ports: %v", err)
+		}
+	})
+	if err := storeSSHListenPorts([]int{2222}, nil); err != nil {
+		t.Fatalf("set test SSH port: %v", err)
+	}
+
+	inbound := model.Inbound{
+		Type:    "mixed",
+		Tag:     "legacy-ssh-port-conflict",
+		Options: json.RawMessage(`{"listen":"127.0.0.1","listen_port":2222}`),
+	}
+	if err := db.Create(&inbound).Error; err != nil {
+		t.Fatalf("create legacy inbound: %v", err)
+	}
+
+	err := svc.rebuildInboundPortForwardingFromCurrentState()
+	if err == nil || !strings.Contains(err.Error(), inbound.Tag) {
+		t.Fatalf("expected a reported forwarding conflict for %q, got %v", inbound.Tag, err)
+	}
+	var preserved model.Inbound
+	if err := db.Where("tag = ?", inbound.Tag).First(&preserved).Error; err != nil {
+		t.Fatalf("SSH conflict must not delete inbound configuration: %v", err)
+	}
+}

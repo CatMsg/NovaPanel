@@ -12,8 +12,10 @@ func NewHTTPServer(handler http.Handler) *http.Server {
 	return &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    maxHTTPHeaderBytes,
+		// Bound slow request bodies; database uploads install their own bounded deadline.
+		ReadTimeout:    2 * time.Minute,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: maxHTTPHeaderBytes,
 	}
 }
 

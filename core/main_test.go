@@ -16,6 +16,19 @@ func TestValidateConfigRejectsInvalidOutboundOptions(t *testing.T) {
 	}
 }
 
+func TestPackageValidateConfigDoesNotMutateGlobalContextWhenUninitialized(t *testing.T) {
+	previousContext := globalCtx
+	globalCtx = nil
+	t.Cleanup(func() { globalCtx = previousContext })
+
+	if err := ValidateConfig([]byte(`{"outbounds":[{"type":"direct","tag":"direct"}]}`)); err != nil {
+		t.Fatalf("package validator should work before a core is initialized: %v", err)
+	}
+	if globalCtx != nil {
+		t.Fatal("package validator should not initialize or replace the global runtime context")
+	}
+}
+
 func TestValidateConfigAcceptsSingBox115Options(t *testing.T) {
 	logger.InitLogger(logging.ERROR)
 	runtime := NewCore()

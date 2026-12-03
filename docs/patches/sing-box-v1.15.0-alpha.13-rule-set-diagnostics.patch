@@ -1,0 +1,192 @@
+--- a/adapter/router.go
++++ b/adapter/router.go
+@@ -141,10 +141,14 @@
+ 
+ // ip_version is not a headless-rule item, so ContainsIPVersionRule is intentionally absent.
+ type RuleSetMetadata struct {
+-	ContainsProcessRule      bool
+-	ContainsWIFIRule         bool
+-	ContainsIPCIDRRule       bool
+-	ContainsDNSQueryTypeRule bool
++	// Revision changes whenever the loaded rules are replaced or cleared.
++	Revision uint64
++	// ContainsDiagnosticContextRule reports predicates beyond domain and DNS query type.
++	ContainsDiagnosticContextRule bool
++	ContainsProcessRule           bool
++	ContainsWIFIRule              bool
++	ContainsIPCIDRRule            bool
++	ContainsDNSQueryTypeRule      bool
+ 	// ContainsNonIPCIDRRule signals that the rule-set carries at least one sub-rule
+ 	// with a predicate other than destination ip_cidr / ip_set, so it can contribute
+ 	// to DNS pre-response matching. A rule-set where this is false and
+--- a/route/rule/rule_set.go
++++ b/route/rule/rule_set.go
+@@ -76,6 +76,19 @@
+ 	return len(rule.QueryType) > 0
+ }
+ 
++func isDiagnosticContextHeadlessRule(rule option.DefaultHeadlessRule) bool {
++	rule.QueryType = nil
++	rule.Domain = nil
++	rule.DomainSuffix = nil
++	rule.DomainKeyword = nil
++	rule.DomainRegex = nil
++	rule.DomainMatcher = nil
++	rule.AdGuardDomain = nil
++	rule.AdGuardDomainMatcher = nil
++	rule.Invert = false
++	return !reflect.DeepEqual(rule, option.DefaultHeadlessRule{})
++}
++
+ func isNonIPCIDRHeadlessRule(rule option.DefaultHeadlessRule) bool {
+ 	ipOnly := option.DefaultHeadlessRule{
+ 		IPCIDR: rule.IPCIDR,
+@@ -87,11 +100,12 @@
+ 
+ func buildRuleSetMetadata(headlessRules []option.HeadlessRule) adapter.RuleSetMetadata {
+ 	return adapter.RuleSetMetadata{
+-		ContainsProcessRule:      HasHeadlessRule(headlessRules, isProcessHeadlessRule),
+-		ContainsWIFIRule:         HasHeadlessRule(headlessRules, isWIFIHeadlessRule),
+-		ContainsIPCIDRRule:       HasHeadlessRule(headlessRules, isIPCIDRHeadlessRule),
+-		ContainsDNSQueryTypeRule: HasHeadlessRule(headlessRules, isDNSQueryTypeHeadlessRule),
+-		ContainsNonIPCIDRRule:    HasHeadlessRule(headlessRules, isNonIPCIDRHeadlessRule),
++		ContainsDiagnosticContextRule: HasHeadlessRule(headlessRules, isDiagnosticContextHeadlessRule),
++		ContainsProcessRule:           HasHeadlessRule(headlessRules, isProcessHeadlessRule),
++		ContainsWIFIRule:              HasHeadlessRule(headlessRules, isWIFIHeadlessRule),
++		ContainsIPCIDRRule:            HasHeadlessRule(headlessRules, isIPCIDRHeadlessRule),
++		ContainsDNSQueryTypeRule:      HasHeadlessRule(headlessRules, isDNSQueryTypeHeadlessRule),
++		ContainsNonIPCIDRRule:         HasHeadlessRule(headlessRules, isNonIPCIDRHeadlessRule),
+ 	}
+ }
+ 
+--- a/route/rule/rule_set_local.go
++++ b/route/rule/rule_set_local.go
+@@ -82,9 +82,15 @@
+ }
+ 
+ func (s *LocalRuleSet) String() string {
+-	return strings.Join(F.MapToString(s.rules), " ")
++	return strings.Join(F.MapToString(s.rulesSnapshot()), " ")
+ }
+ 
++func (s *LocalRuleSet) rulesSnapshot() []adapter.HeadlessRule {
++	s.access.RLock()
++	defer s.access.RUnlock()
++	return s.rules
++}
++
+ func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
+ 	if s.watcher != nil {
+ 		err := s.watcher.Start()
+@@ -143,6 +149,7 @@
+ 	}
+ 	s.access.Lock()
+ 	s.rules = rules
++	metadata.Revision = s.metadata.Revision + 1
+ 	s.metadata = metadata
+ 	callbacks := s.callbacks.Array()
+ 	s.access.Unlock()
+@@ -176,7 +183,10 @@
+ 
+ func (s *LocalRuleSet) Cleanup() {
+ 	if s.refs.Load() == 0 {
++		s.access.Lock()
+ 		s.rules = nil
++		s.metadata.Revision++
++		s.access.Unlock()
+ 	}
+ }
+ 
+@@ -193,14 +203,18 @@
+ }
+ 
+ func (s *LocalRuleSet) Close() error {
++	err := common.Close(common.PtrOrNil(s.watcher))
++	s.access.Lock()
+ 	s.rules = nil
+-	return common.Close(common.PtrOrNil(s.watcher))
++	s.metadata.Revision++
++	s.access.Unlock()
++	return err
+ }
+ 
+ func (s *LocalRuleSet) Match(metadata *adapter.InboundContext) bool {
+-	return matchAnyHeadlessRule(s.rules, metadata)
++	return matchAnyHeadlessRule(s.rulesSnapshot(), metadata)
+ }
+ 
+ func (s *LocalRuleSet) mergeableRule() *DefaultHeadlessRule {
+-	return mergeableRuleIn(s.rules)
++	return mergeableRuleIn(s.rulesSnapshot())
+ }
+--- a/route/rule/rule_set_remote.go
++++ b/route/rule/rule_set_remote.go
+@@ -89,9 +89,15 @@
+ }
+ 
+ func (s *RemoteRuleSet) String() string {
+-	return strings.Join(F.MapToString(s.rules), " ")
++	return strings.Join(F.MapToString(s.rulesSnapshot()), " ")
+ }
+ 
++func (s *RemoteRuleSet) rulesSnapshot() []adapter.HeadlessRule {
++	s.access.RLock()
++	defer s.access.RUnlock()
++	return s.rules
++}
++
+ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
+ 	s.cacheFile = service.FromContext[adapter.CacheFile](s.ctx)
+ 	transport, err := s.resolveTransport()
+@@ -162,7 +168,10 @@
+ 
+ func (s *RemoteRuleSet) Cleanup() {
+ 	if s.refs.Load() == 0 {
++		s.access.Lock()
+ 		s.rules = nil
++		s.metadata.Revision++
++		s.access.Unlock()
+ 	}
+ }
+ 
+@@ -214,6 +223,7 @@
+ 		return err
+ 	}
+ 	s.access.Lock()
++	metadata.Revision = s.metadata.Revision + 1
+ 	s.metadata = metadata
+ 	s.rules = rules
+ 	callbacks := s.callbacks.Array()
+@@ -229,7 +239,10 @@
+ 	if err != nil {
+ 		s.logger.Error("fetch rule-set ", s.tag, ": ", err)
+ 	} else if s.refs.Load() == 0 {
++		s.access.Lock()
+ 		s.rules = nil
++		s.metadata.Revision++
++		s.access.Unlock()
+ 	}
+ }
+ 
+@@ -324,15 +337,18 @@
+ }
+ 
+ func (s *RemoteRuleSet) Close() error {
+-	s.rules = nil
+ 	s.cancel()
++	s.access.Lock()
++	s.rules = nil
++	s.metadata.Revision++
++	s.access.Unlock()
+ 	return nil
+ }
+ 
+ func (s *RemoteRuleSet) Match(metadata *adapter.InboundContext) bool {
+-	return matchAnyHeadlessRule(s.rules, metadata)
++	return matchAnyHeadlessRule(s.rulesSnapshot(), metadata)
+ }
+ 
+ func (s *RemoteRuleSet) mergeableRule() *DefaultHeadlessRule {
+-	return mergeableRuleIn(s.rules)
++	return mergeableRuleIn(s.rulesSnapshot())
+ }

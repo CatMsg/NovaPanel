@@ -256,12 +256,14 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) (f
 					return nil, err
 				}
 			} else {
-				var old_license string
-				err = tx.Model(model.Endpoint{}).Select("json_extract(ext, '$.license_key')").Where("id = ?", endpoint.Id).Find(&old_license).Error
+				var oldLicense string
+				if oldEndpoint != nil {
+					oldLicense, err = warpLicenseFromExt(oldEndpoint.Ext)
+				}
 				if err != nil {
 					return nil, err
 				}
-				err = s.WarpService.SetWarpLicense(old_license, &endpoint)
+				err = s.WarpService.SetWarpLicense(oldLicense, &endpoint)
 				if err != nil {
 					return nil, err
 				}

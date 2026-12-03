@@ -202,6 +202,41 @@ func TestExcludedInboundIsHiddenFromUserAndAggregateSubscriptions(t *testing.T) 
 	}
 }
 
+func TestLegacyIPv6PlainSubscriptionPreservesStoredLinks(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "ipv6-sub.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	inbound := model.Inbound{Type: "vless", Tag: "ipv6-audit", Options: json.RawMessage(`{}`), Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{}`)}
+	if err := db.Create(&inbound).Error; err != nil {
+		t.Fatal(err)
+	}
+	ids, _ := json.Marshal([]uint{inbound.Id})
+	links := json.RawMessage(`[{"type":"local","remark":"ipv6-audit","uri":"vless://id@2001:db8::1:8443#ipv6-audit"},{"type":"external","uri":"vless://id@2001:db8::2:8443#external"}]`)
+	client := model.Client{Enable: true, Name: "ipv6-audit-user", Config: json.RawMessage(`{}`), Inbounds: ids, Links: links}
+	if err := db.Create(&client).Error; err != nil {
+		t.Fatal(err)
+	}
+	seedSubscriptionTestSettings(t, model.Setting{Key: "subEncode", Value: "false"}, model.Setting{Key: "subShowInfo", Value: "false"}, model.Setting{Key: "subUpdates", Value: "24"})
+	body, _, err := (&SubService{}).GetSubs(client.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(*body, "vless://id@[2001:db8::1]:8443#ipv6-audit") || !strings.Contains(*body, "vless://id@2001:db8::2:8443#external") {
+		t.Fatalf("unexpected subscription: %s", *body)
+	}
+	var stored model.Client
+	if err := db.First(&stored, client.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if string(stored.Links) != string(links) {
+		t.Fatalf("stored links changed: %s", stored.Links)
+	}
+}
+
 func TestLegacyLocalLinkRemainsWhenNoInboundIsExcluded(t *testing.T) {
 	if err := database.InitDB(filepath.Join(t.TempDir(), "legacy-local-link.db")); err != nil {
 		t.Fatalf("initialize temporary database: %v", err)

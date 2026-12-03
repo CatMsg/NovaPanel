@@ -713,10 +713,20 @@ func (a *ApiService) Login(c *gin.Context) {
 		logger.Infof("Unable to get session's max age from DB")
 	}
 
-	completeLogin(c, loginUser, sessionMaxAge, sessionEpoch)
+	credentialStatus, err := a.UserService.GetCredentialChangeStatus(loginUser)
+	if err != nil {
+		logger.Warning("check administrator credential status after login failed: ", err)
+		pureJsonMsg(c, false, "login temporarily unavailable")
+		return
+	}
+	completeLoginWithCredentialStatus(c, loginUser, sessionMaxAge, sessionEpoch, credentialStatus)
 }
 
 func completeLogin(c *gin.Context, loginUser string, sessionMaxAge int, sessionEpoch uint64) {
+	completeLoginWithCredentialStatus(c, loginUser, sessionMaxAge, sessionEpoch, service.CredentialChangeStatus{})
+}
+
+func completeLoginWithCredentialStatus(c *gin.Context, loginUser string, sessionMaxAge int, sessionEpoch uint64, credentialStatus service.CredentialChangeStatus) {
 	if err := SetLoginUser(c, loginUser, sessionMaxAge, sessionEpoch); err != nil {
 		logger.Warning("login session creation failed: ", err)
 		pureJsonMsg(c, false, "login temporarily unavailable")
@@ -724,7 +734,16 @@ func completeLogin(c *gin.Context, loginUser string, sessionMaxAge int, sessionE
 	}
 
 	logger.Info("user ", loginUser, " login success")
+	if credentialStatus.Required {
+		jsonObj(c, credentialStatus, nil)
+		return
+	}
 	jsonMsg(c, "", nil)
+}
+
+func (a *ApiService) GetLoginStatus(c *gin.Context) {
+	status, err := a.UserService.GetCredentialChangeStatus(GetLoginUser(c))
+	jsonObj(c, status, err)
 }
 
 func rejectOverloadedLogin(c *gin.Context) {
@@ -750,6 +769,14 @@ func (a *ApiService) ChangePass(c *gin.Context) {
 	oldPass := c.Request.FormValue("oldPass")
 	newUsername := c.Request.FormValue("newUsername")
 	newPass := c.Request.FormValue("newPass")
+	if value, ok := c.Get(credentialRotationContextKey); ok {
+		status, ok := value.(service.CredentialChangeStatus)
+		requestedID, err := strconv.ParseUint(id, 10, 0)
+		if !ok || err != nil || uint(requestedID) != status.UserID {
+			jsonMsg(c, "", common.NewError("only the default administrator account can be changed"))
+			return
+		}
+	}
 	err := a.UserService.ChangePass(id, oldPass, newUsername, newPass)
 	if err == nil {
 		logger.Info("change user credentials success")
@@ -856,7 +883,10 @@ func (a *ApiService) ValidateDb(c *gin.Context) {
 		return
 	}
 	defer file.Close()
-	report, err := database.ValidateDB(file)
+	report, err := database.ValidateDBWithConfigValidator(
+		file,
+		database.RestoreSnapshotConfigValidator(service.ValidateRestoreSnapshotConfig),
+	)
 	jsonObj(c, report, err)
 }
 
@@ -911,6 +941,10 @@ func databaseUploadReadDeadline(startedAt, now time.Time) time.Time {
 func (a *ApiService) Logout(c *gin.Context) {
 	loginUser := GetLoginUser(c)
 	if loginUser != "" {
+		if err := RevokeCurrentSession(c); err != nil {
+			jsonMsg(c, "", err)
+			return
+		}
 		logger.Infof("user %s logout", loginUser)
 	}
 	jsonMsg(c, "", ClearSession(c))
@@ -918,6 +952,10 @@ func (a *ApiService) Logout(c *gin.Context) {
 
 func (a *ApiService) LoadTokens() ([]byte, error) {
 	return a.UserService.LoadTokens()
+}
+
+func (a *ApiService) LoadTokenSnapshot() ([]byte, uint64, error) {
+	return a.UserService.LoadTokenSnapshot()
 }
 
 func (a *ApiService) GetTokens(c *gin.Context) {
@@ -940,8 +978,9 @@ func (a *ApiService) AddToken(c *gin.Context) {
 }
 
 func (a *ApiService) DeleteToken(c *gin.Context) {
+	loginUser := GetLoginUser(c)
 	tokenId := c.Request.FormValue("id")
-	err := a.UserService.DeleteToken(tokenId)
+	err := a.UserService.DeleteToken(tokenId, loginUser)
 	jsonMsg(c, "", err)
 }
 
@@ -961,7 +1000,10 @@ func (a *ApiService) GetSingboxConfig(c *gin.Context) {
 
 func (a *ApiService) GetCheckOutbound(c *gin.Context) {
 	tag := c.Query("tag")
-	link := c.Query("link")
-	result := a.ConfigService.CheckOutbound(tag, link)
+	if strings.TrimSpace(c.Query("link")) != "" {
+		jsonObj(c, nil, errors.New("custom outbound test URLs are not supported"))
+		return
+	}
+	result := a.ConfigService.CheckOutbound(tag, "")
 	jsonObj(c, result, nil)
 }

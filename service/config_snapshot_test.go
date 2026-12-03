@@ -232,6 +232,92 @@ func TestConfigSnapshotRollbackPreservesLiveOperationalSettings(t *testing.T) {
 	}
 }
 
+func TestConfigSnapshotRollbackPreservesConcurrentSettingChanges(t *testing.T) {
+	db := newConfigSnapshotTestDB(t)
+	settings := &SettingService{}
+	initial := map[string]string{
+		"subDomain":                  "before.example",
+		"subURI":                     "https://before.example/sub/",
+		"fleetServers":               `[{"id":"before"}]`,
+		"alertLastFingerprint":       "before-fingerprint",
+		"alertLastSentAt":            "100",
+		"trafficBudgetAccumulatedRx": "1000",
+	}
+	for key, value := range initial {
+		if err := settings.setString(key, value); err != nil {
+			t.Fatalf("seed setting %s: %v", key, err)
+		}
+	}
+
+	snapshot := takeConfigSnapshot(t, db, false)
+	if err := settings.setString("subDomain", "pending.example"); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.setString("subURI", "https://pending.example/sub/"); err != nil {
+		t.Fatal(err)
+	}
+	captureSnapshotAfterImage(t, db, snapshot)
+
+	concurrent := map[string]string{
+		"subDomain":                  "after.example",
+		"fleetServers":               `[{"id":"after"}]`,
+		"alertLastFingerprint":       "after-fingerprint",
+		"trafficBudgetAccumulatedRx": "2000",
+	}
+	for key, value := range concurrent {
+		if err := settings.setString(key, value); err != nil {
+			t.Fatalf("write concurrent setting %s: %v", key, err)
+		}
+	}
+	if err := db.Transaction(database.RotateAuthSessionEpoch); err != nil {
+		t.Fatalf("rotate authentication epoch concurrently: %v", err)
+	}
+	if err := database.RevokeSession(db, "concurrent-session"); err != nil {
+		t.Fatalf("revoke session concurrently: %v", err)
+	}
+	if err := db.Where("key = ?", "alertLastSentAt").Delete(&model.Setting{}).Error; err != nil {
+		t.Fatalf("delete concurrent alert state: %v", err)
+	}
+
+	if err := db.Transaction(snapshot.restore); err != nil {
+		t.Fatalf("restore failed save: %v", err)
+	}
+	for key, want := range concurrent {
+		var got model.Setting
+		if err := db.Where("key = ?", key).First(&got).Error; err != nil {
+			t.Fatalf("read preserved setting %s: %v", key, err)
+		}
+		if got.Value != want {
+			t.Errorf("concurrent setting %s = %q, want %q", key, got.Value, want)
+		}
+	}
+	var rolledBack model.Setting
+	if err := db.Where("key = ?", "subDomain").First(&rolledBack).Error; err != nil {
+		t.Fatalf("read restored configuration setting: %v", err)
+	}
+	if rolledBack.Value != "after.example" {
+		t.Errorf("concurrently changed subDomain = %q, want after.example", rolledBack.Value)
+	}
+	var restoredUncontended model.Setting
+	if err := db.Where("key = ?", "subURI").First(&restoredUncontended).Error; err != nil {
+		t.Fatalf("read reverted configuration setting: %v", err)
+	}
+	if restoredUncontended.Value != "https://before.example/sub/" {
+		t.Errorf("uncontended subURI = %q, want its before-image", restoredUncontended.Value)
+	}
+	var deletedCount int64
+	if err := db.Model(&model.Setting{}).Where("key = ?", "alertLastSentAt").Count(&deletedCount).Error; err != nil {
+		t.Fatalf("check concurrent alert-state deletion: %v", err)
+	}
+	if deletedCount != 0 {
+		t.Errorf("concurrently deleted alertLastSentAt was restored")
+	}
+	epoch, revoked, err := database.ReadSessionState(db, "concurrent-session")
+	if err != nil || epoch != 2 || !revoked {
+		t.Fatalf("concurrent authentication state was rolled back: epoch=%d revoked=%v err=%v", epoch, revoked, err)
+	}
+}
+
 func TestConfigSnapshotUndoesResetIntentButPreservesNewOperations(t *testing.T) {
 	for _, traffic := range []int64{0, 7} {
 		t.Run(fmt.Sprint(traffic), func(t *testing.T) {

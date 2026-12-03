@@ -64,6 +64,30 @@ func TestWarpRequestDoesNotFollowHTTPSDowngradeRedirect(t *testing.T) {
 	}
 }
 
+func TestWarpLicenseFromExtHandlesLegacyMissingLicense(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  json.RawMessage
+		want string
+	}{
+		{name: "empty extension"},
+		{name: "legacy extension", raw: json.RawMessage(`{"device_id":"device"}`)},
+		{name: "null extension", raw: json.RawMessage(`null`)},
+		{name: "license present", raw: json.RawMessage(`{"license_key":"license-123"}`), want: "license-123"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := warpLicenseFromExt(test.raw)
+			if err != nil {
+				t.Fatalf("read stored license: %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("stored license = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 func TestRegisterWarpRejectsHTTPFailure(t *testing.T) {
 	withWarpTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "registration denied", http.StatusForbidden)

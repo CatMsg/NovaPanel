@@ -10,7 +10,7 @@ novas_deploy() (
     home="${root}/usr/local/novas"
     units="${root}/etc/systemd/system" commands="${root}/usr/bin"
     state="${root}/var/lib/novas"
-    source_dir="" old_name="" snapshot="" stage=""
+    source_dir="" old_name="" snapshot="" stage="" snapshot_complete=0
     stopped=0 deployed=0 committed=0 old_active=0 old_enabled=0
 
     novas_secure_existing_certificates() {
@@ -55,6 +55,11 @@ novas_deploy() (
         old_name=novas
     elif [[ -e "$home" || -L "$home" ]]; then
         echo "Unsupported installation path or dangling link" >&2
+        exit 1
+    elif [[ -e "$units/novas.service" || -L "$units/novas.service" ||
+            -e "$units/novas.service.d" || -L "$units/novas.service.d" ||
+            -e "$commands/novas" || -L "$commands/novas" ]]; then
+        echo "NovaPanel service artifacts exist without the installation directory; refusing fresh deployment to preserve the existing service state" >&2
         exit 1
     fi
     # Refuse custom storage the standard installer cannot safely snapshot.
@@ -131,6 +136,11 @@ novas_deploy() (
                 fi
             fi
         fi
+        if [[ -n "$snapshot" && "$snapshot_complete" == 0 ]]; then
+            if ! rm -rf "$snapshot"; then
+                echo "WARNING: Could not remove incomplete rollback snapshot: $snapshot" >&2
+            fi
+        fi
         [[ -z "$stage" ]] || rm -rf "$stage"
         exit "$rc"
     }
@@ -151,6 +161,7 @@ novas_deploy() (
         [[ ! -d "$units/$old_name.service.d" ]] || cp -a "$units/$old_name.service.d" "$snapshot/dropins"
         [[ ! -f "$commands/$old_name" ]] || cp -aL "$commands/$old_name" "$snapshot/command"
         printf '%s\n' "$old_name" > "$snapshot/identity"
+        snapshot_complete=1
     fi
     stage=$(mktemp -d "${root}/usr/local/.novas-stage.XXXXXX")
     if [[ -n "$source_dir" ]]; then cp -a "$source_dir/." "$stage/"; fi

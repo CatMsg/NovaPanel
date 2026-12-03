@@ -6,7 +6,6 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -114,6 +113,10 @@ func (s *HealthService) checkSingBoxCompatibility() HealthCheck {
 func (s *HealthService) checkLoginProtection(diagnostics map[string]interface{}) HealthCheck {
 	status := s.LoginGuardService.GetLoginProtectionStatus()
 	diagnostics["loginProtection"] = status
+	return loginProtectionHealthCheck(status)
+}
+
+func loginProtectionHealthCheck(status LoginProtectionStatus) HealthCheck {
 	if !status.Supported {
 		return HealthCheck{ID: "login-protection", Title: "登录防爆破", Status: "info", Summary: "仅在 Linux 服务器上启用"}
 	}
@@ -123,10 +126,22 @@ func (s *HealthService) checkLoginProtection(diagnostics map[string]interface{})
 	if !status.Active {
 		return HealthCheck{ID: "login-protection", Title: "登录防爆破", Status: "error", Summary: "NovaPanel jail 未运行", Detail: status.Error, Action: "login-security"}
 	}
-	if len(status.BannedIPs) > 0 {
-		return HealthCheck{ID: "login-protection", Title: "登录防爆破", Status: "warning", Summary: fmt.Sprintf("已永久封禁 %d 个来源 IP", len(status.BannedIPs)), Action: "login-security"}
+	if status.Error != "" {
+		return HealthCheck{ID: "login-protection", Title: "登录防爆破", Status: "error", Summary: "无法读取 Fail2ban 当前封禁时长", Detail: status.Error, Action: "login-security"}
 	}
-	return HealthCheck{ID: "login-protection", Title: "登录防爆破", Status: "ok", Summary: "10 分钟内失败 3 次后永久封禁"}
+	if status.BanTimeSeconds != loginBanDurationSeconds {
+		return HealthCheck{
+			ID:      "login-protection",
+			Title:   "登录防爆破",
+			Status:  "error",
+			Summary: fmt.Sprintf("封禁时长异常：当前为 %d 秒，目标为 %d 秒", status.BanTimeSeconds, loginBanDurationSeconds),
+			Action:  "login-security",
+		}
+	}
+	if len(status.BannedIPs) > 0 {
+		return HealthCheck{ID: "login-protection", Title: "登录防爆破", Status: "warning", Summary: fmt.Sprintf("当前封禁 %d 个来源 IP", len(status.BannedIPs)), Action: "login-security"}
+	}
+	return HealthCheck{ID: "login-protection", Title: "登录防爆破", Status: "ok", Summary: "10 分钟内失败 3 次后暂封 1 小时"}
 }
 
 func (r *HealthReport) add(check HealthCheck) {
@@ -264,15 +279,12 @@ func (s *HealthService) checkTLS(id, title string, certGetter, keyGetter, listen
 	if certFile == "" || keyFile == "" {
 		return HealthCheck{ID: id, Title: title, Status: "error", Summary: "证书与密钥未成对配置", Action: "settings"}
 	}
-	if info, err := os.Stat(keyFile); err != nil || info.IsDir() || info.Size() == 0 {
-		return HealthCheck{ID: id, Title: title, Status: "error", Summary: "密钥文件不可用", Detail: keyFile, Action: "settings"}
-	}
 	cert, err := loadHealthCertificate(certFile)
 	if err != nil {
 		return HealthCheck{ID: id, Title: title, Status: "error", Summary: "证书文件不可解析", Detail: err.Error(), Action: "settings"}
 	}
-	certPEM, certReadErr := os.ReadFile(certFile)
-	keyPEM, keyReadErr := os.ReadFile(keyFile)
+	certPEM, certReadErr := readTLSMaterial(certFile)
+	keyPEM, keyReadErr := readTLSMaterial(keyFile)
 	if certReadErr != nil || keyReadErr != nil {
 		return HealthCheck{ID: id, Title: title, Status: "error", Summary: "证书或密钥文件不可读取", Detail: errorsText(certReadErr, keyReadErr), Action: "settings"}
 	}
@@ -411,7 +423,7 @@ func clearServerStatusCache(keys ...string) {
 }
 
 func loadHealthCertificate(path string) (*x509.Certificate, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readTLSMaterial(path)
 	if err != nil {
 		return nil, err
 	}

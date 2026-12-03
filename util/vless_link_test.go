@@ -2,9 +2,145 @@ package util
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"net/url"
 	"testing"
+
+	"github.com/CatMsg/NovaPanel/database/model"
 )
+
+func TestLinkGeneratorSkipsNullAddresses(t *testing.T) {
+	inbound := &model.Inbound{Type: "vless", Tag: "test", Options: json.RawMessage(`{}`), Addrs: json.RawMessage(`[null,{"server":"example.com","server_port":443},{"server":"","server_port":443},{"server":"example.org","server_port":0},{"server":"example.net","server_port":65536},{"server":"example.edu","server_port":1.5}]`)}
+	links := LinkGenerator(json.RawMessage(`{"vless":{"uuid":"a2cdc14a-4c54-4781-9c14-3736bc1e8945"}}`), inbound, "")
+	if len(links) != 1 {
+		t.Fatalf("expected one valid link, got %#v", links)
+	}
+	if got := LinkGenerator(json.RawMessage(`{}`), nil, ""); len(got) != 0 {
+		t.Fatalf("nil inbound produced links: %#v", got)
+	}
+}
+
+func TestLinkGeneratorValidatesDefaultAddress(t *testing.T) {
+	inbound := &model.Inbound{Type: "vless", Tag: "test", Options: json.RawMessage(`{"listen_port":443}`), Addrs: json.RawMessage(`[]`)}
+	client := json.RawMessage(`{"vless":{"uuid":"a2cdc14a-4c54-4781-9c14-3736bc1e8945"}}`)
+	if got := LinkGenerator(client, inbound, ""); len(got) != 0 {
+		t.Fatalf("empty hostname produced links: %#v", got)
+	}
+	if got := LinkGenerator(client, inbound, "example.com"); len(got) != 1 {
+		t.Fatalf("valid default address rejected: %#v", got)
+	}
+}
+
+func TestHysteriaInvalidPortRangesDoNotPanic(t *testing.T) {
+	user := map[string]interface{}{"password": "pass"}
+	addrs := []map[string]interface{}{{"server": "example.com", "server_port": float64(443), "remark": "test"}}
+	for _, inbound := range []map[string]interface{}{
+		{"out_json": "invalid type"},
+		{"out_json": json.RawMessage(`{"server_ports":[123]}`)},
+	} {
+		if got := hysteriaLink(user, inbound, addrs); len(got) != 0 {
+			t.Fatalf("invalid Hysteria ports produced links: %#v", got)
+		}
+		if got := hysteria2Link(user, inbound, addrs); len(got) != 0 {
+			t.Fatalf("invalid Hysteria2 ports produced links: %#v", got)
+		}
+	}
+}
+
+func TestShareLinksIPv6HostPort(t *testing.T) {
+	inbound := map[string]interface{}{"out_json": json.RawMessage(`{}`), "method": "aes-256-gcm"}
+	user := map[string]interface{}{"username": "user", "password": "pass", "uuid": "id"}
+	for _, host := range []string{"2001:db8::1", "[2001:db8::1]", "example.com"} {
+		addrs := []map[string]interface{}{{"server": host, "server_port": float64(8443), "remark": "test"}}
+		links := map[string]string{
+			"socks":       socksLink(user, addrs)[0],
+			"shadowsocks": shadowsocksLink(map[string]map[string]interface{}{"shadowsocks": user}, inbound, addrs)[0],
+			"hysteria":    hysteriaLink(user, inbound, addrs)[0],
+			"hysteria2":   hysteria2Link(user, inbound, addrs)[0],
+			"anytls":      anytlsLink(user, addrs)[0],
+			"tuic":        tuicLink(user, inbound, addrs)[0],
+			"trojan":      trojanLink(user, inbound, addrs)[0],
+		}
+		for name, link := range links {
+			t.Run(name+"/"+host, func(t *testing.T) {
+				parsed, err := url.Parse(link)
+				want := host
+				if host == "[2001:db8::1]" {
+					want = "2001:db8::1"
+				}
+				if err != nil || parsed.Hostname() != want || parsed.Port() != "8443" {
+					t.Fatalf("invalid link %q: parsed=%v err=%v", link, parsed, err)
+				}
+				if name != "socks" {
+					out, _, err := GetOutbound(link, 0)
+					if err != nil || out == nil || (*out)["server"] != want || numberAsFloat64((*out)["server_port"]) != 8443 {
+						t.Fatalf("round-trip %q: outbound=%v err=%v", link, out, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestShareLinksEscapeCredentials(t *testing.T) {
+	const password = "p@ss:#% /?"
+	user := map[string]interface{}{"username": "u@ser", "password": password, "uuid": "a2cdc14a-4c54-4781-9c14-3736bc1e8945"}
+	addr := []map[string]interface{}{{"server": "::1", "server_port": float64(8443), "remark": "test"}}
+	inbound := map[string]interface{}{"out_json": json.RawMessage(`{}`)}
+	links := map[string]string{"hysteria2": hysteria2Link(user, inbound, addr)[0], "anytls": anytlsLink(user, addr)[0], "tuic": tuicLink(user, inbound, addr)[0], "trojan": trojanLink(user, inbound, addr)[0]}
+	for name, link := range links {
+		t.Run(name, func(t *testing.T) {
+			out, _, err := GetOutbound(link, 0)
+			if err != nil || out == nil || (*out)["password"] != password || (*out)["server"] != "::1" {
+				t.Fatalf("round trip %q: %v, %v", link, out, err)
+			}
+		})
+	}
+	parsed, err := url.Parse(socksLink(user, addr)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := parsed.User.Password()
+	if parsed.User.Username() != "u@ser" || got != password || parsed.Hostname() != "::1" {
+		t.Fatalf("SOCKS credentials did not round-trip: %v", parsed)
+	}
+}
+
+func TestNaiveAndVLESSIPv6RoundTrip(t *testing.T) {
+	for _, host := range []string{"2001:db8::1", "[2001:db8::1]", "example.com"} {
+		addr := []map[string]interface{}{{"server": host, "server_port": float64(8443), "remark": "test"}}
+		user := map[string]interface{}{"username": "user", "password": "pass", "uuid": "id"}
+		links := map[string]string{
+			"naive": naiveLink(user, nil, addr)[0],
+			"vless": vlessLink(user, nil, addr, false)[0],
+		}
+		want := host
+		if host == "[2001:db8::1]" {
+			want = "2001:db8::1"
+		}
+		for name, link := range links {
+			t.Run(name+"/"+host, func(t *testing.T) {
+				out, _, err := GetOutbound(link, 0)
+				if err != nil || out == nil || (*out)["server"] != want || numberAsFloat64((*out)["server_port"]) != 8443 {
+					t.Fatalf("round-trip %q: outbound=%v err=%v", link, out, err)
+				}
+			})
+		}
+	}
+}
+
+func TestVLESSLinkIPv6Address(t *testing.T) {
+	for _, host := range []string{"2001:db8::1", "[2001:db8::1]"} {
+		t.Run(host, func(t *testing.T) {
+			links := vlessLink(map[string]interface{}{"uuid": "user-id"}, nil,
+				[]map[string]interface{}{{"server": host, "server_port": float64(443), "remark": "test"}}, false)
+			parsed, err := url.Parse(links[0])
+			if err != nil || parsed.Hostname() != "2001:db8::1" || parsed.Port() != "443" {
+				t.Fatalf("invalid IPv6 VLESS link %q: parsed=%v err=%v", links[0], parsed, err)
+			}
+		})
+	}
+}
 
 func TestVLESSLinkFlowAndWebSocketEarlyDataOptions(t *testing.T) {
 	tests := []struct {

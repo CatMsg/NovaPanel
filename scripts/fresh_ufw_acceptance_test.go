@@ -374,8 +374,8 @@ func TestNativeAcceptanceWorkflowIsolationAndReleaseGates(t *testing.T) {
 				if err := publishNode.Decode(&publish); err != nil {
 					t.Fatal(err)
 				}
-				if publish.If != "" {
-					t.Fatal("release publication must not override failed acceptance dependencies")
+				if !strings.Contains(publish.If, "success()") || !strings.Contains(publish.If, "inputs.preflight_only != true") {
+					t.Fatalf("release publication must require successful acceptance dependencies and skip preflight-only runs, got if: %q", publish.If)
 				}
 				for _, gate := range []string{"build-linux", "test-frontend", "test-backend", "test-fresh-ufw-linux", "test-acme-cron-linux"} {
 					found := false

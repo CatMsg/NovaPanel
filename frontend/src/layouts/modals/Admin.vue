@@ -13,12 +13,13 @@
         </v-row>
         <v-row>
           <v-col>
-            <v-text-field v-model="newData.newUsername" :label="$t('admin.newUname')" :rules="usernameRules" required></v-text-field>
+            <v-text-field v-model="newData.newUsername" :label="$t('admin.newUname')" :rules="usernameRules" maxlength="128" required></v-text-field>
           </v-col>
         </v-row>
         <v-row>
           <v-col>
-            <v-text-field v-model="newData.newPass" :label="$t('admin.newPass')" :rules="passwordRules" type="password" required></v-text-field>
+            <v-text-field v-model="newData.newPass" :label="$t('admin.newPass')" :rules="newPasswordRules" type="password" required></v-text-field>
+            <p class="text-caption text-medium-emphasis">{{ $t('admin.tokenRevocationHint') }}</p>
           </v-col>
         </v-row>
       </v-card-text>
@@ -46,6 +47,8 @@
 <script lang="ts">
 import { i18n } from '@/locales'
 
+const minimumPasswordLength = 15
+
 export default {
   props: ['visible', 'user'],
   data() {
@@ -67,7 +70,13 @@ export default {
           if (value?.length > 0) return true
           return i18n.global.t('login.pwRules')
         },
-      ]
+      ],
+      newPasswordRules: [
+        (value: string) => {
+          if (Array.from(value ?? '').length >= minimumPasswordLength) return true
+          return i18n.global.t('admin.newPassMinLength')
+        },
+      ],
     }
   },
   methods: {
@@ -83,6 +92,7 @@ export default {
     },
     saveChanges() {
       if (this.newData.oldPass == '' || this.newData.newUsername == '' || this.newData.newPass == '') return
+      if (Array.from(this.newData.newPass).length < minimumPasswordLength) return
       this.$emit('save', this.newData)
     },
   },

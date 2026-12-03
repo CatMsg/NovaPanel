@@ -2,10 +2,12 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CatMsg/NovaPanel/core"
 	"github.com/CatMsg/NovaPanel/database"
@@ -74,6 +76,72 @@ func TestPreflightSaveRollsBackDatabaseChanges(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("preflight transaction leaked %d outbound rows", count)
+	}
+}
+
+func TestAutoResetClientCreateThenEditPassesPreflight(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "preflight-client-reset.db")); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	if _, err := (&SettingService{}).GetAllSetting(); err != nil {
+		t.Fatalf("initialize settings: %v", err)
+	}
+	db := database.GetDB()
+	configService := NewConfigService(&core.Core{})
+	clientService := &ClientService{}
+	client := model.Client{
+		Enable: true, Name: "preflight-reset-client", Config: json.RawMessage(`{}`),
+		Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`),
+		AutoReset: true, ResetDays: 1, Up: 23, Down: 45, TotalUp: 67, TotalDown: 89,
+	}
+	createData, err := json.Marshal(client)
+	if err != nil {
+		t.Fatalf("marshal create payload: %v", err)
+	}
+	if report, err := configService.PreflightSave("clients", "new", createData, "", "localhost"); err != nil || report == nil || !report.Valid {
+		t.Fatalf("preflight create: report=%+v err=%v", report, err)
+	}
+	if _, err := clientService.Save(db, "new", createData, "localhost"); err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	if err := db.Where("name = ?", client.Name).First(&client).Error; err != nil {
+		t.Fatalf("load created client: %v", err)
+	}
+	if err := db.Model(&model.Client{}).Where("id = ?", client.Id).Update("next_reset", 0).Error; err != nil {
+		t.Fatalf("simulate legacy missing reset date: %v", err)
+	}
+	loaded, err := clientService.Get(fmt.Sprint(client.Id))
+	if err != nil || loaded == nil || len(*loaded) != 1 {
+		t.Fatalf("load edit-form client: loaded=%v err=%v", loaded, err)
+	}
+	edited := (*loaded)[0]
+	unchanged := false
+	edited.ResetScheduleChanged = &unchanged
+	edited.Desc = "edited after reopening"
+	editData, err := json.Marshal(edited)
+	if err != nil {
+		t.Fatalf("marshal edit payload: %v", err)
+	}
+	if report, err := configService.PreflightSave("clients", "edit", editData, "", "localhost"); err != nil || report == nil || !report.Valid {
+		t.Fatalf("preflight edit: report=%+v err=%v", report, err)
+	}
+	if _, err := clientService.Save(db, "edit", editData, "localhost"); err != nil {
+		t.Fatalf("save edited client: %v", err)
+	}
+	var saved model.Client
+	if err := db.First(&saved, client.Id).Error; err != nil {
+		t.Fatalf("load edited client: %v", err)
+	}
+	location, err := (&SettingService{}).getTimeLocationTx(db)
+	if err != nil {
+		t.Fatalf("load panel timezone: %v", err)
+	}
+	resetAt := time.Unix(saved.NextReset, 0).In(location)
+	if !saved.AutoReset || saved.NextReset <= time.Now().Unix() || resetAt.Day() != 1 || resetAt.Hour() != 0 || resetAt.Minute() != 0 || resetAt.Second() != 0 {
+		t.Fatalf("edit did not repair the monthly reset date: auto=%v next=%d", saved.AutoReset, saved.NextReset)
+	}
+	if saved.Desc != "edited after reopening" || saved.Up != 23 || saved.Down != 45 || saved.TotalUp != 67 || saved.TotalDown != 89 {
+		t.Fatalf("edit changed unexpected data: desc=%q up/down=%d/%d totals=%d/%d", saved.Desc, saved.Up, saved.Down, saved.TotalUp, saved.TotalDown)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/CatMsg/NovaPanel/config"
+	"github.com/CatMsg/NovaPanel/service"
 )
 
 // checkLocalPanel probes the configured local listener, never the public DNS
@@ -64,7 +65,7 @@ func probeLocalPanel(settings map[string]string) error {
 	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext}
 	defer transport.CloseIdleConnections()
 	if settings["webCertFile"] != "" || settings["webKeyFile"] != "" {
-		pair, err := tls.LoadX509KeyPair(settings["webCertFile"], settings["webKeyFile"])
+		pair, err := service.LoadTLSKeyPair(settings["webCertFile"], settings["webKeyFile"])
 		if err != nil {
 			return err
 		}

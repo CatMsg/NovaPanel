@@ -33,6 +33,61 @@ func initFleetInboundTestDB(t *testing.T) {
 	t.Cleanup(func() { corePtr = previousCore })
 }
 
+func TestLoadFleetRejectsOverLimitStoredConfiguration(t *testing.T) {
+	initFleetInboundTestDB(t)
+	servers := make([]FleetServer, database.MaxFleetServers+1)
+	for index := range servers {
+		servers[index] = FleetServer{ID: strconv.Itoa(index), Name: "server", URL: "https://example.com", TokenEnc: "encrypted"}
+	}
+	raw, err := json.Marshal(servers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.GetDB().Create(&model.Setting{Key: fleetSettingKey, Value: string(raw)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&FleetService{}).loadFleetServers(); err == nil || !strings.Contains(err.Error(), "超过 50 台限制") {
+		t.Fatalf("load over-limit fleet config error = %v", err)
+	}
+}
+
+func TestLoadFleetRejectsOversizedStoredConfigurationBeforeRead(t *testing.T) {
+	initFleetInboundTestDB(t)
+	value := strings.Repeat(" ", database.MaxFleetConfigBytes+1)
+	if err := database.GetDB().Create(&model.Setting{Key: fleetSettingKey, Value: value}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&FleetService{}).loadFleetServers(); err == nil || !strings.Contains(err.Error(), "字节限制") {
+		t.Fatalf("load oversized fleet config error = %v", err)
+	}
+}
+
+func TestSaveFleetRejectsOversizedFieldsBeforePersisting(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		input FleetServerInput
+	}{
+		{name: "name", input: FleetServerInput{Name: strings.Repeat("n", maxFleetServerNameBytes+1), URL: "https://example.com", Token: "token"}},
+		{name: "ID", input: FleetServerInput{ID: strings.Repeat("i", maxFleetServerIDBytes+1), Name: "server", URL: "https://example.com", Token: "token"}},
+		{name: "URL", input: FleetServerInput{Name: "server", URL: "https://example.com/" + strings.Repeat("u", maxFleetServerURLBytes), Token: "token"}},
+		{name: "token", input: FleetServerInput{Name: "server", URL: "https://example.com", Token: strings.Repeat("t", maxFleetServerTokenBytes+1)}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			initFleetInboundTestDB(t)
+			if err := (&FleetService{}).SaveFleet([]FleetServerInput{test.input}); err == nil {
+				t.Fatal("oversized fleet field was accepted")
+			}
+			var count int64
+			if err := database.GetDB().Model(&model.Setting{}).Where("key = ?", fleetSettingKey).Count(&count).Error; err != nil {
+				t.Fatal(err)
+			}
+			if count != 0 {
+				t.Fatal("oversized fleet input was persisted")
+			}
+		})
+	}
+}
+
 func fleetInboundTestPort(t *testing.T) int {
 	t.Helper()
 	seed, err := net.Listen("tcp", "[::]:0")
@@ -167,6 +222,67 @@ func TestFleetInboundDeleteUsesSelectedRemote(t *testing.T) {
 	}
 	if err := fleet.DeleteFleetInbound(FleetInboundDeleteRequest{ServerID: "local", ID: 7, Tag: "la-hy2"}); err == nil {
 		t.Fatal("local target must be rejected")
+	}
+}
+
+func TestFleetRemoteUpdateReturnsQueuedStatus(t *testing.T) {
+	initFleetInboundTestDB(t)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/apiv2/fleet-action" || r.Header.Get("Token") != "test-token" {
+			http.Error(w, "wrong target", http.StatusBadRequest)
+			return
+		}
+		if err := r.ParseForm(); err != nil || r.Form.Get("id") != "local" || r.Form.Get("action") != "update" {
+			http.Error(w, "wrong action", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"obj":{"scheduled":true,"state":"queued","runId":"test-run"}}`))
+	}))
+	defer target.Close()
+	fleet := &FleetService{}
+	if err := fleet.SaveFleet([]FleetServerInput{{ID: "la", Name: "LA", URL: target.URL, Token: "test-token", Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := fleet.FleetAction("la", "update")
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, ok := result.(map[string]interface{})
+	if !ok || status["state"] != "queued" || status["scheduled"] != true || status["runId"] != "test-run" {
+		t.Fatalf("unexpected queued update result: %#v", result)
+	}
+}
+
+func TestFleetRemoteUpdateRequiresAcknowledgement(t *testing.T) {
+	initFleetInboundTestDB(t)
+	for _, response := range []string{`{"success":true}`, `{"success":true,"obj":{}}`, `{"success":true,"obj":{"scheduled":"true"}}`} {
+		t.Run(response, func(t *testing.T) {
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(response)) }))
+			defer target.Close()
+			fleet := &FleetService{}
+			if err := fleet.SaveFleet([]FleetServerInput{{ID: "la", Name: "LA", URL: target.URL, Token: "test-token", Enabled: true}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fleet.FleetAction("la", "update"); err == nil || !strings.Contains(err.Error(), "检查更新状态") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestFleetRemoteUpdateAcceptsAlreadyRunning(t *testing.T) {
+	initFleetInboundTestDB(t)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"obj":{"scheduled":false,"state":"running"}}`))
+	}))
+	defer target.Close()
+	fleet := &FleetService{}
+	if err := fleet.SaveFleet([]FleetServerInput{{ID: "la", Name: "LA", URL: target.URL, Token: "test-token", Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := fleet.FleetAction("la", "update")
+	if err != nil || result.(map[string]interface{})["scheduled"] != false {
+		t.Fatalf("result=%v err=%v", result, err)
 	}
 }
 

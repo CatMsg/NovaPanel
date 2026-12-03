@@ -36,6 +36,31 @@ func TestUpdaterUsesValidatedReleaseTaggedSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(updater)
+	for _, pin := range []string{
+		`readonly NOVAS_RELEASE_GH_VERSION="2.106.0"`,
+		`readonly NOVAS_RELEASE_GH_SHA256="a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033"`,
+	} {
+		if !strings.Contains(text, pin) {
+			t.Fatalf("updater GitHub CLI pin is missing %q", pin)
+		}
+	}
+	floorStart := strings.Index(text, "release_gh_version_supported() {")
+	if floorStart < 0 {
+		t.Fatal("updater GitHub CLI version check is missing")
+	}
+	floorEnd := strings.Index(text[floorStart:], "\n}")
+	if floorEnd < 0 {
+		t.Fatal("updater GitHub CLI version check is unterminated")
+	}
+	floorCheck := text[floorStart : floorStart+floorEnd+2]
+	versionCheck := exec.Command("bash", "-c", floorCheck+`
+release_gh_version_supported 2.106.0 &&
+release_gh_version_supported 2.107.0 &&
+! release_gh_version_supported 2.105.0 &&
+! release_gh_version_supported not-a-version`)
+	if output, err := versionCheck.CombinedOutput(); err != nil {
+		t.Fatalf("updater GitHub CLI floor check failed: %v\n%s", err, output)
+	}
 	for _, mutableURL := range []string{
 		"raw.githubusercontent.com/CatMsg/NovaPanel/main/install.sh",
 		"raw.githubusercontent.com/CatMsg/NovaPanel/main/novas.sh",
@@ -45,9 +70,13 @@ func TestUpdaterUsesValidatedReleaseTaggedSources(t *testing.T) {
 		}
 	}
 	for lineNumber, line := range strings.Split(text, "\n") {
-		if strings.Contains(line, "curl ") && strings.Contains(line, "https://") {
-			if !strings.Contains(line, "--proto '=https'") || !strings.Contains(line, "--proto-redir '=https'") {
+		if strings.Contains(line, "curl ") {
+			if strings.Contains(line, "https://") &&
+				(!strings.Contains(line, "--proto '=https'") || !strings.Contains(line, "--proto-redir '=https'")) {
 				t.Fatalf("HTTPS download at novas.sh:%d does not forbid protocol downgrade: %s", lineNumber+1, line)
+			}
+			if !strings.Contains(line, "--connect-timeout ") || !strings.Contains(line, "--max-time ") {
+				t.Fatalf("download at novas.sh:%d has no bounded connection and transfer time: %s", lineNumber+1, line)
 			}
 		}
 	}
@@ -64,6 +93,9 @@ func TestUpdaterUsesValidatedReleaseTaggedSources(t *testing.T) {
 		if strings.Contains(line, "curl ") && strings.Contains(line, "https://") {
 			if !strings.Contains(line, "--proto '=https'") || !strings.Contains(line, "--proto-redir '=https'") {
 				t.Fatalf("HTTPS download at install.sh:%d does not forbid protocol downgrade: %s", lineNumber+1, line)
+			}
+			if !strings.Contains(line, "--connect-timeout 20") || !strings.Contains(line, "--max-time ") {
+				t.Fatalf("HTTPS download at install.sh:%d has no bounded connection and transfer time: %s", lineNumber+1, line)
 			}
 		}
 	}
@@ -147,10 +179,14 @@ set -eu
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("release asset ID parsing failed: %v\n%s", err, output)
 	}
-	statusScript := extract("write_update_status") + `
+	statusScript := extract("prepare_update_state_dir") + extract("write_update_status") + `
 set -eu
 NOVAS_UPDATE_STATE_DIR="$TEST_STATE_DIR"
 NOVAS_UPDATE_STATUS="$TEST_STATE_DIR/update.status"
+NOVAS_UPDATE_PID="$TEST_STATE_DIR/update.pid"
+NOVAS_UPDATE_LOG="$TEST_STATE_DIR/update.log"
+NOVAS_UPDATE_UNIT_FILE="$TEST_STATE_DIR/update.unit"
+NOVAS_UPDATE_LOCK_DIR="$TEST_STATE_DIR/update.lock"
 NOVAS_UPDATE_RUN_ID=0123456789abcdef
 write_update_status running test
 grep -Fxq 'run_id=0123456789abcdef' "$NOVAS_UPDATE_STATUS"
@@ -172,13 +208,13 @@ func TestMihomoAcceptanceUsesReleaseAPIAndPinnedAsset(t *testing.T) {
 	}
 	text := string(script)
 	for _, required := range []string{
-		"https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.19.31",
+		"https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.19.34",
 		"https://api.github.com/repos/MetaCubeX/mihomo/releases/assets/$asset_id",
-		"gh api repos/MetaCubeX/mihomo/releases/tags/v1.19.31",
+		"gh api repos/MetaCubeX/mihomo/releases/tags/v1.19.34",
 		"gh api -H 'Accept: application/octet-stream'",
 		"-H 'Accept: application/octet-stream'",
-		"d5e74bbddbdfff49a1aef7775bf5911da59f0d7196ed509a0ac914b3653dd5f1",
-		"d131f44b3deb2a8356f7ac75048ad67a10d53243323951c4f3cda7b672922963",
+		"1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c",
+		"223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc",
 		"geoip_release=\"$temporary/geoip-release.json\"",
 		"repos/MetaCubeX/meta-rules-dat/releases/latest",
 		"release_asset_id \"$geoip_release\" geoip.metadb",
@@ -209,25 +245,56 @@ func TestMihomoAcceptanceUsesReleaseAPIAndPinnedAsset(t *testing.T) {
   "assets": [
     {
       "id": 563462742,
-      "name": "mihomo-darwin-arm64-v1.19.31.gz",
+      "name": "mihomo-darwin-arm64-v1.19.34.gz",
       "uploader": {"id": 1}
     },
     {
       "id": 563462711,
-      "name": "mihomo-linux-amd64-v1.19.31.gz"
+      "name": "mihomo-linux-amd64-v1.19.34.gz"
     }
   ]
 }
 `, 0644)
 	command := exec.Command("bash", "-c", helper+`
 set -eu
-[[ "$(release_asset_id "$TEST_METADATA" mihomo-linux-amd64-v1.19.31.gz)" == 563462711 ]]
-[[ "$(release_asset_id "$TEST_METADATA" mihomo-darwin-arm64-v1.19.31.gz)" == 563462742 ]]
+[[ "$(release_asset_id "$TEST_METADATA" mihomo-linux-amd64-v1.19.34.gz)" == 563462711 ]]
+[[ "$(release_asset_id "$TEST_METADATA" mihomo-darwin-arm64-v1.19.34.gz)" == 563462742 ]]
 [[ -z "$(release_asset_id "$TEST_METADATA" missing.gz)" ]]
 `)
 	command.Env = append(os.Environ(), "TEST_METADATA="+metadata)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("Mihomo Release API asset parsing failed: %v\n%s", err, output)
+	}
+}
+
+func TestInstallerCleanupTrapDoesNotInterpretTemporaryPath(t *testing.T) {
+	_, source, _, _ := runtime.Caller(0)
+	root := filepath.Clean(filepath.Join(filepath.Dir(source), "../.."))
+	marker := filepath.Join(t.TempDir(), "trap-command-ran")
+	stage := filepath.Join(filepath.Dir(marker), "stage'$(touch "+marker+")'")
+	if err := os.MkdirAll(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	script := `set -e
+source "$1"
+arch() { printf amd64; }
+mktemp() { printf '%s\n' "$TEST_STAGE"; }
+download_to_file() { return 1; }
+install_novas v1.2.3
+`
+	command := exec.Command("bash", "-c", script, "installer-cleanup-test", filepath.Join(root, "install.sh"))
+	command.Env = append(os.Environ(), "TEST_STAGE="+stage)
+	output, err := command.CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 1 {
+		t.Fatalf("failed install exit code = %v, want 1\n%s", err, output)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("temporary path was interpreted as shell code; marker stat error: %v", err)
+	}
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Fatalf("installer staging directory was not cleaned: %v\n%s", err, output)
 	}
 }
 
@@ -577,7 +644,7 @@ func readmeInstallerExamples(t *testing.T, content []byte) []string {
 		}
 		if strings.TrimSpace(line) == "```" {
 			example := block.String()
-			if strings.Contains(example, `bash "$_novas_script"`) {
+			if strings.Contains(example, "curl -fsSL https://raw.githubusercontent.com/CatMsg/NovaPanel/main/install.sh | bash") {
 				examples = append(examples, example)
 			}
 			inBashBlock = false
@@ -592,7 +659,7 @@ func readmeInstallerExamples(t *testing.T, content []byte) []string {
 	return examples
 }
 
-func TestReadmeInstallerBootstrapValidatesHTTPSDownloadBeforeExecution(t *testing.T) {
+func TestReadmeInstallerBootstrapMatchesDocumentedTrustBoundary(t *testing.T) {
 	_, source, _, _ := runtime.Caller(0)
 	root := filepath.Clean(filepath.Join(filepath.Dir(source), "../.."))
 	readmes, err := filepath.Glob(filepath.Join(root, "README*.md"))
@@ -617,14 +684,32 @@ func TestReadmeInstallerBootstrapValidatesHTTPSDownloadBeforeExecution(t *testin
 			continue
 		}
 		examples := readmeInstallerExamples(t, content)
+		if len(examples) == 1 && strings.TrimSpace(examples[0]) == `set -o pipefail && curl -fsSL https://raw.githubusercontent.com/CatMsg/NovaPanel/main/install.sh | bash` {
+			if !strings.Contains(string(content), "脚本本身不是独立签名验证的固定版本文件") || !strings.Contains(string(content), "Release 安装包的 SHA-256 和来源证明") {
+				t.Fatal("README must explain the mutable bootstrap trust boundary and verified release package")
+			}
+			continue
+		}
 		if len(examples) != 1 {
 			t.Fatalf("README.md contains %d verified installer examples, want one canonical command", len(examples))
 		}
 		example := examples[0]
+		for lineNumber, line := range strings.Split(example, "\n") {
+			if strings.Contains(line, "curl ") && strings.Contains(line, "https://") {
+				if !strings.Contains(line, "--connect-timeout 20") ||
+					(!strings.Contains(line, "--max-time 60") && !strings.Contains(line, "--max-time 300")) {
+					t.Fatalf("README installer download at line %d has no expected timeout: %s", lineNumber+1, line)
+				}
+			}
+		}
 		for _, required := range []string{
 			`curl --proto '=https' --proto-redir '=https' -fsSL`,
+			`--connect-timeout 20 --max-time`,
 			`_novas_version='latest'`,
 			`_novas_tag="v${_novas_version#v}"`,
+			`_novas_gh_version_supported() {`,
+			`"$_novas_gh" --version`,
+			`! _novas_gh_version_supported "$_novas_gh_version"`,
 			`NovaPanel-install.sh.sigstore.json`,
 			`if [[ -s "$_novas_bundle" ]]; then`,
 			`--bundle "$_novas_bundle"`,
@@ -641,11 +726,29 @@ func TestReadmeInstallerBootstrapValidatesHTTPSDownloadBeforeExecution(t *testin
 				t.Fatalf("canonical installer bootstrap is missing %q", required)
 			}
 		}
+		versionGate := strings.Index(example, `! _novas_gh_version_supported "$_novas_gh_version"`)
 		verify := strings.Index(example, `attestation verify "$_novas_script"`)
 		syntaxCheck := strings.Index(example, `bash -n "$_novas_script"`)
 		execute := strings.Index(example, `bash "$_novas_script" "$_novas_tag"`)
-		if verify < 0 || syntaxCheck < 0 || execute < 0 || verify >= syntaxCheck || syntaxCheck >= execute {
+		if versionGate < 0 || verify < 0 || syntaxCheck < 0 || execute < 0 || versionGate >= verify || verify >= syntaxCheck || syntaxCheck >= execute {
 			t.Fatal("README executes the installer before attestation and syntax verification")
+		}
+		versionStart := strings.Index(example, `_novas_gh_version_supported() {`)
+		if versionStart < 0 {
+			t.Fatal("README GitHub CLI version check is missing")
+		}
+		versionEnd := strings.Index(example[versionStart:], "\n    }")
+		if versionEnd < 0 {
+			t.Fatal("README GitHub CLI version check is unterminated")
+		}
+		versionCheck := exec.Command("bash", "-c", example[versionStart:versionStart+versionEnd+6]+`
+_novas_gh_version_supported 2.106.0 &&
+_novas_gh_version_supported 2.107.0 &&
+_novas_gh_version_supported 3.0.0 &&
+! _novas_gh_version_supported 2.105.0 &&
+! _novas_gh_version_supported not-a-version`)
+		if output, err := versionCheck.CombinedOutput(); err != nil {
+			t.Fatalf("README GitHub CLI version floor check failed: %v\n%s", err, output)
 		}
 		legacyDigest := strings.Index(example, `sha256sum "$_novas_script"`)
 		if legacyDigest < 0 || legacyDigest >= syntaxCheck {
@@ -657,7 +760,70 @@ func TestReadmeInstallerBootstrapValidatesHTTPSDownloadBeforeExecution(t *testin
 	}
 }
 
-func TestReadmeInstallerBootstrapExecutionOrderAndExitCode(t *testing.T) {
+func testReadmeInstallerPipelineExitStatus(t *testing.T, example string) {
+	t.Helper()
+	shell, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is required for installer pipeline tests")
+	}
+	bin := filepath.Join(t.TempDir(), "bin")
+	curlURL := "https://raw.githubusercontent.com/CatMsg/NovaPanel/main/install.sh"
+	write(t, filepath.Join(bin, "curl"), `#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$CURL_ARGS"
+[ "$#" -eq 2 ] && [ "$1" = -fsSL ] && [ "$2" = "$EXPECTED_URL" ]
+printf 'fixture installer\n'
+exit "${CURL_RC:-0}"
+`, 0755)
+	write(t, filepath.Join(bin, "bash"), `#!/bin/sh
+cat > "$PIPE_BODY"
+printf 'started\n' > "$BASH_MARKER"
+exit "${INSTALL_RC:-0}"
+`, 0755)
+
+	for _, testCase := range []struct {
+		name     string
+		curlExit string
+		bashExit string
+		wantExit int
+	}{
+		{name: "installer-exit", bashExit: "23", wantExit: 23},
+		{name: "curl-exit", curlExit: "22", wantExit: 22},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			caseDir := t.TempDir()
+			curlArgs := filepath.Join(caseDir, "curl-args")
+			body := filepath.Join(caseDir, "pipeline-body")
+			marker := filepath.Join(caseDir, "bash-started")
+			command := exec.Command(shell, "-c", strings.TrimSpace(example))
+			command.Env = []string{
+				"PATH=" + bin + ":" + os.Getenv("PATH"),
+				"CURL_ARGS=" + curlArgs,
+				"EXPECTED_URL=" + curlURL,
+				"PIPE_BODY=" + body,
+				"BASH_MARKER=" + marker,
+				"CURL_RC=" + testCase.curlExit,
+				"INSTALL_RC=" + testCase.bashExit,
+			}
+			output, runErr := command.CombinedOutput()
+			if exitErr, ok := runErr.(*exec.ExitError); !ok || exitErr.ExitCode() != testCase.wantExit {
+				t.Fatalf("pipeline exit = %v, want %d: %s", runErr, testCase.wantExit, output)
+			}
+			args, err := os.ReadFile(curlArgs)
+			if err != nil || string(args) != "-fsSL\n"+curlURL+"\n" {
+				t.Fatalf("curl args = %q, err=%v", args, err)
+			}
+			if got, err := os.ReadFile(body); err != nil || string(got) != "fixture installer\n" {
+				t.Fatalf("pipeline body = %q, err=%v", got, err)
+			}
+			if _, err := os.Stat(marker); err != nil {
+				t.Fatalf("bash did not receive the download: %v", err)
+			}
+		})
+	}
+}
+
+func TestReadmeInstallerBootstrapPreservesExitStatus(t *testing.T) {
 	_, source, _, _ := runtime.Caller(0)
 	root := filepath.Clean(filepath.Join(filepath.Dir(source), "../.."))
 	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
@@ -667,6 +833,10 @@ func TestReadmeInstallerBootstrapExecutionOrderAndExitCode(t *testing.T) {
 	examples := readmeInstallerExamples(t, readme)
 	if len(examples) != 1 {
 		t.Fatalf("expected one verified install example, got %d", len(examples))
+	}
+	if strings.TrimSpace(examples[0]) == `set -o pipefail && curl -fsSL https://raw.githubusercontent.com/CatMsg/NovaPanel/main/install.sh | bash` {
+		testReadmeInstallerPipelineExitStatus(t, examples[0])
+		return
 	}
 
 	testRoot := t.TempDir()
@@ -682,6 +852,8 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --proto) [ "${2:-}" = "=https" ] || exit 91; proto_seen=1; shift 2 ;;
     --proto-redir) [ "${2:-}" = "=https" ] || exit 92; redir_seen=1; shift 2 ;;
+    --connect-timeout) [ "${2:-}" = 20 ] || exit 95; shift 2 ;;
+    --max-time) case "${2:-}" in 60|300) ;; *) exit 96 ;; esac; shift 2 ;;
     -fsSL) shift ;;
     -o) output=${2:-}; shift 2 ;;
     https://*) url=$1; shift ;;
@@ -706,10 +878,14 @@ else
     https://api.github.com/repos/CatMsg/NovaPanel/releases/tags/v9.8.7) tag=v9.8.7; kind=release ;;
     https://api.github.com/repos/CatMsg/NovaPanel/releases/tags/v1.6.149) tag=v1.6.149; kind=release ;;
     https://api.github.com/repos/CatMsg/NovaPanel/releases/tags/v1.6.150) tag=v1.6.150; kind=release ;;
+    https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_amd64.tar.gz) kind=gh-archive ;;
     *) exit 94 ;;
   esac
   [ -n "$output" ]
-  if [ "${kind:-installer}" = installer ]; then
+  if [ "${kind:-installer}" = gh-archive ]; then
+    printf 'fixture archive\n' > "$output"
+    printf 'curl:gh-cli\n' >> "$TEST_ACTIONS"
+  elif [ "${kind:-installer}" = installer ]; then
     printf '#!/bin/sh\nexit 0\n' > "$output"
     printf 'curl:installer:%s\n' "$tag" >> "$TEST_ACTIONS"
   elif [ "$kind" = bundle ]; then
@@ -724,7 +900,20 @@ fi
 `, 0755)
 	write(t, filepath.Join(bin, "sha256sum"), `#!/bin/sh
 set -eu
+if [ "${1:-}" = -c ]; then
+  [ "${2:-}" = - ]
+  read -r digest archive
+  [ "$digest" = a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033 ]
+  case "$archive" in */gh_2.106.0_linux_amd64.tar.gz) ;; *) exit 97 ;; esac
+  printf 'sha256:gh-cli\n' >> "$TEST_ACTIONS"
+  exit 0
+fi
 case "${1:-}" in
+  */gh_2.106.0_linux_amd64.tar.gz)
+    digest='a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033'
+    printf 'sha256:gh-cli\n' >> "$TEST_ACTIONS"
+    printf '%s  %s\n' "$digest" "$1"
+    ;;
   */install.sh)
     digest="${LEGACY_SHA:-71a91cf3e7a9d18a2f803e272d46266b4100162f9bfcbc69991d626f94534583}"
     printf 'sha256:%s\n' "$digest" >> "$TEST_ACTIONS"
@@ -735,6 +924,10 @@ esac
 `, 0755)
 	write(t, filepath.Join(bin, "gh"), `#!/bin/sh
 set -eu
+if [ "${1:-}" = --version ]; then
+  printf 'gh version %s (fixture)\n' "${GH_VERSION:-2.106.0}"
+  exit 0
+fi
 if [ "${1:-}" = attestation ] && [ "${2:-}" = verify ] && [ "${3:-}" = --help ]; then
   printf '%s\n' '--bundle <string> --source-digest <string>'
   exit 0
@@ -742,6 +935,21 @@ fi
 [ "${1:-}" = attestation ] && [ "${2:-}" = verify ]
 printf 'gh:verify\n' >> "$TEST_ACTIONS"
 exit "$VERIFY_RC"
+`, 0755)
+	write(t, filepath.Join(bin, "tar"), `#!/bin/sh
+set -eu
+[ "${1:-}" = -xzf ] && [ "${3:-}" = -C ]
+archive=$2
+destination=$4
+shift 4
+[ "${1:-}" = --no-same-owner ] && shift
+[ "${1:-}" = --no-same-permissions ] && shift
+member=${1:?missing archive member}
+[ -f "$archive" ]
+mkdir -p "$destination/$(dirname "$member")"
+cp "$TEST_GH_FIXTURE" "$destination/$member"
+chmod 0755 "$destination/$member"
+printf 'tar:extract-gh-cli\n' >> "$TEST_ACTIONS"
 `, 0755)
 	write(t, filepath.Join(bin, "bash"), "#!/bin/sh\nset -eu\nif [ \"$1\" = -n ]; then\n  [ -f \"$2\" ]\n  printf 'syntax\\n' >> \"$TEST_ACTIONS\"\n  exit 0\nfi\n[ -f \"$1\" ]\nshift\nprintf 'run:%s\\n' \"$*\" >> \"$TEST_ACTIONS\"\nexit \"$INSTALL_RC\"\n", 0755)
 
@@ -755,15 +963,17 @@ exit "$VERIFY_RC"
 	}
 	for _, shell := range shells {
 		for _, testCase := range []struct {
-			name      string
-			version   string
-			latestTag string
-			verifyRC  string
-			legacySHA string
-			wantExit  int
-			shouldRun bool
-			attested  bool
-		}{{name: "latest-valid", version: "latest", latestTag: "v1.2.3", verifyRC: "0", wantExit: 23, shouldRun: true, attested: true}, {name: "pinned-valid", version: "v9.8.7", verifyRC: "0", wantExit: 23, shouldRun: true, attested: true}, {name: "latest-rejected", version: "latest", latestTag: "v1.2.3", verifyRC: "47", wantExit: 47, attested: true}, {name: "latest-legacy-pinned-digest", version: "latest", latestTag: "v1.6.149", wantExit: 23, shouldRun: true}, {name: "legacy-pinned-digest-mismatch", version: "v1.6.149", legacySHA: "bad-digest", wantExit: 1}, {name: "unknown-version-missing-bundle", version: "v1.6.150", wantExit: 1}} {
+			name       string
+			version    string
+			latestTag  string
+			ghVersion  string
+			verifyRC   string
+			legacySHA  string
+			wantExit   int
+			shouldRun  bool
+			attested   bool
+			fallbackGH bool
+		}{{name: "latest-valid", version: "latest", latestTag: "v1.2.3", verifyRC: "0", wantExit: 23, shouldRun: true, attested: true}, {name: "pinned-valid", version: "v9.8.7", verifyRC: "0", wantExit: 23, shouldRun: true, attested: true}, {name: "latest-rejected", version: "latest", latestTag: "v1.2.3", verifyRC: "47", wantExit: 47, attested: true}, {name: "latest-old-system-gh-uses-pinned-fallback", version: "latest", latestTag: "v1.2.3", ghVersion: "2.105.0", verifyRC: "0", wantExit: 23, shouldRun: true, attested: true, fallbackGH: true}, {name: "latest-legacy-pinned-digest", version: "latest", latestTag: "v1.6.149", wantExit: 23, shouldRun: true}, {name: "legacy-pinned-digest-mismatch", version: "v1.6.149", legacySHA: "bad-digest", wantExit: 1}, {name: "unknown-version-missing-bundle", version: "v1.6.150", wantExit: 1}} {
 			t.Run(filepath.Base(shell)+"/"+testCase.name, func(t *testing.T) {
 				testTemp := filepath.Join(testRoot, "installer.tmp")
 				if err := os.RemoveAll(testTemp); err != nil {
@@ -774,7 +984,7 @@ exit "$VERIFY_RC"
 				executionExample := strings.Replace(examples[0], `_novas_version='latest'`, `_novas_version='`+testCase.version+`'`, 1)
 				command := exec.Command(shell, "-c", executionExample)
 				env := append([]string(nil), os.Environ()...)
-				for _, key := range []string{"PATH", "TEST_TMP", "TEST_ACTIONS", "INSTALL_RC", "VERIFY_RC", "LATEST_TAG", "LEGACY_SHA"} {
+				for _, key := range []string{"PATH", "TEST_TMP", "TEST_ACTIONS", "INSTALL_RC", "VERIFY_RC", "LATEST_TAG", "LEGACY_SHA", "GH_VERSION", "TEST_GH_FIXTURE"} {
 					prefix := key + "="
 					filtered := env[:0]
 					for _, item := range env {
@@ -792,6 +1002,8 @@ exit "$VERIFY_RC"
 					"VERIFY_RC="+testCase.verifyRC,
 					"LATEST_TAG="+testCase.latestTag,
 					"LEGACY_SHA="+testCase.legacySHA,
+					"GH_VERSION="+testCase.ghVersion,
+					"TEST_GH_FIXTURE="+filepath.Join(bin, "gh"),
 				)
 				command.Env = env
 				output, runErr := command.CombinedOutput()
@@ -813,6 +1025,9 @@ exit "$VERIFY_RC"
 					want = "curl:latest\n"
 				}
 				want += "curl:installer:" + tag + "\ncurl:bundle:" + tag + "\ncurl:release:" + tag + "\n"
+				if testCase.fallbackGH {
+					want += "curl:gh-cli\nsha256:gh-cli\ntar:extract-gh-cli\n"
+				}
 				if testCase.attested {
 					want += "gh:verify\n"
 				} else if tag == "v1.6.149" {
@@ -1061,10 +1276,11 @@ func TestOfflineDeployment(t *testing.T) {
 		helper = override
 	}
 	installer := filepath.Join(filepath.Dir(source), "../../install.sh")
-	for _, scenario := range []string{"fresh", "fresh-callback", "current", "concurrent-current", "stop-failure", "snapshot-cleanup-failure", "migration-failure", "validation-failure", "health-failure", "rollback-stop-stuck", "rollback-disable-failure", "rollback-state-unknown", "rollback-daemon-reload-failure", "rollback-enable-failure", "rollback-start-failure", "custom-db", "bad-package", "locked"} {
+	for _, scenario := range []string{"fresh", "fresh-callback", "orphan-unit", "orphan-dropin", "orphan-command", "current", "concurrent-current", "stop-failure", "snapshot-copy-failure", "snapshot-cleanup-failure", "migration-failure", "validation-failure", "health-failure", "rollback-stop-stuck", "rollback-disable-failure", "rollback-state-unknown", "rollback-daemon-reload-failure", "rollback-enable-failure", "rollback-start-failure", "custom-db", "bad-package", "locked"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
-			fresh := scenario == "fresh" || scenario == "fresh-callback"
+			orphan := strings.HasPrefix(scenario, "orphan-")
+			fresh := scenario == "fresh" || scenario == "fresh-callback" || orphan
 			if scenario == "concurrent-current" {
 				// Observe fresh state, then simulate another installer completing
 				// before this deployment acquires its real deployment lock.
@@ -1104,6 +1320,16 @@ func TestOfflineDeployment(t *testing.T) {
 			if scenario == "custom-db" {
 				write(t, filepath.Join(units, oldName+".service"), "[Service]\nEnvironment=NOVAS_DB_FOLDER=/external\n", 0644)
 			}
+			if orphan {
+				switch scenario {
+				case "orphan-unit":
+					write(t, filepath.Join(units, "novas.service"), "preserved orphan unit", 0644)
+				case "orphan-dropin":
+					write(t, filepath.Join(units, "novas.service.d/override.conf"), "preserved orphan drop-in", 0644)
+				case "orphan-command":
+					write(t, filepath.Join(root, "usr/bin/novas"), "preserved orphan command", 0755)
+				}
+			}
 			pkg := filepath.Join(root, "package")
 			write(t, filepath.Join(pkg, "novas"), `#!/bin/bash
 set -eu
@@ -1122,6 +1348,14 @@ esac
 			}
 			bin := filepath.Join(root, "test-bin")
 			write(t, filepath.Join(bin, "sleep"), "#!/bin/sh\nexit 0\n", 0755)
+			if scenario == "snapshot-copy-failure" {
+				write(t, filepath.Join(bin, "cp"), `#!/bin/bash
+case "$*" in
+  *"/usr/local/novas "*"/update-backup/"*"/install") exit 1;;
+esac
+exec /bin/cp "$@"
+`, 0755)
+			}
 			if scenario == "snapshot-cleanup-failure" {
 				write(t, filepath.Join(bin, "rm"), "#!/bin/bash\ncase \"$*\" in *update-backup/*) exit 1;; esac\nexec /bin/rm \"$@\"\n", 0755)
 			}
@@ -1191,7 +1425,7 @@ source "$1"; novas_deploy "$2" "$3"`
 			command := exec.Command("bash", "-c", script, "fixture", helper, pkg, root, installer)
 			command.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "SCENARIO="+scenario, "TEST_ROOT="+root, "NOVAS_DB_FOLDER=")
 			output, err := command.CombinedOutput()
-			success := fresh || scenario == "current" || scenario == "concurrent-current" || scenario == "snapshot-cleanup-failure"
+			success := !orphan && (fresh || scenario == "current" || scenario == "concurrent-current" || scenario == "snapshot-cleanup-failure")
 			if success && err != nil {
 				t.Fatalf("%v\n%s", err, output)
 			}
@@ -1278,7 +1512,30 @@ source "$1"; novas_deploy "$2" "$3"`
 				}
 
 			} else {
-				if scenario == "rollback-stop-stuck" || scenario == "rollback-disable-failure" || scenario == "rollback-state-unknown" {
+				if orphan {
+					if _, err := os.Stat(home); !os.IsNotExist(err) {
+						t.Fatalf("orphan preflight created or changed installation directory: %v", err)
+					}
+					artifactPath, want := "", ""
+					switch scenario {
+					case "orphan-unit":
+						artifactPath, want = filepath.Join(units, "novas.service"), "preserved orphan unit"
+					case "orphan-dropin":
+						artifactPath, want = filepath.Join(units, "novas.service.d/override.conf"), "preserved orphan drop-in"
+					case "orphan-command":
+						artifactPath, want = filepath.Join(root, "usr/bin/novas"), "preserved orphan command"
+					}
+					data, readErr := os.ReadFile(artifactPath)
+					if readErr != nil || string(data) != want {
+						t.Fatalf("orphan service artifact changed: got %q, err %v", data, readErr)
+					}
+					if _, err := os.Stat(filepath.Join(root, "systemctl.log")); !os.IsNotExist(err) {
+						t.Fatalf("orphan preflight invoked systemctl before refusing: %v", err)
+					}
+					if _, err := os.Stat(filepath.Join(root, "db-actions")); !os.IsNotExist(err) {
+						t.Fatalf("orphan preflight started database migration: %v", err)
+					}
+				} else if scenario == "rollback-stop-stuck" || scenario == "rollback-disable-failure" || scenario == "rollback-state-unknown" {
 					if !strings.Contains(string(output), "Rollback stopped") {
 						calls, _ := os.ReadFile(filepath.Join(root, "systemctl.log"))
 						t.Fatalf("unsafe rollback was not reported: %s\nsystemctl calls:\n%s", output, calls)
@@ -1347,6 +1604,12 @@ source "$1"; novas_deploy "$2" "$3"`
 					if _, err := os.Stat(filepath.Join(root, "active-"+oldName)); err != nil {
 						t.Fatalf("old service not recovered: %v\n%s", err, output)
 					}
+				}
+			}
+			if scenario == "snapshot-copy-failure" {
+				snapshots, err := filepath.Glob(filepath.Join(root, "var/lib/novas/update-backup", "????????-??????.*"))
+				if err != nil || len(snapshots) != 0 {
+					t.Fatalf("incomplete rollback snapshot was retained: %v, %v\n%s", snapshots, err, output)
 				}
 			}
 			if strings.Contains(string(output), "preserve-key") {
@@ -1428,6 +1691,7 @@ case "$1" in
     while read -r port; do echo "ufw allow $port"; done < "$TEST_ROOT/allowed";;
   status)
     [[ "$SCENARIO" != snapshot-failure ]] || exit 1
+    [[ "$SCENARIO" != malformed-status ]] || { echo 'Status: active-ish'; exit 0; }
     [[ "$SCENARIO" != status-failure || "$(cat "$TEST_ROOT/ufw-state")" != active ]] || exit 1
     [[ "$SCENARIO" != inactive ]] || { echo 'Status: inactive'; exit; }
     echo "Status: $(cat "$TEST_ROOT/ufw-state")"
@@ -1506,7 +1770,7 @@ func TestFreshInstallUFW(t *testing.T) {
 		"fedora-package-failure", "rocky-package-failure", "centos-yum-package-failure", "fedora-package-missing", "rocky-package-missing",
 		"unsupported", "package-failure", "package-missing", "sshd-failure", "ss-failure", "no-listener", "config-mismatch", "empty-config",
 		"bad-config-port", "bad-listener-port", "session-mismatch", "bad-session", "setting-failure", "malformed-settings", "bad-panel-port",
-		"missing-ipv6-config", "allow-failure", "show-added-failure", "shadowed-rule", "enable-failure", "reload-failure", "snapshot-failure", "status-failure", "inactive", "missing-v6",
+		"missing-ipv6-config", "allow-failure", "show-added-failure", "shadowed-rule", "enable-failure", "reload-failure", "snapshot-failure", "status-failure", "malformed-status", "inactive", "missing-v6",
 		"active-enable-failure", "active-reload-failure", "recovery-failure", "socket-unknown-service", "socket-mismatch"} {
 		t.Run(scenario, func(t *testing.T) {
 			root, bin, installer := installerFixture(t)
@@ -1764,6 +2028,44 @@ novas_configure "$2/usr/local/novas" "$old"
 	}
 }
 
+func TestInstallerFirewallBackendFailsClosedOnUnknownUFWStatus(t *testing.T) {
+	for _, scenario := range []string{"active", "inactive", "status-failure", "unknown-status"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, bin, installer := installerFixture(t)
+			mock := `#!/bin/bash
+case "${SCENARIO}" in
+  active) printf 'Status: active\n';;
+  inactive) printf 'Status: inactive\n';;
+  status-failure) echo 'permission denied' >&2; exit 1;;
+  unknown-status) printf 'Status: actively enabled\n';;
+esac
+`
+			write(t, filepath.Join(bin, "ufw"), mock, 0755)
+			output, err := runInstallerFixture(t, root, bin, installer, `release=ubuntu; install_firewall_backend`, "SCENARIO="+scenario)
+			wantError := scenario == "status-failure" || scenario == "unknown-status"
+			if wantError != (err != nil) {
+				t.Fatalf("err=%v, wantError=%t\n%s", err, wantError, output)
+			}
+			if scenario == "unknown-status" && !bytes.Contains(output, []byte("无法确认 UFW 状态")) {
+				t.Fatalf("unknown UFW status was not reported: %s", output)
+			}
+			if scenario == "status-failure" && !bytes.Contains(output, []byte("无法读取 UFW 状态")) {
+				t.Fatalf("UFW status command failure was not reported: %s", output)
+			}
+			actions, readErr := os.ReadFile(filepath.Join(root, "actions"))
+			if readErr == nil && bytes.Contains(actions, []byte("iptables")) {
+				t.Fatalf("installer attempted to switch backend after UFW status=%s: %s", scenario, actions)
+			}
+			if scenario == "active" && !bytes.Contains(output, []byte("可用的 ufw")) {
+				t.Fatalf("active UFW was not selected: %s", output)
+			}
+			if scenario == "inactive" && !bytes.Contains(output, []byte("UFW 已明确停用")) {
+				t.Fatalf("inactive UFW compatibility was not reported: %s", output)
+			}
+		})
+	}
+}
+
 func TestInstallerUFWLateDeploymentFailure(t *testing.T) {
 	for _, active := range []bool{false, true} {
 		t.Run(map[bool]string{false: "new-activation", true: "already-active"}[active], func(t *testing.T) {
@@ -2006,7 +2308,7 @@ if ensure_attestation_gh "$TEST_ROOT/staging"; then exit 91; fi
 
 	t.Run("pinned CLI digest permits only expected member extraction", func(t *testing.T) {
 		root, bin, installer := installerFixture(t)
-		member := "gh_2.103.2_linux_amd64/bin/gh"
+		member := "gh_2.106.0_linux_amd64/bin/gh"
 		staging := filepath.Join(root, "staging")
 		if err := os.MkdirAll(filepath.Join(staging, filepath.Dir(member)), 0755); err != nil {
 			t.Fatal(err)
@@ -2017,12 +2319,12 @@ download_to_file() { printf 'fixture' > "$2"; }
 sha256sum() { printf '%s  %s\n' "$github_cli_archive_sha256" "$1"; }
 tar() {
   case "$1" in
-    -tzf) printf '%s\n' 'gh_2.103.2_linux_amd64/bin/gh' ;;
+    -tzf) printf '%s\n' 'gh_2.106.0_linux_amd64/bin/gh' ;;
     -xzf) cp "$TEST_ROOT/fixture-gh" "$4/$5" ;;
   esac
 }
 ensure_attestation_gh "$TEST_ROOT/staging"
-[[ "$gh_cli_path" == "$TEST_ROOT/staging/gh_2.103.2_linux_amd64/bin/gh" && -x "$gh_cli_path" ]]
+[[ "$gh_cli_path" == "$TEST_ROOT/staging/gh_2.106.0_linux_amd64/bin/gh" && -x "$gh_cli_path" ]]
 `)
 		if err != nil {
 			t.Fatalf("pinned CLI bootstrap fixture failed: %v\n%s", err, output)
@@ -2032,8 +2334,9 @@ ensure_attestation_gh "$TEST_ROOT/staging"
 	t.Run("GitHub CLI version floor", func(t *testing.T) {
 		root, bin, installer := installerFixture(t)
 		output, err := runInstallerFixture(t, root, bin, installer, `
-installer_gh_version_supported 2.103.2
-! installer_gh_version_supported 2.103.1
+installer_gh_version_supported 2.106.0
+installer_gh_version_supported 2.107.0
+! installer_gh_version_supported 2.105.0
 ! installer_gh_version_supported not-a-version
 `)
 		if err != nil {

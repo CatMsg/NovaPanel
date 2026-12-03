@@ -27,6 +27,8 @@ var (
 	dns_options           *option.DNSOptions
 	factory               log.Factory
 	outboundManagerMu     sync.RWMutex
+	routeDiagnosticMu     sync.RWMutex
+	routeDiagnostic       routeDiagnosticRuntime
 )
 
 type Core struct {
@@ -35,12 +37,15 @@ type Core struct {
 }
 
 func NewCore() *Core {
-	globalCtx = context.Background()
-	globalCtx = sb.Context(globalCtx, InboundRegistry(), OutboundRegistry(), EndpointRegistry(), DNSTransportRegistry(), ServiceRegistry(), CertificateProviderRegistry())
+	globalCtx = newConfigContext()
 	return &Core{
 		isRunning: false,
 		instance:  nil,
 	}
+}
+
+func newConfigContext() context.Context {
+	return sb.Context(context.Background(), InboundRegistry(), OutboundRegistry(), EndpointRegistry(), DNSTransportRegistry(), ServiceRegistry(), CertificateProviderRegistry())
 }
 
 func (c *Core) GetCtx() context.Context {
@@ -84,6 +89,14 @@ func (c *Core) Start(sbConfig []byte) error {
 	router = service.FromContext[adapter.Router](globalCtx)
 	dns_transport_manager = c.instance.dnsTransport
 	dns_options = opt.DNS
+	routeDiagnosticMu.Lock()
+	routeDiagnostic = routeDiagnosticRuntime{
+		router:              router,
+		dnsTransportManager: dns_transport_manager,
+		dnsOptions:          dns_options,
+		context:             globalCtx,
+	}
+	routeDiagnosticMu.Unlock()
 
 	c.isRunning = true
 	return nil
@@ -93,9 +106,15 @@ func (c *Core) Start(sbConfig []byte) error {
 // running instance. Runtime references are validated separately by the service
 // layer because some of them are only resolved when sing-box starts.
 func (c *Core) ValidateConfig(sbConfig []byte) error {
+	return ValidateConfig(sbConfig)
+}
+
+// ValidateConfig parses a config using the registered protocol options without
+// creating or changing a running core instance.
+func ValidateConfig(sbConfig []byte) error {
 	ctx := globalCtx
 	if ctx == nil {
-		ctx = sb.Context(context.Background(), InboundRegistry(), OutboundRegistry(), EndpointRegistry(), DNSTransportRegistry(), ServiceRegistry(), CertificateProviderRegistry())
+		ctx = newConfigContext()
 	}
 	var opt option.Options
 	return opt.UnmarshalJSONContext(ctx, sbConfig)
@@ -105,6 +124,9 @@ func (c *Core) Stop() error {
 	c.isRunning = false
 	outboundManagerMu.Lock()
 	defer outboundManagerMu.Unlock()
+	routeDiagnosticMu.Lock()
+	routeDiagnostic = routeDiagnosticRuntime{}
+	routeDiagnosticMu.Unlock()
 	if c.instance == nil {
 		outbound_manager = nil
 		dns_transport_manager = nil

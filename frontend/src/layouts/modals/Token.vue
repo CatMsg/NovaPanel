@@ -86,7 +86,7 @@
             <v-card-text>
               <v-row>
                 <v-col>
-                  <v-text-field :label="$t('client.desc')" v-model="newToken.desc"></v-text-field>
+                  <v-text-field :label="$t('client.desc')" v-model="newToken.desc" maxlength="256"></v-text-field>
                 </v-col>
               </v-row>
               <v-row>

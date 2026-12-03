@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/CatMsg/NovaPanel/config"
 	"github.com/CatMsg/NovaPanel/core"
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
@@ -135,6 +136,9 @@ func (s *ConfigService) startCoreDuringMaintenanceResume() error {
 }
 
 func (s *ConfigService) startCore(maintenanceResume bool) error {
+	if config.IsDevelopmentSafeMode() {
+		return common.NewError("sing-box 数据面在本地开发安全模式下已禁用")
+	}
 	if IsMaintenanceMode() && !maintenanceResume {
 		return nil
 	}
@@ -198,7 +202,10 @@ func (s *ConfigService) RestartCore() error {
 	return s.restartCoreWithConfig(nil)
 }
 
-func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
+func (s *ConfigService) restartCoreWithConfig(configData json.RawMessage) error {
+	if config.IsDevelopmentSafeMode() {
+		return common.NewError("sing-box 数据面在本地开发安全模式下已禁用")
+	}
 	if IsMaintenanceMode() {
 		return nil
 	}
@@ -211,7 +218,7 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 	var rawConfig *[]byte
 	err := database.RetryOnLocked(3, 100*time.Millisecond, func() error {
 		var err error
-		rawConfig, err = s.GetConfig(string(config))
+		rawConfig, err = s.GetConfig(string(configData))
 		return err
 	})
 	if err != nil {
@@ -394,7 +401,7 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			run:  masquePtr.SyncFromDB,
 		})
 	}
-	if obj != "config" && corePtr != nil && !corePtr.IsRunning() && !IsTrafficBudgetBlocked() {
+	if obj != "config" && corePtr != nil && !corePtr.IsRunning() && !IsTrafficBudgetBlocked() && !config.IsDevelopmentSafeMode() {
 		actions = append(actions, postCommitAction{
 			name: "start core",
 			run:  s.StartCore,

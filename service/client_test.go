@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -59,6 +60,32 @@ func TestNormalizeClientResetSchedule(t *testing.T) {
 	if err := normalizeClientResetSchedule(&client, now, location); err == nil {
 		t.Fatal("excessive delayed-expiry period was accepted")
 	}
+
+	changed := true
+	client = model.Client{Id: 1, AutoReset: true, NextReset: 0, ResetScheduleChanged: &changed}
+	if err := normalizeClientResetSchedule(&client, now, location); err != nil {
+		t.Fatalf("explicitly recalculating an existing schedule failed: %v", err)
+	}
+	if want := time.Date(2026, time.October, 1, 0, 0, 0, 0, location).Unix(); client.NextReset != want {
+		t.Fatalf("recalculated next reset = %d, want %d", client.NextReset, want)
+	}
+
+	unchanged := false
+	client = model.Client{Id: 1, AutoReset: true, NextReset: 0, ResetScheduleChanged: &unchanged}
+	if err := normalizeClientResetSchedule(&client, now, location); err != nil {
+		t.Fatalf("a missing existing schedule should be repaired: %v", err)
+	}
+	if want := time.Date(2026, time.October, 1, 0, 0, 0, 0, location).Unix(); client.NextReset != want {
+		t.Fatalf("missing schedule recalculated to %d, want %d", client.NextReset, want)
+	}
+
+	client = model.Client{Id: 1, AutoReset: true, NextReset: now, ResetScheduleChanged: &unchanged}
+	if err := normalizeClientResetSchedule(&client, now, location); err != nil {
+		t.Fatalf("a nonzero legacy schedule should be repaired on save: %v", err)
+	}
+	if want := time.Date(2026, time.October, 1, 0, 0, 0, 0, location).Unix(); client.NextReset != want {
+		t.Fatalf("legacy schedule recalculated to %d, want %d", client.NextReset, want)
+	}
 }
 
 func TestNextClientMonthlyResetFollowsCalendarAndTimezone(t *testing.T) {
@@ -97,7 +124,7 @@ func TestNextClientMonthlyResetFollowsCalendarAndTimezone(t *testing.T) {
 	}
 }
 
-func TestResetClientsRejectsInvalidScheduleAndResetsDueUsage(t *testing.T) {
+func TestResetClientsSkipsInvalidScheduleAndResetsDueUsage(t *testing.T) {
 	if err := database.InitDB(filepath.Join(t.TempDir(), "client-reset.db")); err != nil {
 		t.Fatalf("init db: %v", err)
 	}
@@ -114,8 +141,8 @@ func TestResetClientsRejectsInvalidScheduleAndResetsDueUsage(t *testing.T) {
 	}
 
 	svc := &ClientService{}
-	if _, _, err := svc.ResetClients(db, now); err == nil || !strings.Contains(err.Error(), "重置时间无效") {
-		t.Fatalf("missing monthly schedule should be rejected, got %v", err)
+	if _, changed, err := svc.ResetClients(db, now); err != nil || changed {
+		t.Fatalf("missing monthly schedule should be skipped, changed=%v err=%v", changed, err)
 	}
 	var stored model.Client
 	if err := db.First(&stored, client.Id).Error; err != nil {
@@ -144,6 +171,50 @@ func TestResetClientsRejectsInvalidScheduleAndResetsDueUsage(t *testing.T) {
 	}
 	if stored.NextReset != nextClientMonthlyReset(dueAt, location) {
 		t.Fatalf("following reset = %d, want next calendar month", stored.NextReset)
+	}
+}
+
+func TestInvalidMonthlyScheduleDoesNotBlockOtherQuotaEnforcement(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "invalid-schedule-quota.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	invalid := model.Client{Enable: true, Name: "invalid", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`), AutoReset: true, NextReset: 0, Up: 20}
+	exceeded := model.Client{Enable: true, Name: "exceeded", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`), Volume: 100, Up: 101}
+	location, err := (&SettingService{}).getTimeLocationTx(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := model.Client{Enable: true, Name: "due", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`), AutoReset: true, NextReset: nextClientMonthlyReset(time.Now().AddDate(0, -2, 0).Unix(), location), Up: 30}
+	if err := db.Create(&invalid).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&exceeded).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&due).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&ClientService{}).DepleteClients(); err != nil {
+		t.Fatalf("quota enforcement blocked: %v", err)
+	}
+	if err := db.First(&invalid, invalid.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.First(&exceeded, exceeded.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.First(&due, due.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if invalid.Up != 20 || !invalid.Enable {
+		t.Fatalf("invalid schedule was modified: %+v", invalid)
+	}
+	if exceeded.Enable {
+		t.Fatal("over-quota user remained enabled")
+	}
+	if due.Up != 0 || due.TotalUp != 30 || due.NextReset <= time.Now().Unix() {
+		t.Fatalf("due user did not reset correctly: %+v", due)
 	}
 }
 
@@ -252,6 +323,287 @@ func TestClientEditPreservesLiveCountersAndUnchangedResetSchedule(t *testing.T) 
 	wantNextReset := nextClientMonthlyReset(time.Unix(nextReset, 0).AddDate(0, 1, 0).Unix(), resetLocation)
 	if saved.ResetDays != 45 || saved.NextReset != wantNextReset {
 		t.Fatalf("edit did not preserve the current monthly schedule: days=%d next=%d want=%d", saved.ResetDays, saved.NextReset, wantNextReset)
+	}
+}
+
+func TestClientEditCanExplicitlyRecalculateInvalidMonthlyReset(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "client-edit-recalculate-reset.db")); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	db := database.GetDB()
+	client := model.Client{
+		Enable: true, Name: "edit-recalculate-reset-test", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`),
+		Links: json.RawMessage(`[]`), AutoReset: true, ResetDays: 30, NextReset: 1_800_000_000,
+		Up: 123, Down: 456, TotalUp: 789, TotalDown: 987,
+	}
+	if err := db.Create(&client).Error; err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	if err := db.Model(&model.Client{}).Where("id = ?", client.Id).Update("next_reset", 0).Error; err != nil {
+		t.Fatalf("mark reset schedule invalid: %v", err)
+	}
+	var edited model.Client
+	if err := db.First(&edited, client.Id).Error; err != nil {
+		t.Fatalf("load client: %v", err)
+	}
+	changed := true
+	edited.ResetScheduleChanged = &changed
+	data, err := json.Marshal(edited)
+	if err != nil {
+		t.Fatalf("marshal client: %v", err)
+	}
+	if _, err := (&ClientService{}).Save(db, "edit", data, ""); err != nil {
+		t.Fatalf("save recalculated schedule: %v", err)
+	}
+	var saved model.Client
+	if err := db.First(&saved, client.Id).Error; err != nil {
+		t.Fatalf("load saved client: %v", err)
+	}
+	location, err := (&SettingService{}).getTimeLocationTx(db)
+	if err != nil {
+		t.Fatalf("get panel timezone: %v", err)
+	}
+	if saved.NextReset <= time.Now().Unix() || !isClientMonthlyReset(saved.NextReset, location) {
+		t.Fatalf("recalculated reset is invalid or not in the future: %d", saved.NextReset)
+	}
+	if saved.Up != 123 || saved.Down != 456 || saved.TotalUp != 789 || saved.TotalDown != 987 {
+		t.Fatalf("schedule repair changed traffic counters: up/down=%d/%d totals=%d/%d", saved.Up, saved.Down, saved.TotalUp, saved.TotalDown)
+	}
+}
+
+func TestNewAutoResetClientCanBeEditedAfterMissingResetDate(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "client-new-reset-edit.db")); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	db := database.GetDB()
+	service := &ClientService{}
+	client := model.Client{
+		Enable: true, Name: "new-auto-reset-edit-test", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`),
+		Links: json.RawMessage(`[]`), AutoReset: true, ResetDays: 30, Up: 123, Down: 456,
+		TotalUp: 789, TotalDown: 987,
+	}
+	data, err := json.Marshal(client)
+	if err != nil {
+		t.Fatalf("marshal new client: %v", err)
+	}
+	if _, err := service.Save(db, "new", data, ""); err != nil {
+		t.Fatalf("create auto-reset client: %v", err)
+	}
+	var created model.Client
+	if err := db.Where("name = ?", client.Name).First(&created).Error; err != nil {
+		t.Fatalf("load created client: %v", err)
+	}
+	location, err := (&SettingService{}).getTimeLocationTx(db)
+	if err != nil {
+		t.Fatalf("load panel timezone: %v", err)
+	}
+	if !isClientMonthlyReset(created.NextReset, location) || created.NextReset <= time.Now().Unix() {
+		t.Fatalf("new client has invalid next reset: %d", created.NextReset)
+	}
+
+	// Reproduce a zero schedule left by an older create flow or imported record.
+	if err := db.Model(&model.Client{}).Where("id = ?", created.Id).Update("next_reset", 0).Error; err != nil {
+		t.Fatalf("clear next reset for regression: %v", err)
+	}
+	var edited model.Client
+	if err := db.First(&edited, created.Id).Error; err != nil {
+		t.Fatalf("load edit form data: %v", err)
+	}
+	unchanged := false
+	edited.ResetScheduleChanged = &unchanged
+	edited.Desc = "updated after creation"
+	data, err = json.Marshal(edited)
+	if err != nil {
+		t.Fatalf("marshal edited client: %v", err)
+	}
+	if _, err := service.Save(db, "edit", data, ""); err != nil {
+		t.Fatalf("edit auto-reset client with missing next reset: %v", err)
+	}
+	var saved model.Client
+	if err := db.First(&saved, created.Id).Error; err != nil {
+		t.Fatalf("load saved client: %v", err)
+	}
+	if !isClientMonthlyReset(saved.NextReset, location) || saved.NextReset <= time.Now().Unix() {
+		t.Fatalf("edited client still has invalid next reset: %d", saved.NextReset)
+	}
+	if saved.Desc != "updated after creation" {
+		t.Fatalf("edit was not saved: desc=%q", saved.Desc)
+	}
+	if saved.Up != 123 || saved.Down != 456 || saved.TotalUp != 789 || saved.TotalDown != 987 {
+		t.Fatalf("repair changed usage counters: up/down=%d/%d total=%d/%d", saved.Up, saved.Down, saved.TotalUp, saved.TotalDown)
+	}
+}
+
+func TestClientEditRepairsNonzeroResetDateAfterTimezoneChange(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "client-edit-timezone-reset.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	service := &ClientService{}
+	client := model.Client{
+		Enable: true, Name: "timezone-reset-edit-test", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`),
+		Links: json.RawMessage(`[]`), AutoReset: true, NextReset: time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC).Unix(),
+		Up: 123, Down: 456, TotalUp: 789, TotalDown: 987,
+	}
+	if err := db.Create(&client).Error; err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	var edited model.Client
+	if err := db.First(&edited, client.Id).Error; err != nil {
+		t.Fatalf("load client for edit: %v", err)
+	}
+	unchanged := false
+	edited.ResetScheduleChanged = &unchanged
+	edited.Desc = "edited after timezone change"
+	data, err := json.Marshal(edited)
+	if err != nil {
+		t.Fatalf("marshal client: %v", err)
+	}
+	if _, err := service.Save(db, "edit", data, ""); err != nil {
+		t.Fatalf("edit client with stale reset date: %v", err)
+	}
+	var saved model.Client
+	if err := db.First(&saved, client.Id).Error; err != nil {
+		t.Fatalf("load saved client: %v", err)
+	}
+	location, err := (&SettingService{}).getTimeLocationTx(db)
+	if err != nil {
+		t.Fatalf("load panel timezone: %v", err)
+	}
+	if !isClientMonthlyReset(saved.NextReset, location) || saved.NextReset <= time.Now().Unix() {
+		t.Fatalf("saved reset is not the next panel-month boundary: %d", saved.NextReset)
+	}
+	if saved.Desc != "edited after timezone change" {
+		t.Fatalf("edit was not persisted: desc=%q", saved.Desc)
+	}
+	if saved.Up != 123 || saved.Down != 456 || saved.TotalUp != 789 || saved.TotalDown != 987 {
+		t.Fatalf("schedule repair changed traffic counters: up/down=%d/%d totals=%d/%d", saved.Up, saved.Down, saved.TotalUp, saved.TotalDown)
+	}
+}
+
+func TestGetClientRepairsMissingAutoResetDateForEditWithoutWriting(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "client-reset-detail.db")); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+
+	db := database.GetDB()
+	location, err := (&SettingService{}).GetTimeLocation()
+	if err != nil {
+		t.Fatalf("load panel timezone: %v", err)
+	}
+	clientsToSeed := []model.Client{
+		{
+			Enable: true, Name: "legacy-auto-reset-missing", Config: json.RawMessage(`{}`),
+			Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`),
+			AutoReset: true, ResetDays: 30, NextReset: 0,
+		},
+		{
+			Enable: true, Name: "legacy-auto-reset-malformed", Config: json.RawMessage(`{}`),
+			Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`),
+			AutoReset: true, ResetDays: 30,
+			NextReset: nextClientMonthlyReset(time.Now().Unix(), location) + int64((24 * time.Hour).Seconds()),
+		},
+	}
+	for i := range clientsToSeed {
+		if err := db.Create(&clientsToSeed[i]).Error; err != nil {
+			t.Fatalf("create legacy client %d: %v", i, err)
+		}
+	}
+
+	ids := []string{strconv.FormatUint(uint64(clientsToSeed[0].Id), 10), strconv.FormatUint(uint64(clientsToSeed[1].Id), 10)}
+	clients, err := (&ClientService{}).Get(strings.Join(ids, ","))
+	if err != nil {
+		t.Fatalf("load clients for edit: %v", err)
+	}
+	if len(*clients) != len(clientsToSeed) {
+		t.Fatalf("loaded %d clients, want %d", len(*clients), len(clientsToSeed))
+	}
+	for _, loaded := range *clients {
+		resetAt := time.Unix(loaded.NextReset, 0).In(location)
+		if loaded.NextReset <= time.Now().Unix() || resetAt.Day() != 1 || resetAt.Hour() != 0 || resetAt.Minute() != 0 || resetAt.Second() != 0 {
+			t.Fatalf("edit response for %q has invalid next reset: %d (%s)", loaded.Name, loaded.NextReset, resetAt)
+		}
+	}
+
+	for _, original := range clientsToSeed {
+		var stored model.Client
+		if err := db.First(&stored, original.Id).Error; err != nil {
+			t.Fatalf("reload stored client %d: %v", original.Id, err)
+		}
+		if stored.NextReset != original.NextReset {
+			t.Fatalf("GET changed client %q schedule: got %d, want %d", original.Name, stored.NextReset, original.NextReset)
+		}
+	}
+}
+
+func TestGetClientWithoutAutoResetDoesNotDependOnPanelTimezone(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "client-edit-invalid-timezone.db")); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	db := database.GetDB()
+	client := model.Client{
+		Enable: true, Name: "no-reset-timezone-independent", Config: json.RawMessage(`{}`),
+		Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`), AutoReset: false,
+	}
+	if err := db.Create(&client).Error; err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	if err := db.Create(&model.Setting{Key: "timeLocation", Value: "Not/A_Timezone"}).Error; err != nil {
+		t.Fatalf("seed invalid timezone: %v", err)
+	}
+	clients, err := (&ClientService{}).Get(strconv.FormatUint(uint64(client.Id), 10))
+	if err != nil {
+		t.Fatalf("load client without auto reset: %v", err)
+	}
+	if len(*clients) != 1 || (*clients)[0].Id != client.Id {
+		t.Fatalf("loaded clients = %#v, want the requested client", *clients)
+	}
+}
+
+func TestNewClientCanEnableMonthlyResetDuringFirstEdit(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "client-enable-reset-first-edit.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	service := &ClientService{}
+	client := model.Client{
+		Enable: true, Name: "enable-reset-first-edit-test", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`),
+		Links: json.RawMessage(`[]`), Up: 23, Down: 45, TotalUp: 67, TotalDown: 89,
+	}
+	data, err := json.Marshal(client)
+	if err != nil {
+		t.Fatalf("marshal new client: %v", err)
+	}
+	if _, err := service.Save(db, "new", data, ""); err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	var edited model.Client
+	if err := db.Where("name = ?", client.Name).First(&edited).Error; err != nil {
+		t.Fatalf("load client for first edit: %v", err)
+	}
+	enabled := true
+	edited.AutoReset = true
+	edited.ResetScheduleChanged = &enabled
+	data, err = json.Marshal(edited)
+	if err != nil {
+		t.Fatalf("marshal edited client: %v", err)
+	}
+	if _, err := service.Save(db, "edit", data, ""); err != nil {
+		t.Fatalf("enable monthly reset on first edit: %v", err)
+	}
+	var saved model.Client
+	if err := db.First(&saved, edited.Id).Error; err != nil {
+		t.Fatalf("load updated client: %v", err)
+	}
+	location, err := (&SettingService{}).getTimeLocationTx(db)
+	if err != nil {
+		t.Fatalf("load panel timezone: %v", err)
+	}
+	if saved.NextReset <= time.Now().Unix() || !isClientMonthlyReset(saved.NextReset, location) {
+		t.Fatalf("monthly reset was not scheduled at the next month boundary: %d", saved.NextReset)
+	}
+	if saved.Up != 23 || saved.Down != 45 || saved.TotalUp != 67 || saved.TotalDown != 89 {
+		t.Fatalf("enabling reset changed traffic counters: up/down=%d/%d totals=%d/%d", saved.Up, saved.Down, saved.TotalUp, saved.TotalDown)
 	}
 }
 

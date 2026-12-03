@@ -17,6 +17,14 @@ type SubService struct {
 	LinkService
 }
 
+type plainSubscriptionSnapshot struct {
+	client         *model.Client
+	visibilityKey  string
+	showInfo       bool
+	encode         bool
+	updateInterval int
+}
+
 func (s *SubService) GetSubs(subId string) (*string, []string, error) {
 	return s.GetSubsContext(context.Background(), subId)
 }
@@ -28,25 +36,46 @@ func (s *SubService) GetSubsContext(ctx context.Context, subId string) (*string,
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	client, err := s.getClientBySubId(subId)
+	snapshot, err := readSubscriptionSnapshot(func() (plainSubscriptionSnapshot, error) {
+		client, err := s.getClientBySubId(subId)
+		if err != nil {
+			return plainSubscriptionSnapshot{}, err
+		}
+		if err := filterExcludedInboundLinks(client); err != nil {
+			return plainSubscriptionSnapshot{}, err
+		}
+		visibilityKey, err := subscriptionVisibilityCacheKey(client)
+		if err != nil {
+			return plainSubscriptionSnapshot{}, err
+		}
+		showInfo, err := s.SettingService.GetSubShowInfo()
+		if err != nil {
+			return plainSubscriptionSnapshot{}, err
+		}
+		encode, err := s.SettingService.GetSubEncode()
+		if err != nil {
+			return plainSubscriptionSnapshot{}, err
+		}
+		updateInterval, err := s.SettingService.GetSubUpdates()
+		if err != nil {
+			return plainSubscriptionSnapshot{}, err
+		}
+		return plainSubscriptionSnapshot{
+			client: client, visibilityKey: visibilityKey, showInfo: showInfo,
+			encode: encode, updateInterval: updateInterval,
+		}, nil
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	visibilityKey, err := subscriptionVisibilityCacheKey(client)
-	if err != nil {
-		return nil, nil, err
-	}
-	cacheKey := "plain:" + strings.TrimSpace(subId) + ":" + visibilityKey
-	if body, headers, ok := getCachedSubResult(cacheKey); ok {
+	client := snapshot.Data.client
+	cacheKey := "plain:" + strings.TrimSpace(subId) + ":" + snapshot.Data.visibilityKey
+	if body, headers, ok := getCachedSubResultAtVersion(cacheKey, snapshot.Version); ok {
 		return body, headers, nil
-	}
-	if err := filterExcludedInboundLinks(client); err != nil {
-		return nil, nil, err
 	}
 
 	clientInfo := ""
-	subShowInfo, _ := s.SettingService.GetSubShowInfo()
-	if subShowInfo {
+	if snapshot.Data.showInfo {
 		clientInfo = s.getClientInfo(client)
 	}
 
@@ -56,14 +85,13 @@ func (s *SubService) GetSubsContext(ctx context.Context, subId string) (*string,
 	}
 	result := strings.Join(linksArray, "\n")
 
-	headers := s.getClientHeaders(client)
+	headers := getClientSubscriptionHeaders(client, snapshot.Data.updateInterval)
 
-	subEncode, _ := s.SettingService.GetSubEncode()
-	if subEncode {
+	if snapshot.Data.encode {
 		result = base64.StdEncoding.EncodeToString([]byte(result))
 	}
 
-	storeCachedSubResult(cacheKey, result, headers)
+	storeCachedSubResultAtVersion(cacheKey, result, headers, snapshot.Version)
 	return &result, headers, nil
 }
 

@@ -117,6 +117,15 @@ test('new HTTP inbound saves one inherited version and requires TLS for HTTP/2 o
 })
 
 test('new HTTP inbound defaults to scalar HTTP/1.1 and synchronizes the client payload', async ({ page }) => {
+  const pageErrors: string[] = []
+  page.on('pageerror', error => pageErrors.push(error.stack ?? error.message))
+  await page.addInitScript(() => {
+    const target = window as Window & { __windowErrors?: string[] }
+    target.__windowErrors = []
+    window.addEventListener('error', event => {
+      target.__windowErrors?.push(`${event.message} (${event.filename}:${event.lineno}:${event.colno})`)
+    })
+  })
   const api = await installHttpMocks(page)
   await page.goto('/app/inbounds')
   await page.getByRole('button', { name: '添加', exact: true }).click()
@@ -132,6 +141,9 @@ test('new HTTP inbound defaults to scalar HTTP/1.1 and synchronizes the client p
   expect(savedInbound.version).toBe(1)
   expect(savedInbound.out_json?.version).toBe(1)
   expect(savedInbound.out_json).not.toHaveProperty('disable_version_fallback')
+  expect(pageErrors, pageErrors.join('\n')).toEqual([])
+  const windowErrors = await page.evaluate(() => (window as Window & { __windowErrors?: string[] }).__windowErrors ?? [])
+  expect(windowErrors, windowErrors.join('\n')).toEqual([])
 })
 
 test('multi-version panel inbound blocks saving until one version is selected', async ({ page }) => {

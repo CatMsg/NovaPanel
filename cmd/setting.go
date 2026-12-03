@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/CatMsg/NovaPanel/config"
@@ -28,6 +29,9 @@ func resetSetting() error {
 }
 
 func updateSetting(port int, path string, subPort int, subPath string, webDomain string, subDomain string, webCertFile string, webKeyFile string, subCertFile string, subKeyFile string, clearWebTLS bool, clearSubTLS bool) error {
+	if err := validateSettingUpdateInputs(path, subPath, webCertFile, webKeyFile, subCertFile, subKeyFile); err != nil {
+		return err
+	}
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {
 		return fmt.Errorf("initialize database: %w", err)
@@ -42,91 +46,56 @@ func updateSetting(port int, path string, subPort int, subPath string, webDomain
 	if err != nil {
 		return fmt.Errorf("get current subscription port: %w", err)
 	}
-	newWebPort := oldWebPort
-	newSubPort := oldSubPort
+	updates := make(map[string]string)
+	labels := make(map[string]string)
+	set := func(key, label, value string) {
+		updates[key] = value
+		labels[key] = label
+	}
 	if port > 0 {
-		newWebPort = port
-	}
-	if subPort > 0 {
-		newSubPort = subPort
-	}
-	if newWebPort != oldWebPort || newSubPort != oldSubPort {
-		if err := service.ValidateManagedPanelPorts(newWebPort, newSubPort); err != nil {
-			return fmt.Errorf("validate panel ports: %w", err)
-		}
-	}
-	set := func(label string, update func() error) error {
-		if err := update(); err != nil {
-			return fmt.Errorf("%s: %w", label, err)
-		}
-		fmt.Println(label + " success")
-		return nil
-	}
-
-	if port > 0 {
-		if err := set("set port", func() error { return settingService.SetPort(port) }); err != nil {
-			return err
-		}
+		set("webPort", "set port", fmt.Sprintf("%d", port))
 	}
 	if path != "" {
-		if err := set("set path", func() error { return settingService.SetWebPath(path) }); err != nil {
-			return err
-		}
+		set("webPath", "set path", path)
 	}
 	if subPort > 0 {
-		if err := set("set sub port", func() error { return settingService.SetSubPort(subPort) }); err != nil {
-			return err
-		}
+		set("subPort", "set sub port", fmt.Sprintf("%d", subPort))
 	}
 	if subPath != "" {
-		if err := set("set sub path", func() error { return settingService.SetSubPath(subPath) }); err != nil {
-			return err
-		}
+		set("subPath", "set sub path", subPath)
 	}
 	if webDomain != "" {
-		if err := set("set panel domain", func() error { return settingService.SetWebDomain(webDomain) }); err != nil {
-			return err
-		}
+		set("webDomain", "set panel domain", strings.TrimSpace(webDomain))
 	}
 	if subDomain != "" {
-		if err := set("set subscription domain", func() error { return settingService.SetSubDomain(subDomain) }); err != nil {
-			return err
-		}
+		set("subDomain", "set subscription domain", subDomain)
 	}
 	if webCertFile != "" {
-		if err := set("set web cert file", func() error { return settingService.SetCertFile(webCertFile) }); err != nil {
-			return err
-		}
+		set("webCertFile", "set web cert file", webCertFile)
 	}
 	if webKeyFile != "" {
-		if err := set("set web key file", func() error { return settingService.SetKeyFile(webKeyFile) }); err != nil {
-			return err
-		}
+		set("webKeyFile", "set web key file", webKeyFile)
 	}
 	if subCertFile != "" {
-		if err := set("set subscription cert file", func() error { return settingService.SetSubCertFile(subCertFile) }); err != nil {
-			return err
-		}
+		set("subCertFile", "set subscription cert file", subCertFile)
 	}
 	if subKeyFile != "" {
-		if err := set("set subscription key file", func() error { return settingService.SetSubKeyFile(subKeyFile) }); err != nil {
-			return err
-		}
+		set("subKeyFile", "set subscription key file", subKeyFile)
 	}
 	if clearWebTLS {
-		if err := set("clear web cert file", func() error { return settingService.SetCertFile("") }); err != nil {
-			return err
-		}
-		if err := set("clear web key file", func() error { return settingService.SetKeyFile("") }); err != nil {
-			return err
-		}
+		set("webCertFile", "clear web cert file", "")
+		set("webKeyFile", "clear web key file", "")
 	}
 	if clearSubTLS {
-		if err := set("clear subscription cert file", func() error { return settingService.SetSubCertFile("") }); err != nil {
-			return err
-		}
-		if err := set("clear subscription key file", func() error { return settingService.SetSubKeyFile("") }); err != nil {
-			return err
+		set("subCertFile", "clear subscription cert file", "")
+		set("subKeyFile", "clear subscription key file", "")
+	}
+	if err := settingService.SaveValuesAtomic(updates); err != nil {
+		return fmt.Errorf("save settings atomically: %w", err)
+	}
+	for _, key := range []string{"webPort", "webPath", "subPort", "subPath", "webDomain", "subDomain", "webCertFile", "webKeyFile", "subCertFile", "subKeyFile"} {
+		if label, ok := labels[key]; ok {
+			fmt.Println(label + " success")
 		}
 	}
 
@@ -140,20 +109,52 @@ func updateSetting(port int, path string, subPort int, subPath string, webDomain
 	}
 	if currentWebPort != oldWebPort || currentSubPort != oldSubPort {
 		if err := settingService.SyncManagedPanelPortForwarding(oldWebPort, currentWebPort, oldSubPort, currentSubPort); err != nil {
-			rollbackErrors := []error{fmt.Errorf("sync panel port forwarding: %w", err)}
+			rollbackValues := make(map[string]string, 2)
 			if currentWebPort != oldWebPort {
-				if rollbackErr := settingService.SetPort(oldWebPort); rollbackErr != nil {
-					rollbackErrors = append(rollbackErrors, fmt.Errorf("rollback panel port: %w", rollbackErr))
-				}
+				rollbackValues["webPort"] = fmt.Sprintf("%d", oldWebPort)
 			}
 			if currentSubPort != oldSubPort {
-				if rollbackErr := settingService.SetSubPort(oldSubPort); rollbackErr != nil {
-					rollbackErrors = append(rollbackErrors, fmt.Errorf("rollback subscription port: %w", rollbackErr))
-				}
+				rollbackValues["subPort"] = fmt.Sprintf("%d", oldSubPort)
 			}
-			return errors.Join(rollbackErrors...)
+			rollbackErr := settingService.SaveValuesAtomic(rollbackValues)
+			if rollbackErr != nil {
+				return errors.Join(fmt.Errorf("sync panel port forwarding: %w", err), fmt.Errorf("rollback panel ports: %w", rollbackErr))
+			}
+			return fmt.Errorf("sync panel port forwarding: %w", err)
 		} else {
 			fmt.Println("sync panel port forwarding success")
+		}
+	}
+	return nil
+}
+
+func validateSettingUpdateInputs(path, subPath, webCertFile, webKeyFile, subCertFile, subKeyFile string) error {
+	for _, item := range []struct{ name, value string }{
+		{name: "panel path", value: path},
+		{name: "subscription path", value: subPath},
+	} {
+		if item.value == "" {
+			continue
+		}
+		if err := config.ValidateRoutePathPrefix(config.NormalizeRoutePathPrefix(item.value)); err != nil {
+			return fmt.Errorf("validate %s: %w", item.name, err)
+		}
+	}
+	for _, item := range []struct{ name, value string }{
+		{name: "panel certificate", value: webCertFile},
+		{name: "panel key", value: webKeyFile},
+		{name: "subscription certificate", value: subCertFile},
+		{name: "subscription key", value: subKeyFile},
+	} {
+		if item.value == "" {
+			continue
+		}
+		info, err := os.Stat(item.value)
+		if err != nil {
+			return fmt.Errorf("validate %s file %q: %w", item.name, item.value, err)
+		}
+		if info.IsDir() || info.Size() <= 0 {
+			return fmt.Errorf("validate %s file %q: expected a non-empty file", item.name, item.value)
 		}
 	}
 	return nil

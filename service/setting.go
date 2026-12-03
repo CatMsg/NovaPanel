@@ -12,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/CatMsg/NovaPanel/config"
 	"github.com/CatMsg/NovaPanel/database"
@@ -134,7 +132,7 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 		return nil, err
 	}
 	settings := make([]*model.Setting, 0)
-	err := db.Model(model.Setting{}).Find(&settings).Error
+	err := db.Model(model.Setting{}).Where("key NOT LIKE ?", database.SessionRevocationPrefix+"%").Find(&settings).Error
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +150,7 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 	delete(allSetting, "config")
 	delete(allSetting, "version")
 	for key := range allSetting {
-		if strings.HasPrefix(key, "remoteBackup") {
+		if strings.HasPrefix(key, "remoteBackup") || strings.HasPrefix(key, database.SessionRevocationPrefix) {
 			delete(allSetting, key)
 		}
 	}
@@ -168,7 +166,7 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 	delete(allSetting, fleetLastKnownSettingKey)
 	for _, key := range []string{
 		"trafficBudgetPeriodStart", "trafficBudgetAccumulatedRx", "trafficBudgetAccumulatedTx",
-		"trafficBudgetLastRx", "trafficBudgetLastTx", "trafficBudgetLastInterface",
+		"trafficBudgetLastRx", "trafficBudgetLastTx", "trafficBudgetLastInterface", trafficBudgetCycleIdentityKey,
 	} {
 		delete(allSetting, key)
 	}
@@ -184,7 +182,8 @@ func (s *SettingService) ensureDefaultSettings(db *gorm.DB) error {
 
 func ensureDefaultSettingsTx(tx *gorm.DB) error {
 	var count int64
-	if err := tx.Model(&model.Setting{}).Count(&count).Error; err != nil {
+	visibleSettings := tx.Model(&model.Setting{}).Where("key <> ? AND key NOT LIKE ?", database.AuthSessionEpochSettingKey, database.SessionRevocationPrefix+"%")
+	if err := visibleSettings.Count(&count).Error; err != nil {
 		return err
 	}
 	if count == 0 {
@@ -201,7 +200,7 @@ func ensureDefaultSettingsTx(tx *gorm.DB) error {
 	}
 
 	var keys []string
-	if err := tx.Model(&model.Setting{}).Pluck("key", &keys).Error; err != nil {
+	if err := visibleSettings.Pluck("key", &keys).Error; err != nil {
 		return err
 	}
 	present := make(map[string]struct{}, len(keys))
@@ -263,7 +262,7 @@ func (s *SettingService) fillSubCertFiles(allSetting map[string]string) {
 
 func (s *SettingService) ResetSettings() error {
 	return retryWrite(func(db *gorm.DB) error {
-		return db.Where("1 = 1").Delete(model.Setting{}).Error
+		return db.Where("key <> ? AND key NOT LIKE ?", database.AuthSessionEpochSettingKey, database.SessionRevocationPrefix+"%").Delete(model.Setting{}).Error
 	})
 }
 
@@ -344,7 +343,18 @@ func (s *SettingService) setInt(key string, value int) error {
 	return s.setString(key, strconv.Itoa(value))
 }
 func (s *SettingService) GetListen() (string, error) {
-	return s.getString("webListen")
+	listen, err := s.getString("webListen")
+	if err != nil {
+		return "", err
+	}
+	return effectivePanelListenAddress(listen), nil
+}
+
+func effectivePanelListenAddress(listen string) string {
+	if config.IsDevelopmentMode() {
+		return "127.0.0.1"
+	}
+	return listen
 }
 
 func (s *SettingService) GetWebDomain() (string, error) {
@@ -443,7 +453,11 @@ func (s *SettingService) getTimeLocationTx(tx *gorm.DB) (*time.Location, error) 
 }
 
 func (s *SettingService) GetSubListen() (string, error) {
-	return s.getString("subListen")
+	listen, err := s.getString("subListen")
+	if err != nil {
+		return "", err
+	}
+	return effectivePanelListenAddress(listen), nil
 }
 
 func (s *SettingService) GetSubPort() (int, error) {
@@ -678,6 +692,8 @@ func (s *SettingService) normalizeSettingValue(key, value string) string {
 	switch key {
 	case "webPath", "subPath":
 		value = normalizeRoutePathPrefix(value)
+	case "timeLocation":
+		value = strings.TrimSpace(value)
 	case "loginTrustedProxies", "loginBanAllowlist":
 		normalized, err := normalizeNetworkList(value)
 		if err == nil {
@@ -688,6 +704,15 @@ func (s *SettingService) normalizeSettingValue(key, value string) string {
 }
 
 func (s *SettingService) validateSettingValue(key, value string) error {
+	if key == "timeLocation" {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return errors.New("timeLocation cannot be empty")
+		}
+		if _, err := time.LoadLocation(value); err != nil {
+			return fmt.Errorf("invalid timeLocation %q: %w", value, err)
+		}
+	}
 	if value == "" {
 		return nil
 	}
@@ -697,6 +722,14 @@ func (s *SettingService) validateSettingValue(key, value string) error {
 			return fmt.Errorf("invalid %s: %w", key, err)
 		}
 		return nil
+	case "sessionMaxAge":
+		minutes, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("invalid sessionMaxAge: %w", err)
+		}
+		if minutes < 0 || minutes > int(^uint(0)>>1)/60 {
+			return errors.New("sessionMaxAge must be non-negative and fit in cookie seconds")
+		}
 	case "webCertFile", "webKeyFile", "subCertFile", "subKeyFile":
 		if err := s.fileExists(value); err != nil {
 			return common.NewError(" -> ", value, " is not exists")
@@ -710,36 +743,11 @@ func (s *SettingService) validateSettingValue(key, value string) error {
 }
 
 func normalizeRoutePathPrefix(path string) string {
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
-	}
-	if !strings.HasSuffix(path, "/") {
-		path += "/"
-	}
-	return path
+	return config.NormalizeRoutePathPrefix(path)
 }
 
 func validateRoutePathPrefix(path string) error {
-	if !utf8.ValidString(path) || len(path) > 256 {
-		return errors.New("must be valid UTF-8 and at most 256 bytes")
-	}
-	if path == "/" {
-		return nil
-	}
-	if !strings.HasPrefix(path, "/") || !strings.HasSuffix(path, "/") || strings.Contains(path, "//") {
-		return errors.New("must be a normalized path prefix with no empty segments")
-	}
-	for _, r := range path {
-		if strings.ContainsRune(":*?#%\\", r) || unicode.IsControl(r) || unicode.IsSpace(r) {
-			return errors.New("contains a reserved route character or whitespace")
-		}
-	}
-	for _, segment := range strings.Split(strings.Trim(path, "/"), "/") {
-		if segment == "." || segment == ".." {
-			return errors.New("must not contain dot segments")
-		}
-	}
-	return nil
+	return config.ValidateRoutePathPrefix(path)
 }
 
 func (s *SettingService) buildSavePostCommit(change settingPortChange, changedSettings map[string]string) func() error {
@@ -783,7 +791,7 @@ func (s *SettingService) buildSavePostCommit(change settingPortChange, changedSe
 
 func hasTrafficBudgetSettingChange(changedSettings map[string]string) bool {
 	for key := range changedSettings {
-		if strings.HasPrefix(key, "trafficBudget") {
+		if strings.HasPrefix(key, "trafficBudget") || key == "timeLocation" {
 			return true
 		}
 	}
@@ -815,30 +823,56 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) (func() error, 
 		return nil, err
 	}
 	s.fillSubCertFiles(settings)
+	changedSettings, portChange, err := s.persistSettingsTx(tx, settings)
+	if err != nil {
+		return nil, err
+	}
+	return s.buildSavePostCommit(portChange, changedSettings), nil
+}
 
+// SaveValuesAtomic persists a partial settings update in one database transaction.
+// The caller remains responsible for any runtime side effects after commit.
+func (s *SettingService) SaveValuesAtomic(settings map[string]string) error {
+	if len(settings) == 0 {
+		return nil
+	}
+	return retryWriteTx(func(tx *gorm.DB) error {
+		_, _, err := s.persistSettingsTx(tx, settings)
+		if errors.Is(err, ErrNoChanges) {
+			return nil
+		}
+		return err
+	})
+}
+
+func (s *SettingService) persistSettingsTx(tx *gorm.DB, settings map[string]string) (map[string]string, settingPortChange, error) {
+	var zeroChange settingPortChange
 	changedSettings := make(map[string]string, len(settings))
 	for key, value := range settings {
+		if key == database.AuthSessionEpochSettingKey || strings.HasPrefix(key, database.SessionRevocationPrefix) {
+			return nil, zeroChange, errors.New("internal session security settings cannot be modified")
+		}
 		if strings.HasPrefix(key, "remoteBackup") {
-			return nil, errors.New("use the dedicated remote backup settings API")
+			return nil, zeroChange, errors.New("use the dedicated remote backup settings API")
 		}
 		if key == "maintenanceMode" {
 			current, err := s.getStringTx(tx, key)
 			if err != nil {
-				return nil, err
+				return nil, zeroChange, err
 			}
 			if current != value {
-				return nil, errors.New("use the maintenance lifecycle API")
+				return nil, zeroChange, errors.New("use the maintenance lifecycle API")
 			}
 			continue
 		}
 		value = s.normalizeSettingValue(key, value)
 		if err := s.validateSettingValue(key, value); err != nil {
-			return nil, err
+			return nil, zeroChange, err
 		}
 
 		current, err := s.getStringTx(tx, key)
 		if err != nil {
-			return nil, err
+			return nil, zeroChange, err
 		}
 		if current == value {
 			continue
@@ -847,26 +881,26 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) (func() error, 
 	}
 
 	if len(changedSettings) == 0 {
-		return nil, ErrNoChanges
+		return nil, zeroChange, ErrNoChanges
 	}
 
 	portChange, err := s.preparePortChange(tx, changedSettings)
 	if err != nil {
-		return nil, err
+		return nil, zeroChange, err
 	}
 
 	for key, value := range changedSettings {
 		if err := s.saveSettingTx(tx, key, value); err != nil {
-			return nil, err
+			return nil, zeroChange, err
 		}
 	}
 	if hasTrafficBudgetSettingChange(changedSettings) {
 		if err := validateTrafficBudgetSettingsTx(tx); err != nil {
-			return nil, err
+			return nil, zeroChange, err
 		}
 	}
 
-	return s.buildSavePostCommit(portChange, changedSettings), nil
+	return changedSettings, portChange, nil
 }
 
 func (s *SettingService) GetSubJsonExt() (string, error) {
@@ -878,17 +912,8 @@ func (s *SettingService) GetSubClashExt() (string, error) {
 }
 
 func (s *SettingService) fileExists(path string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if info.IsDir() {
-		return common.NewErrorf("%s is a directory, not a file", path)
-	}
-	if info.Size() <= 0 {
-		return common.NewErrorf("%s is empty", path)
-	}
-	return nil
+	_, err := readTLSMaterial(path)
+	return err
 }
 
 func resolveAcmeCertFiles(domain string) (string, string, bool) {
@@ -934,7 +959,7 @@ func certificateMatchesDomain(certFile string, domain string) bool {
 		return false
 	}
 
-	data, err := os.ReadFile(certFile)
+	data, err := readTLSMaterial(certFile)
 	if err != nil {
 		return false
 	}

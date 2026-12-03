@@ -29,6 +29,11 @@ type AlertSettings struct {
 	ClearTelegramToken bool   `json:"clearTelegramToken,omitempty"`
 }
 
+const (
+	maxAlertTelegramTokenBytes  = 256
+	maxAlertTelegramChatIDBytes = 128
+)
+
 type AlertService struct {
 	SettingService
 	HealthService
@@ -59,6 +64,12 @@ func (s *AlertService) GetAlertSettings() (*AlertSettings, error) {
 func (s *AlertService) SaveAlertSettings(input AlertSettings) error {
 	input.TelegramToken = strings.TrimSpace(input.TelegramToken)
 	input.TelegramChatID = strings.TrimSpace(input.TelegramChatID)
+	if len(input.TelegramToken) > maxAlertTelegramTokenBytes {
+		return fmt.Errorf("机器人令牌（Telegram Bot Token）不能超过 %d 字节", maxAlertTelegramTokenBytes)
+	}
+	if len(input.TelegramChatID) > maxAlertTelegramChatIDBytes {
+		return fmt.Errorf("聊天 ID（Telegram Chat ID）不能超过 %d 字节", maxAlertTelegramChatIDBytes)
+	}
 	if input.IntervalMinutes < 1 || input.IntervalMinutes > 1440 {
 		return fmt.Errorf("检查间隔必须在 1 到 1440 分钟之间")
 	}

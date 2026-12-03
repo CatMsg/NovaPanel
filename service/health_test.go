@@ -26,6 +26,42 @@ func TestHealthWeightOrdersFailuresFirst(t *testing.T) {
 	}
 }
 
+func TestLoginProtectionHealthRequiresExpectedActiveBanDuration(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status LoginProtectionStatus
+		want   string
+	}{
+		{
+			name:   "expected temporary policy",
+			status: LoginProtectionStatus{Supported: true, Installed: true, Active: true, BanTimeSeconds: loginBanDurationSeconds},
+			want:   "ok",
+		},
+		{
+			name:   "legacy indefinite policy",
+			status: LoginProtectionStatus{Supported: true, Installed: true, Active: true, BanTimeSeconds: -1},
+			want:   "error",
+		},
+		{
+			name:   "policy cannot be read",
+			status: LoginProtectionStatus{Supported: true, Installed: true, Active: true, Error: "query failed"},
+			want:   "error",
+		},
+		{
+			name:   "jail inactive",
+			status: LoginProtectionStatus{Supported: true, Installed: true, Error: "jail missing"},
+			want:   "error",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			check := loginProtectionHealthCheck(test.status)
+			if check.Status != test.want {
+				t.Fatalf("health check status = %q, want %q: %+v", check.Status, test.want, check)
+			}
+		})
+	}
+}
+
 func TestPanelHostHealthCheck(t *testing.T) {
 	tests := []struct {
 		name       string

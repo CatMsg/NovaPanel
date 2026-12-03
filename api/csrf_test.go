@@ -6,8 +6,73 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/gin-contrib/sessions"
+	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 )
+
+func TestLoginActionGateExemptsOnlyExactActions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	group := router.Group("/api")
+	group.Use(loginActionGate(func(c *gin.Context) { c.AbortWithStatus(http.StatusUnauthorized) }))
+	group.POST("/:postAction", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	group.GET("/:getAction", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodPost, "/api/login", http.StatusNoContent},
+		{http.MethodPost, "/api/logout", http.StatusNoContent},
+		{http.MethodGet, "/api/logout", http.StatusNoContent},
+		{http.MethodPost, "/api/otherlogin", http.StatusUnauthorized},
+		{http.MethodGet, "/api/otherlogout", http.StatusUnauthorized},
+		{http.MethodGet, "/api/load", http.StatusUnauthorized},
+		{http.MethodGet, "/api/getdb", http.StatusUnauthorized},
+		{http.MethodPost, "/api/importdb", http.StatusUnauthorized},
+		{http.MethodPost, "/api/validateBackup", http.StatusUnauthorized},
+	} {
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(tc.method, tc.path, nil))
+		if recorder.Code != tc.want {
+			t.Errorf("%s %s: got %d, want %d", tc.method, tc.path, recorder.Code, tc.want)
+		}
+	}
+}
+
+func TestUnauthenticatedPanelAPIRedirectKeepsBasePath(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, test := range []struct {
+		name     string
+		method   string
+		basePath string
+		action   string
+		want     string
+	}{
+		{name: "root panel GET", method: http.MethodGet, basePath: "", action: "getdb", want: "/login"},
+		{name: "custom panel POST", method: http.MethodPost, basePath: "/app", action: "save", want: "/app/login"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			router := gin.New()
+			router.Use(sessions.Sessions("redirect-test", cookie.NewStore([]byte("synthetic-session-key-only-for-tests"))))
+			NewAPIHandler(router.Group(test.basePath+"/api"), nil)
+
+			request := httptest.NewRequest(test.method, test.basePath+"/api/"+test.action, nil)
+			if test.method == http.MethodPost {
+				request.Header.Set("Origin", "http://example.com")
+			}
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusTemporaryRedirect {
+				t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusTemporaryRedirect, recorder.Body.String())
+			}
+			if got := recorder.Header().Get("Location"); got != test.want {
+				t.Fatalf("Location = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
 
 func TestSameOriginAPIMiddleware(t *testing.T) {
 	gin.SetMode(gin.TestMode)

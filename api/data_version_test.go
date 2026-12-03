@@ -190,6 +190,96 @@ func TestLoadDataStableCacheAndEqualCursor(t *testing.T) {
 	}
 }
 
+func TestCreatedAutoResetClientCanBeLoadedAndEdited(t *testing.T) {
+	a := setupDataVersionTest(t)
+	db := database.GetDB()
+	client := model.Client{
+		Enable: true, Name: "created-auto-reset-api-test", Config: json.RawMessage(`{}`),
+		Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`),
+		AutoReset: true, ResetDays: 1, NextReset: 0, Up: 123, Down: 456,
+		TotalUp: 789, TotalDown: 987,
+	}
+	createData, err := json.Marshal(client)
+	if err != nil {
+		t.Fatalf("marshal create payload: %v", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		_, err := a.ClientService.Save(tx, "new", createData, "localhost")
+		return err
+	}); err != nil {
+		t.Fatalf("create auto-reset client: %v", err)
+	}
+	if err := db.Where("name = ?", client.Name).First(&client).Error; err != nil {
+		t.Fatalf("load created client: %v", err)
+	}
+	// Simulate an older create/import path that left the monthly schedule unset.
+	if err := db.Model(&model.Client{}).Where("id = ?", client.Id).Update("next_reset", 0).Error; err != nil {
+		t.Fatalf("seed missing reset date: %v", err)
+	}
+
+	request, recorder := dataVersionContext(fmt.Sprintf("http://example.com/api/clients?id=%d", client.Id))
+	if err := a.LoadPartialData(request, []string{"clients"}); err != nil {
+		t.Fatalf("load edit-form client: %v", err)
+	}
+	var response Msg
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode edit-form response: %v; body=%s", err, recorder.Body.String())
+	}
+	if !response.Success {
+		t.Fatalf("edit-form request failed: %s", response.Msg)
+	}
+	var payload struct {
+		Clients []model.Client `json:"clients"`
+	}
+	encoded, err := json.Marshal(response.Obj)
+	if err != nil {
+		t.Fatalf("marshal edit-form response object: %v", err)
+	}
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatalf("decode edit-form client list: %v", err)
+	}
+	if len(payload.Clients) != 1 {
+		t.Fatalf("edit-form returned %d clients, want 1", len(payload.Clients))
+	}
+	loaded := payload.Clients[0]
+	location, err := (&service.SettingService{}).GetTimeLocation()
+	if err != nil {
+		t.Fatalf("load panel timezone: %v", err)
+	}
+	resetAt := time.Unix(loaded.NextReset, 0).In(location)
+	if !loaded.AutoReset || loaded.NextReset <= time.Now().Unix() || resetAt.Day() != 1 || resetAt.Hour() != 0 || resetAt.Minute() != 0 || resetAt.Second() != 0 {
+		t.Fatalf("edit-form returned invalid monthly reset: auto=%v next=%d", loaded.AutoReset, loaded.NextReset)
+	}
+	var beforeEdit model.Client
+	if err := db.First(&beforeEdit, client.Id).Error; err != nil {
+		t.Fatalf("reload client after opening form: %v", err)
+	}
+	if beforeEdit.NextReset != 0 {
+		t.Fatalf("opening the edit form wrote to the database: nextReset=%d", beforeEdit.NextReset)
+	}
+	loaded.Desc = "edited after opening form"
+	editData, err := json.Marshal(loaded)
+	if err != nil {
+		t.Fatalf("marshal edit payload: %v", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		_, err := a.ClientService.Save(tx, "edit", editData, "localhost")
+		return err
+	}); err != nil {
+		t.Fatalf("save client after opening edit form: %v", err)
+	}
+	var saved model.Client
+	if err := db.First(&saved, client.Id).Error; err != nil {
+		t.Fatalf("load edited client: %v", err)
+	}
+	if saved.Desc != "edited after opening form" || saved.NextReset != loaded.NextReset {
+		t.Fatalf("edit changed unexpectedly: desc=%q nextReset=%d want=%d", saved.Desc, saved.NextReset, loaded.NextReset)
+	}
+	if saved.Up != 123 || saved.Down != 456 || saved.TotalUp != 789 || saved.TotalDown != 987 {
+		t.Fatalf("editing reset schedule changed traffic: up/down=%d/%d total=%d/%d", saved.Up, saved.Down, saved.TotalUp, saved.TotalDown)
+	}
+}
+
 func TestLoadDataCacheRejectsAlreadyStaleSnapshot(t *testing.T) {
 	a := setupDataVersionTest(t)
 	start := service.CurrentDataVersion()

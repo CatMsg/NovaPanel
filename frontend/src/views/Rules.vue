@@ -48,7 +48,6 @@
     @apply="applyCatalog"
   />
   <DnsRuleVue
-    v-model="dnsRuleModal.visible"
     :visible="dnsRuleModal.visible"
     :index="dnsRuleModal.index"
     :data="dnsRuleModal.data"
@@ -122,7 +121,7 @@
   </v-row>
   <v-row class="rules-section route-explain np-section-card">
     <v-col class="rules-section__heading" cols="12">
-      <div><h2>DNS 命中诊断</h2><p>按当前运行态规则检查域名会使用哪个 DNS 服务器，不会发起真实查询。</p></div>
+      <div><h2>DNS 命中诊断</h2><p>根据已填写条件预测规则，不会发起真实查询；未填写的条件、缓存及实际 DNS 响应可能使结果不同。</p></div>
       <v-btn color="primary" variant="tonal" :loading="explainLoading" @click="runRouteExplain"><v-icon icon="mdi-radar" start />分析</v-btn>
     </v-col>
     <v-col cols="12">
@@ -135,9 +134,11 @@
       <div v-if="explainResult?.dns" class="route-explain__result" :class="{ 'route-explain__result--default': explainResult.dns.defaultUsed }">
         <v-icon icon="mdi-dns-outline" size="22" />
         <div>
-          <strong>{{ explainResult.dns.server ? `使用 ${explainResult.dns.server}` : dnsActionLabel(explainResult.dns) }}</strong>
-          <span>{{ dnsServerSummary(explainResult.dns) }}</span>
-          <small>{{ explainResult.dns.defaultUsed ? '未命中 DNS 分流，使用默认解析器' : `命中第 ${explainResult.dns.ruleIndex + 1} 条 DNS 分流` }}</small>
+          <strong>{{ explainResult.dns.server ? `预测解析器：${explainResult.dns.server}` : dnsActionLabel(explainResult.dns) }}</strong>
+          <span v-if="explainResult.dns.server">{{ dnsServerSummary(explainResult.dns) }}</span>
+          <small>{{ explainResult.dns.actionType === 'indeterminate' ? `第 ${explainResult.dns.ruleIndex + 1} 条规则需要更多信息或真实查询` : explainResult.dns.defaultUsed ? '按已填写条件未命中规则，预测使用默认解析器' : `按已填写条件命中第 ${explainResult.dns.ruleIndex + 1} 条 DNS 分流` }}</small>
+          <small v-if="explainResult.dns.actionType === 'indeterminate'">{{ dnsIndeterminateReason(explainResult.dns.note) }}</small>
+          <small v-if="explainResult.dns.actionType === 'evaluate'">这是中间查询；最终解析器取决于实际 DNS 响应，此处无法确定。</small>
           <code v-if="explainResult.dns.rule">{{ explainResult.dns.rule }}</code>
         </div>
       </div>
@@ -519,9 +520,30 @@ async function runRouteExplain() {
 }
 
 function dnsActionLabel(result: any): string {
+  if (result?.actionType === 'indeterminate') return '无法确定解析器'
+  if (result?.actionType === 'evaluate') return '需要真实查询才能确定'
   if (result?.actionType === 'reject') return '拒绝解析'
   if (result?.actionType === 'predefined') return '使用预定义响应'
   return '未找到可用 DNS 服务器'
+}
+
+function dnsIndeterminateReason(note: unknown): string {
+  const reasons: Record<string, string> = {
+    'DNS rule requires inbound context': '请补选入站后重新分析。',
+    'DNS rule requires user context': '请补选用户后重新分析。',
+    'DNS rule requires network context': '规则需要连接网络类型，当前诊断未提供。',
+    'DNS rule requires protocol context': '规则需要连接协议，当前诊断未提供。',
+    'DNS rule requires source or destination context unavailable to this diagnostic': '规则需要来源或目标信息，当前诊断无法获取。',
+    'DNS rule requires process context unavailable to this diagnostic': '规则需要进程信息，当前诊断无法获取。',
+    'DNS rule requires query metadata unavailable to this diagnostic': '规则需要查询附加信息，当前诊断无法获取。',
+    'DNS rule requires environmental context unavailable to this diagnostic': '规则依赖网络环境，当前诊断无法还原。',
+    'DNS rule set cannot be inspected': '无法检查规则集状态。',
+    'DNS rule set is not loaded': '规则集尚未加载。',
+    'DNS rule set contains conditions requiring runtime context': '规则集包含需要真实连接信息的条件。',
+    'DNS rule set changed during diagnosis': '诊断期间规则集发生更新，请重新分析。',
+    'DNS response-dependent rule requires a real query': '规则依赖 DNS 响应，需要实际查询才能判断。',
+  }
+  return reasons[String(note)] || '缺少规则所需信息，无法预测最终解析器。'
 }
 
 function dnsServerSummary(result: any): string {

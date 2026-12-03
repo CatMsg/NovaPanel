@@ -82,7 +82,13 @@ func (s *LocalRuleSet) Name() string {
 }
 
 func (s *LocalRuleSet) String() string {
-	return strings.Join(F.MapToString(s.rules), " ")
+	return strings.Join(F.MapToString(s.rulesSnapshot()), " ")
+}
+
+func (s *LocalRuleSet) rulesSnapshot() []adapter.HeadlessRule {
+	s.access.RLock()
+	defer s.access.RUnlock()
+	return s.rules
 }
 
 func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
@@ -143,6 +149,7 @@ func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
 	}
 	s.access.Lock()
 	s.rules = rules
+	metadata.Revision = s.metadata.Revision + 1
 	s.metadata = metadata
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
@@ -176,7 +183,10 @@ func (s *LocalRuleSet) DecRef() {
 
 func (s *LocalRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
+		s.access.Lock()
 		s.rules = nil
+		s.metadata.Revision++
+		s.access.Unlock()
 	}
 }
 
@@ -193,14 +203,18 @@ func (s *LocalRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSetU
 }
 
 func (s *LocalRuleSet) Close() error {
+	err := common.Close(common.PtrOrNil(s.watcher))
+	s.access.Lock()
 	s.rules = nil
-	return common.Close(common.PtrOrNil(s.watcher))
+	s.metadata.Revision++
+	s.access.Unlock()
+	return err
 }
 
 func (s *LocalRuleSet) Match(metadata *adapter.InboundContext) bool {
-	return matchAnyHeadlessRule(s.rules, metadata)
+	return matchAnyHeadlessRule(s.rulesSnapshot(), metadata)
 }
 
 func (s *LocalRuleSet) mergeableRule() *DefaultHeadlessRule {
-	return mergeableRuleIn(s.rules)
+	return mergeableRuleIn(s.rulesSnapshot())
 }

@@ -61,9 +61,14 @@ func (s *ServerService) GetPortStatus() map[string]interface{} {
 	}
 
 	errors := append(append([]string(nil), listenErrors...), natErrors...)
-	drift := detectPortDrift(natIPv4, natIPv6, detectFirewallBackend(), errors)
+	backend, backendErr := detectFirewallBackendDetailed()
+	if backendErr != nil {
+		backend = "unknown"
+		errors = append(errors, fmt.Sprintf("firewall backend detection failed: %v", backendErr))
+	}
+	drift := detectPortDrift(natIPv4, natIPv6, backend, errors)
 	result := map[string]interface{}{
-		"backend":       detectFirewallBackend(),
+		"backend":       backend,
 		"captured_at":   time.Now().Format(time.RFC3339),
 		"listeners":     listeners,
 		"nat_ipv4":      natIPv4,

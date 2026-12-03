@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -62,5 +63,29 @@ func TestLocalPanelHealthCheck(t *testing.T) {
 				t.Fatalf("unexpected health result: %v", err)
 			}
 		})
+	}
+}
+
+func TestLocalPanelHealthCheckRejectsOversizedTLSFile(t *testing.T) {
+	certPath := filepath.Join(t.TempDir(), "oversized-cert.pem")
+	file, err := os.Create(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(certPath, 1<<20+1); err != nil {
+		t.Fatal(err)
+	}
+
+	err = probeLocalPanel(map[string]string{
+		"webListen":   "127.0.0.1",
+		"webPort":     "1",
+		"webCertFile": certPath,
+		"webKeyFile":  filepath.Join(t.TempDir(), "unused-key.pem"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "1048576 bytes") {
+		t.Fatalf("expected bounded certificate read error, got %v", err)
 	}
 }

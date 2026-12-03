@@ -93,7 +93,8 @@
               min="0"
               :label="$t('setting.sessionAge')"
               :suffix="$t('date.m')"
-              hide-details
+              :hint="$t('setting.sessionAgeHint')"
+              persistent-hint
               ></v-text-field>
           </v-col>
           <v-col cols="12" sm="6" md="4">

@@ -1,6 +1,8 @@
 package database
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CatMsg/NovaPanel/config"
@@ -19,7 +22,10 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-var db *gorm.DB
+var (
+	dbMu sync.RWMutex
+	db   *gorm.DB
+)
 
 var schemaModels = []any{
 	&model.Setting{},
@@ -90,12 +96,12 @@ func OpenDB(dbPath string) error {
 		sep = "&"
 	}
 	dsn := dbPath + sep + "_busy_timeout=10000&_journal_mode=WAL&_synchronous=NORMAL"
-	db, err = gorm.Open(sqlite.Open(dsn), c)
+	opened, err := gorm.Open(sqlite.Open(dsn), c)
 	if err != nil {
 		return err
 	}
 
-	sqlDB, err := db.DB()
+	sqlDB, err := opened.DB()
 	if err != nil {
 		return err
 	}
@@ -104,7 +110,16 @@ func OpenDB(dbPath string) error {
 	sqlDB.SetConnMaxLifetime(time.Hour)
 
 	if config.IsDebug() {
-		db = db.Debug()
+		opened = opened.Debug()
+	}
+	dbMu.Lock()
+	previous := db
+	db = opened
+	dbMu.Unlock()
+	if previous != nil {
+		if previousSQLDB, err := previous.DB(); err == nil {
+			_ = previousSQLDB.Close()
+		}
 	}
 	return nil
 }
@@ -143,7 +158,8 @@ func InitDB(dbPath string) error {
 	if err != nil {
 		return err
 	}
-	return db.Transaction(func(tx *gorm.DB) error {
+	conn := GetDB()
+	return conn.Transaction(func(tx *gorm.DB) error {
 		existingTables := 0
 		for _, schemaModel := range schemaModels {
 			if tx.Migrator().HasTable(schemaModel) {
@@ -164,6 +180,9 @@ func InitDB(dbPath string) error {
 			if err := createIndexes(tx); err != nil {
 				return err
 			}
+			if _, err := ensureTLSReferenceTriggers(tx); err != nil {
+				return err
+			}
 			return seedFreshDatabase(tx)
 		}
 		if existingTables != len(schemaModels) {
@@ -172,7 +191,10 @@ func InitDB(dbPath string) error {
 		if err := validateSchema(tx); err != nil {
 			return err
 		}
-		return validateIndexes(tx)
+		if err := validateIndexes(tx); err != nil {
+			return err
+		}
+		return migrateLegacyAPITokens(tx)
 	})
 }
 
@@ -185,6 +207,29 @@ func ValidateCurrentSchema(dbPath string) error {
 	}
 	defer closeDB()
 	return validateCurrentSchema(db)
+}
+
+// CheckForeignKeyIntegrity reports the first unresolved SQLite foreign key.
+// SQLite's integrity_check does not include these relational violations.
+func CheckForeignKeyIntegrity(ctx context.Context, conn *sql.DB) error {
+	rows, err := conn.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("database foreign key check failed: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return rows.Err()
+	}
+	var table, parent string
+	var rowID sql.NullInt64
+	var constraintID int
+	if err := rows.Scan(&table, &rowID, &parent, &constraintID); err != nil {
+		return fmt.Errorf("read database foreign key violation: %w", err)
+	}
+	if rowID.Valid {
+		return fmt.Errorf("database foreign key violation: %s row %d references %s (constraint %d)", table, rowID.Int64, parent, constraintID)
+	}
+	return fmt.Errorf("database foreign key violation: %s references %s (constraint %d)", table, parent, constraintID)
 }
 
 // MigrateMasqueIdentityColumns upgrades a database only when the two MASQUE
@@ -235,7 +280,10 @@ func MigrateMasqueIdentityColumns(dbPath string) (bool, error) {
 				return fmt.Errorf("add MASQUE identity column %s: %w", column, err)
 			}
 		}
-		if err := validateCurrentSchema(tx); err != nil {
+		if err := validateSchema(tx); err != nil {
+			return err
+		}
+		if err := validateIndexes(tx); err != nil {
 			return err
 		}
 		applied = true
@@ -311,7 +359,10 @@ func validateCurrentSchema(tx *gorm.DB) error {
 	if err := validateSchema(tx); err != nil {
 		return err
 	}
-	return validateIndexes(tx)
+	if err := validateIndexes(tx); err != nil {
+		return err
+	}
+	return validateTLSReferenceTriggers(tx)
 }
 
 func validateIndexes(tx *gorm.DB) error {
@@ -328,7 +379,7 @@ func seedFreshDatabase(tx *gorm.DB) error {
 		return fmt.Errorf("seed default direct outbound: %w", err)
 	}
 	password := ""
-	if os.Getenv("NOVAS_DEVELOPMENT_DEFAULT_ADMIN") == "1" {
+	if config.IsDevelopmentMode() {
 		password = "admin"
 	} else {
 		var err error
@@ -348,15 +399,20 @@ func seedFreshDatabase(tx *gorm.DB) error {
 }
 
 func GetDB() *gorm.DB {
+	dbMu.RLock()
+	defer dbMu.RUnlock()
 	return db
 }
 
 func CloseDB() error {
-	if db == nil {
+	dbMu.Lock()
+	conn := db
+	db = nil
+	dbMu.Unlock()
+	if conn == nil {
 		return nil
 	}
-	sqlDB, err := db.DB()
-	db = nil
+	sqlDB, err := conn.DB()
 	if err != nil {
 		return err
 	}

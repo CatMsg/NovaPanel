@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	crand "crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,10 @@ import (
 const (
 	fleetSettingKey          = "fleetServers"
 	fleetLastKnownSettingKey = "fleetLastKnown"
+	maxFleetServerIDBytes    = 128
+	maxFleetServerNameBytes  = 256
+	maxFleetServerURLBytes   = 2048
+	maxFleetServerTokenBytes = 4096
 )
 
 type FleetServer struct {
@@ -241,8 +246,8 @@ func (s *FleetService) GetFleetServer(id string) (*FleetServerView, error) {
 }
 
 func (s *FleetService) SaveFleet(inputs []FleetServerInput) error {
-	if len(inputs) > 50 {
-		return common.NewError("服务器数量不能超过 50 台")
+	if len(inputs) > database.MaxFleetServers {
+		return common.NewErrorf("服务器数量不能超过 %d 台", database.MaxFleetServers)
 	}
 
 	old, err := s.loadFleetServers()
@@ -260,6 +265,9 @@ func (s *FleetService) SaveFleet(inputs []FleetServerInput) error {
 		name := strings.TrimSpace(input.Name)
 		if name == "" {
 			return common.NewError("服务器名称不能为空")
+		}
+		if len(name) > maxFleetServerNameBytes || len(input.ID) > maxFleetServerIDBytes || len(input.URL) > maxFleetServerURLBytes || len(input.Token) > maxFleetServerTokenBytes {
+			return common.NewError("服务器名称、ID、地址或令牌超出长度限制")
 		}
 		baseURL, err := normalizeFleetURL(input.URL)
 		if err != nil {
@@ -294,6 +302,9 @@ func (s *FleetService) SaveFleet(inputs []FleetServerInput) error {
 	if err != nil {
 		return err
 	}
+	if len(raw) > database.MaxFleetConfigBytes {
+		return common.NewError("服务器集合配置超出大小限制")
+	}
 	if err := database.WithRetryTx(5, 100*time.Millisecond, func(tx *gorm.DB) error {
 		return tx.Where("key = ?", fleetSettingKey).Assign(model.Setting{Key: fleetSettingKey, Value: string(raw)}).FirstOrCreate(&model.Setting{}).Error
 	}); err != nil {
@@ -309,8 +320,27 @@ func (s *FleetService) SaveFleet(inputs []FleetServerInput) error {
 }
 
 func (s *FleetService) loadFleetServers() ([]FleetServer, error) {
+	db := database.GetDB()
+	if db == nil {
+		return nil, errors.New("database is not initialized")
+	}
+	var storedBytes sql.NullInt64
+	err := db.Raw("SELECT length(CAST(value AS BLOB)) FROM settings WHERE key = ?", fleetSettingKey).Row().Scan(&storedBytes)
+	if database.IsNotFound(err) || errors.Is(err, sql.ErrNoRows) {
+		return []FleetServer{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !storedBytes.Valid {
+		return nil, errors.New("服务器集合配置无效")
+	}
+	if storedBytes.Int64 > database.MaxFleetConfigBytes {
+		return nil, fmt.Errorf("服务器集合配置超过 %d 字节限制", database.MaxFleetConfigBytes)
+	}
+
 	var setting model.Setting
-	err := database.GetDB().Where("key = ?", fleetSettingKey).First(&setting).Error
+	err = db.Where("key = ?", fleetSettingKey).First(&setting).Error
 	if database.IsNotFound(err) {
 		return []FleetServer{}, nil
 	}
@@ -320,9 +350,18 @@ func (s *FleetService) loadFleetServers() ([]FleetServer, error) {
 	if strings.TrimSpace(setting.Value) == "" {
 		return []FleetServer{}, nil
 	}
+	if len(setting.Value) > database.MaxFleetConfigBytes {
+		return nil, fmt.Errorf("服务器集合配置超过 %d 字节限制", database.MaxFleetConfigBytes)
+	}
 	var result []FleetServer
 	if err := json.Unmarshal([]byte(setting.Value), &result); err != nil {
 		return nil, fmt.Errorf("服务器集合配置损坏: %w", err)
+	}
+	if result == nil {
+		return nil, errors.New("服务器集合配置必须是数组")
+	}
+	if len(result) > database.MaxFleetServers {
+		return nil, fmt.Errorf("服务器集合配置超过 %d 台限制", database.MaxFleetServers)
 	}
 	return result, nil
 }
@@ -513,7 +552,17 @@ func (s *FleetService) FleetAction(id, action string) (interface{}, error) {
 		form.Set("action", "update")
 		if action == "update" {
 			result, err := s.fetchFleetAPIRequest(http.MethodPost, config.URL, token, "fleet-action", "", strings.NewReader(form.Encode()))
-			return result.Obj, err
+			if err != nil {
+				return nil, err
+			}
+			status, ok := result.Obj.(map[string]interface{})
+			if !ok {
+				return nil, errors.New("远端未确认更新任务，可能已执行，请先检查更新状态再重试")
+			}
+			if _, ok := status["scheduled"].(bool); !ok {
+				return nil, errors.New("远端未确认更新任务，可能已执行，请先检查更新状态再重试")
+			}
+			return status, nil
 		}
 		result, err := s.fetchFleetAPIRequest(http.MethodPost, config.URL, token, "restartApp", "", nil)
 		if err != nil {

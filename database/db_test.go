@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/CatMsg/NovaPanel/database/model"
@@ -12,6 +13,44 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
+
+func TestGetDBConcurrentCloseAndReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "concurrent-reopen.db")
+	if err := InitDB(path); err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	t.Cleanup(func() { _ = CloseDB() })
+
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for range 4 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			<-start
+			for range 1000 {
+				_ = GetDB()
+			}
+		}()
+	}
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		<-start
+		for range 20 {
+			if err := CloseDB(); err != nil {
+				t.Errorf("close database during concurrent lookup: %v", err)
+				return
+			}
+			if err := OpenDB(path); err != nil {
+				t.Errorf("reopen database during concurrent lookup: %v", err)
+				return
+			}
+		}
+	}()
+	close(start)
+	workers.Wait()
+}
 
 func TestOpenDBCreatesPrivateDatabaseStorage(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private-db")

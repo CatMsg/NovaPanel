@@ -123,16 +123,24 @@ const router = createRouter({
 
 const DEFAULT_TITLE = 'NovaPanel'
 let intervalId: ReturnType<typeof setInterval> | undefined
-let authCheckPromise: Promise<boolean> | null = null
+type AuthStatus = {
+  authenticated: boolean
+  credentialChangeRequired: boolean
+}
+
+let authCheckPromise: Promise<AuthStatus> | null = null
 let currentIntervalMs: number | null = null
 let dataLoadInFlight = false
 let stopVisibilityListener: (() => void) | null = null
 
-const checkAuth = async () => {
+const checkAuth = async (): Promise<AuthStatus> => {
   if (!authCheckPromise) {
     authCheckPromise = api.get('api/checkLogin')
-      .then((resp) => resp.data?.success === true)
-      .catch(() => false)
+      .then((resp) => ({
+        authenticated: resp.data?.success === true,
+        credentialChangeRequired: resp.data?.obj?.required === true,
+      }))
+      .catch(() => ({ authenticated: false, credentialChangeRequired: false }))
       .finally(() => {
         authCheckPromise = null
       })
@@ -207,18 +215,22 @@ const syncLoadDataInterval = async (to: any) => {
 
 // Navigation guard to check authentication state
 router.beforeEach(async (to) => {
-  const isAuthenticated = await checkAuth()
+  const auth = await checkAuth()
 
   // If the route requires authentication and the user is not authenticated, redirect to /login
-  if (to.meta.requiresAuth && !isAuthenticated) {
+  if (to.meta.requiresAuth && !auth.authenticated) {
     return '/login'
   }
-  if (to.path === '/login' && isAuthenticated) {
+  if (auth.authenticated && auth.credentialChangeRequired) {
+    stopLoadDataInterval()
+    return to.path === '/login' ? undefined : '/login'
+  }
+  if (to.path === '/login' && auth.authenticated) {
     // If already authenticated and visiting /login, redirect to '/'
     return '/'
   }
 
-  if (!isAuthenticated || to.path === '/login') {
+  if (!auth.authenticated || to.path === '/login') {
     stopLoadDataInterval()
     return
   }

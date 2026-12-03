@@ -14,18 +14,20 @@ import (
 )
 
 const (
-	loginGuardScript  = "scripts/login-guard.sh"
-	loginGuardJail    = "novapanel"
-	loginGuardTimeout = 30 * time.Second
+	loginGuardScript        = "scripts/login-guard.sh"
+	loginGuardJail          = "novapanel"
+	loginGuardTimeout       = 30 * time.Second
+	loginBanDurationSeconds = 3600
 )
 
 type LoginProtectionStatus struct {
-	Supported bool     `json:"supported"`
-	Installed bool     `json:"installed"`
-	Active    bool     `json:"active"`
-	Jail      string   `json:"jail"`
-	BannedIPs []string `json:"bannedIps"`
-	Error     string   `json:"error,omitempty"`
+	Supported      bool     `json:"supported"`
+	Installed      bool     `json:"installed"`
+	Active         bool     `json:"active"`
+	BanTimeSeconds int      `json:"banTimeSeconds"`
+	Jail           string   `json:"jail"`
+	BannedIPs      []string `json:"bannedIps"`
+	Error          string   `json:"error,omitempty"`
 }
 
 type LoginGuardService struct {
@@ -95,7 +97,20 @@ func (s *LoginGuardService) SyncLoginProtection() error {
 		return err
 	}
 	_, err = runCommandOutput(loginGuardTimeout, "bash", loginGuardScriptPath(), "sync", strconv.Itoa(port), allowlist)
-	return formatExternalCommandError("login protection sync failed", err)
+	if err != nil {
+		return formatExternalCommandError("login protection sync failed", err)
+	}
+	status := s.GetLoginProtectionStatus()
+	if !status.Active {
+		return fmt.Errorf("login protection sync verification failed: %s", status.Error)
+	}
+	if status.Error != "" {
+		return fmt.Errorf("login protection sync verification failed: %s", status.Error)
+	}
+	if status.BanTimeSeconds != loginBanDurationSeconds {
+		return fmt.Errorf("login protection ban duration is %d seconds, want %d", status.BanTimeSeconds, loginBanDurationSeconds)
+	}
+	return nil
 }
 
 func (s *LoginGuardService) GetLoginProtectionStatus() LoginProtectionStatus {
@@ -118,7 +133,27 @@ func (s *LoginGuardService) GetLoginProtectionStatus() LoginProtectionStatus {
 	}
 	status.Active = true
 	status.BannedIPs = parseFail2banBannedIPs(string(output))
+	status.BanTimeSeconds, err = getLoginBanTimeSeconds()
+	if err != nil {
+		status.Error = err.Error()
+	}
 	return status
+}
+
+func getLoginBanTimeSeconds() (int, error) {
+	output, err := runCommandOutput(5*time.Second, "fail2ban-client", "get", loginGuardJail, "bantime")
+	if err != nil {
+		return 0, formatExternalCommandError("read active Fail2ban ban duration", err)
+	}
+	return parseLoginBanDuration(string(output))
+}
+
+func parseLoginBanDuration(output string) (int, error) {
+	seconds, err := strconv.Atoi(strings.TrimSpace(output))
+	if err != nil {
+		return 0, fmt.Errorf("parse active Fail2ban ban duration: %w", err)
+	}
+	return seconds, nil
 }
 
 func parseFail2banBannedIPs(output string) []string {

@@ -6,20 +6,33 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/op/go-logging"
 )
 
+const (
+	logBufferMaxEntries = 10240
+	logBufferMaxBytes   = 4 << 20
+	maxLogMessageBytes  = 4 << 10
+	truncatedLogSuffix  = " ... [truncated]"
+)
+
+type bufferedLog struct {
+	time  string
+	level logging.Level
+	log   string
+}
+
 var (
 	// CLI commands can use service code before the application configures its
 	// final backend. Keep the package logger valid during that bootstrap phase.
-	logger    atomic.Pointer[logging.Logger]
-	logBuffer []struct {
-		time  string
-		level logging.Level
-		log   string
-	}
-	logBufferMu sync.RWMutex
+	logger         atomic.Pointer[logging.Logger]
+	logBuffer      = make([]bufferedLog, logBufferMaxEntries)
+	logBufferStart int
+	logBufferCount int
+	logBufferBytes int
+	logBufferMu    sync.RWMutex
 )
 
 func init() {
@@ -67,72 +80,101 @@ func GetLogger() *logging.Logger {
 }
 
 func Debug(args ...interface{}) {
-	GetLogger().Debug(args...)
-	addToBuffer("DEBUG", fmt.Sprint(args...))
+	emit("DEBUG", fmt.Sprint(args...))
 }
 
 func Debugf(format string, args ...interface{}) {
-	GetLogger().Debugf(format, args...)
-	addToBuffer("DEBUG", fmt.Sprintf(format, args...))
+	emit("DEBUG", fmt.Sprintf(format, args...))
 }
 
 func Info(args ...interface{}) {
-	GetLogger().Info(args...)
-	addToBuffer("INFO", fmt.Sprint(args...))
+	emit("INFO", fmt.Sprint(args...))
 }
 
 func Infof(format string, args ...interface{}) {
-	GetLogger().Infof(format, args...)
-	addToBuffer("INFO", fmt.Sprintf(format, args...))
+	emit("INFO", fmt.Sprintf(format, args...))
 }
 
 func Warning(args ...interface{}) {
-	GetLogger().Warning(args...)
-	addToBuffer("WARNING", fmt.Sprint(args...))
+	emit("WARNING", fmt.Sprint(args...))
 }
 
 func Warningf(format string, args ...interface{}) {
-	GetLogger().Warningf(format, args...)
-	addToBuffer("WARNING", fmt.Sprintf(format, args...))
+	emit("WARNING", fmt.Sprintf(format, args...))
 }
 
 // AuditWarningf writes security events directly to stderr so systemd-journald
 // reliably associates them with novas.service for Fail2ban matching.
 func AuditWarningf(format string, args ...interface{}) {
-	message := fmt.Sprintf(format, args...)
+	message := truncateLogMessage(fmt.Sprintf(format, args...))
 	fmt.Fprintln(os.Stderr, "WARNING - "+message)
 	addToBuffer("WARNING", message)
 }
 
 func Error(args ...interface{}) {
-	GetLogger().Error(args...)
-	addToBuffer("ERROR", fmt.Sprint(args...))
+	emit("ERROR", fmt.Sprint(args...))
 }
 
 func Errorf(format string, args ...interface{}) {
-	GetLogger().Errorf(format, args...)
-	addToBuffer("ERROR", fmt.Sprintf(format, args...))
+	emit("ERROR", fmt.Sprintf(format, args...))
 }
 
-func addToBuffer(level string, newLog string) {
+func emit(level, message string) {
+	message = truncateLogMessage(message)
+	activeLogger := GetLogger()
+	switch level {
+	case "DEBUG":
+		activeLogger.Debug(message)
+	case "INFO":
+		activeLogger.Info(message)
+	case "WARNING":
+		activeLogger.Warning(message)
+	case "ERROR":
+		activeLogger.Error(message)
+	}
+	addToBuffer(level, message)
+}
+
+func truncateLogMessage(message string) string {
+	if len(message) <= maxLogMessageBytes {
+		return message
+	}
+	end := maxLogMessageBytes - len(truncatedLogSuffix)
+	for end > 0 && !utf8.RuneStart(message[end]) {
+		end--
+	}
+	return message[:end] + truncatedLogSuffix
+}
+
+func addToBuffer(level, newLog string) {
+	newLog = truncateLogMessage(newLog)
 	logBufferMu.Lock()
 	defer logBufferMu.Unlock()
 
+	logLevel, _ := logging.LogLevel(level)
 	t := time.Now()
-	if len(logBuffer) >= 10240 {
-		logBuffer = logBuffer[1:]
+	if logBufferCount == logBufferMaxEntries {
+		evictOldestLog()
 	}
 
-	logLevel, _ := logging.LogLevel(level)
-	logBuffer = append(logBuffer, struct {
-		time  string
-		level logging.Level
-		log   string
-	}{
+	index := (logBufferStart + logBufferCount) % logBufferMaxEntries
+	logBuffer[index] = bufferedLog{
 		time:  t.Format("2006/01/02 15:04:05"),
 		level: logLevel,
 		log:   newLog,
-	})
+	}
+	logBufferCount++
+	logBufferBytes += len(newLog)
+	for logBufferBytes > logBufferMaxBytes && logBufferCount > 0 {
+		evictOldestLog()
+	}
+}
+
+func evictOldestLog() {
+	logBufferBytes -= len(logBuffer[logBufferStart].log)
+	logBuffer[logBufferStart] = bufferedLog{}
+	logBufferStart = (logBufferStart + 1) % logBufferMaxEntries
+	logBufferCount--
 }
 
 func GetLogs(c int, level string) []string {
@@ -147,9 +189,10 @@ func GetLogs(c int, level string) []string {
 	var output []string
 	logLevel, _ := logging.LogLevel(level)
 
-	for i := len(logBuffer) - 1; i >= 0 && len(output) < c; i-- {
-		if logBuffer[i].level <= logLevel {
-			output = append(output, fmt.Sprintf("%s %s - %s", logBuffer[i].time, logBuffer[i].level, logBuffer[i].log))
+	for i := logBufferCount - 1; i >= 0 && len(output) < c; i-- {
+		index := (logBufferStart + i) % logBufferMaxEntries
+		if logBuffer[index].level <= logLevel {
+			output = append(output, fmt.Sprintf("%s %s - %s", logBuffer[index].time, logBuffer[index].level, logBuffer[index].log))
 		}
 	}
 	return output

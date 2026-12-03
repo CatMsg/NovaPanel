@@ -174,7 +174,7 @@ interface HealthCheck { id: string; title: string; status: string; summary: stri
 interface HealthReport { status: string; checkedAt: string; durationMs: number; summary: Record<string, number>; checks: HealthCheck[]; diagnostics: Record<string, unknown> }
 interface AlertSettings { enabled: boolean; telegramToken: string; telegramTokenSet: boolean; telegramChatId: string; intervalMinutes: number; cooldownMinutes: number; language: string }
 interface PortDriftIssue { id: string; type: string; severity: string; scope?: string; family?: string; protocol?: string; port?: string; to_ports?: string; owner_tag?: string; detail: string; repairable: boolean }
-interface LoginProtectionStatus { supported: boolean; installed: boolean; active: boolean; jail: string; bannedIps: string[]; error?: string }
+interface LoginProtectionStatus { supported: boolean; installed: boolean; active: boolean; banTimeSeconds: number; jail: string; bannedIps: string[]; error?: string }
 
 const router = useRouter()
 const t = i18n.global.t

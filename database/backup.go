@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,6 +32,15 @@ import (
 const MaxDatabaseBackupSize int64 = 1 << 30
 const restoreValidationTimeout = 3 * time.Minute
 const maxRestoreTLSFileSize int64 = 4 << 20
+const MaxRestoreSettingValueBytes int64 = 32 << 20
+const maxRestoreSettingsTotalBytes int64 = 64 << 20
+const MaxRestoreJSONColumnBytes int64 = 32 << 20
+const maxRestoreSettingsRows int64 = 10000
+const maxRestoreSettingKeyBytes int64 = 4 << 10
+
+// RestoreSnapshotConfigValidator checks generated runtime configuration from
+// an isolated restore copy before it can replace the live database.
+type RestoreSnapshotConfigValidator func(context.Context, string) error
 
 var requestRestartAfterDatabaseRestore = SendSighup
 
@@ -60,7 +70,12 @@ func CreateDBBackupContext(ctx context.Context, exclude string) (string, func(),
 		removeSQLiteSidecars(dbPath)
 		_ = os.Remove(dir)
 	}
-	if err := db.WithContext(ctx).Exec("VACUUM INTO ?", dbPath).Error; err != nil {
+	conn := GetDB()
+	if conn == nil {
+		cleanup()
+		return "", nil, errors.New("database is not initialized")
+	}
+	if err := conn.WithContext(ctx).Exec("VACUUM INTO ?", dbPath).Error; err != nil {
 		cleanup()
 		return "", nil, err
 	}
@@ -220,18 +235,56 @@ func RehearseDB(ctx context.Context, path string) (map[string]int64, error) {
 		}
 		report[table] = count
 	}
-	settingRows, err := conn.QueryContext(ctx, "SELECT key FROM settings")
+	var fleetConfigBytes sql.NullInt64
+	var fleetConfigCount int64
+	err = conn.QueryRowContext(ctx, "SELECT count(*), MAX(length(CAST(value AS BLOB))) FROM settings WHERE key = ?", "fleetServers").Scan(&fleetConfigCount, &fleetConfigBytes)
+	if err == nil {
+		if fleetConfigCount > 0 && !fleetConfigBytes.Valid {
+			return nil, errors.New("backup fleet configuration is invalid")
+		}
+		if fleetConfigBytes.Valid && fleetConfigBytes.Int64 > MaxFleetConfigBytes {
+			return nil, fmt.Errorf("backup fleet configuration exceeds %d bytes", MaxFleetConfigBytes)
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.New("backup fleet configuration inspection failed")
+	}
+	requiredSettingKeys := CurrentRequiredSettingKeys()
+	settingPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(requiredSettingKeys)), ",")
+	settingArgs := make([]any, len(requiredSettingKeys))
+	for index, key := range requiredSettingKeys {
+		settingArgs[index] = key
+	}
+	var settingsRows, settingsTotalBytes, largestSettingBytes, largestSettingKeyBytes int64
+	settingsSizeQuery := "SELECT count(*), COALESCE(SUM(length(CAST(COALESCE(key, '') AS BLOB)) + length(CAST(COALESCE(value, '') AS BLOB))), 0), COALESCE(MAX(length(CAST(COALESCE(value, '') AS BLOB))), 0), COALESCE(MAX(length(CAST(COALESCE(key, '') AS BLOB))), 0) FROM settings"
+	if err := conn.QueryRowContext(ctx, settingsSizeQuery).Scan(&settingsRows, &settingsTotalBytes, &largestSettingBytes, &largestSettingKeyBytes); err != nil {
+		return nil, errors.New("backup settings size inspection failed")
+	}
+	if settingsRows > maxRestoreSettingsRows {
+		return nil, fmt.Errorf("backup settings exceed %d rows", maxRestoreSettingsRows)
+	}
+	if largestSettingBytes > MaxRestoreSettingValueBytes {
+		return nil, fmt.Errorf("backup setting exceeds %d bytes", MaxRestoreSettingValueBytes)
+	}
+	if largestSettingKeyBytes > maxRestoreSettingKeyBytes {
+		return nil, fmt.Errorf("backup setting key exceeds %d bytes", maxRestoreSettingKeyBytes)
+	}
+	if settingsTotalBytes > maxRestoreSettingsTotalBytes {
+		return nil, fmt.Errorf("backup settings exceed %d bytes", maxRestoreSettingsTotalBytes)
+	}
+	settingRows, err := conn.QueryContext(ctx, "SELECT key, value FROM settings WHERE key IN ("+settingPlaceholders+")", settingArgs...)
 	if err != nil {
 		return nil, errors.New("backup settings inspection failed")
 	}
 	presentSettings := make(map[string]struct{})
+	settingValues := make(map[string]string)
 	for settingRows.Next() {
-		var key string
-		if err := settingRows.Scan(&key); err != nil {
+		var key, value string
+		if err := settingRows.Scan(&key, &value); err != nil {
 			_ = settingRows.Close()
 			return nil, errors.New("backup settings inspection failed")
 		}
 		presentSettings[key] = struct{}{}
+		settingValues[key] = value
 	}
 	if err := settingRows.Err(); err != nil {
 		_ = settingRows.Close()
@@ -240,13 +293,50 @@ func RehearseDB(ctx context.Context, path string) (map[string]int64, error) {
 	if err := settingRows.Close(); err != nil {
 		return nil, errors.New("backup settings inspection failed")
 	}
-	for _, key := range []string{
-		"remoteBackupConfig", "remoteBackupOwner", "remoteBackupState",
-		"webCertFile", "webKeyFile", "webDomain", "subCertFile", "subKeyFile", "subDomain",
-		"maintenanceMode",
-	} {
+	for _, key := range requiredSettingKeys {
 		if _, exists := presentSettings[key]; !exists {
 			return nil, fmt.Errorf("backup settings are incomplete: missing %s", key)
+		}
+	}
+	if err := validateBackupJSONColumns(ctx, conn); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(settingValues["secret"]) == "" {
+		return nil, errors.New("backup session signing secret is empty")
+	}
+	if _, err := time.LoadLocation(strings.TrimSpace(settingValues["timeLocation"])); err != nil {
+		return nil, errors.New("backup time zone setting is invalid")
+	}
+	webPort, webPortErr := strconv.Atoi(settingValues["webPort"])
+	subPort, subPortErr := strconv.Atoi(settingValues["subPort"])
+	if webPortErr != nil || subPortErr != nil || webPort < 1 || webPort > 65535 || subPort < 1 || subPort > 65535 || webPort == subPort {
+		return nil, errors.New("backup panel ports are invalid")
+	}
+	for _, key := range []string{"webPath", "subPath"} {
+		path := config.NormalizeRoutePathPrefix(settingValues[key])
+		if err := config.ValidateRoutePathPrefix(path); err != nil {
+			return nil, fmt.Errorf("backup %s is invalid", key)
+		}
+	}
+	var storedConfig map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(settingValues["config"]), &storedConfig); err != nil || storedConfig == nil {
+		return nil, errors.New("backup sing-box base config is invalid")
+	}
+	for _, setting := range []struct {
+		key  string
+		kind backupJSONKind
+	}{
+		{key: "remoteBackupConfig", kind: backupJSONObject},
+		{key: "remoteBackupState", kind: backupJSONObject},
+		{key: "outboundFailover", kind: backupJSONArray},
+		{key: "subJsonExt", kind: backupJSONObject},
+	} {
+		value := strings.TrimSpace(settingValues[setting.key])
+		if value != "" && !validBackupJSON([]byte(value), setting.kind) {
+			return nil, fmt.Errorf("backup %s setting is invalid", setting.key)
+		}
+		if value != "" && !validBackupJSONSetting(setting.key, []byte(value)) {
+			return nil, fmt.Errorf("backup %s setting is invalid", setting.key)
 		}
 	}
 	rows, err := conn.QueryContext(ctx, "SELECT value FROM settings WHERE key = ?", "fleetServers")
@@ -263,12 +353,18 @@ func RehearseDB(ctx context.Context, path string) (map[string]int64, error) {
 			return nil, errors.New("backup settings inspection failed")
 		}
 		if value := strings.TrimSpace(raw.String); value != "" {
+			if len(value) > MaxFleetConfigBytes {
+				return nil, fmt.Errorf("backup fleet configuration exceeds %d bytes", MaxFleetConfigBytes)
+			}
 			var fleet []map[string]interface{}
 			if err := json.Unmarshal([]byte(value), &fleet); err != nil {
 				return nil, errors.New("backup fleet configuration is invalid")
 			}
 			if fleet == nil {
 				return nil, errors.New("backup fleet configuration must be an array")
+			}
+			if len(fleet) > MaxFleetServers {
+				return nil, fmt.Errorf("backup fleet configuration exceeds %d servers", MaxFleetServers)
 			}
 		}
 	}
@@ -281,6 +377,198 @@ func RehearseDB(ctx context.Context, path string) (map[string]int64, error) {
 	return report, nil
 }
 
+type backupJSONKind uint8
+
+const (
+	backupJSONAny backupJSONKind = iota
+	backupJSONObject
+	backupJSONArray
+)
+
+type backupJSONColumn struct {
+	table  string
+	column string
+	kind   backupJSONKind
+}
+
+var backupJSONColumns = []backupJSONColumn{
+	{table: "tls", column: "server", kind: backupJSONObject},
+	{table: "tls", column: "client", kind: backupJSONObject},
+	{table: "inbounds", column: "addrs", kind: backupJSONArray},
+	{table: "inbounds", column: "out_json", kind: backupJSONObject},
+	{table: "inbounds", column: "options", kind: backupJSONObject},
+	{table: "outbounds", column: "options", kind: backupJSONObject},
+	{table: "services", column: "options", kind: backupJSONObject},
+	{table: "endpoints", column: "options", kind: backupJSONObject},
+	{table: "endpoints", column: "ext", kind: backupJSONObject},
+	{table: "clients", column: "config", kind: backupJSONObject},
+	{table: "clients", column: "inbounds", kind: backupJSONArray},
+	{table: "clients", column: "links", kind: backupJSONArray},
+	{table: "clients", column: "history", kind: backupJSONArray},
+	{table: "changes", column: "obj", kind: backupJSONAny},
+}
+
+// Empty and JSON null values are retained for compatibility with older rows.
+// Non-empty values must match the root JSON type consumed by the panel.
+func validateBackupJSONColumns(ctx context.Context, conn *sql.DB) error {
+	if err := validateBackupJSONColumnSizes(ctx, conn); err != nil {
+		return err
+	}
+	for _, field := range backupJSONColumns {
+		query := "SELECT " + field.column + " FROM " + field.table
+		rows, err := conn.QueryContext(ctx, query)
+		if err != nil {
+			return errors.New("backup configuration inspection failed")
+		}
+		for rows.Next() {
+			if err := ctx.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			var raw []byte
+			if err := rows.Scan(&raw); err != nil {
+				_ = rows.Close()
+				return errors.New("backup configuration inspection failed")
+			}
+			if len(bytes.TrimSpace(raw)) > 0 && (!validBackupJSON(raw, field.kind) || !validBackupJSONColumnValue(field, raw)) {
+				_ = rows.Close()
+				return fmt.Errorf("backup %s.%s JSON is invalid", field.table, field.column)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return errors.New("backup configuration inspection failed")
+		}
+		if err := rows.Close(); err != nil {
+			return errors.New("backup configuration inspection failed")
+		}
+	}
+	return nil
+}
+
+// Check stored byte lengths in SQLite before scanning JSON blobs into Go memory.
+func validateBackupJSONColumnSizes(ctx context.Context, conn *sql.DB) error {
+	tableFields := make(map[string][]backupJSONColumn)
+	var tables []string
+	for _, field := range backupJSONColumns {
+		if _, ok := tableFields[field.table]; !ok {
+			tables = append(tables, field.table)
+		}
+		tableFields[field.table] = append(tableFields[field.table], field)
+	}
+	for _, table := range tables {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		fields := tableFields[table]
+		expressions := make([]string, len(fields))
+		maxBytes := make([]sql.NullInt64, len(fields))
+		destinations := make([]any, len(fields))
+		for index, field := range fields {
+			expressions[index] = "MAX(length(CAST(" + field.column + " AS BLOB)))"
+			destinations[index] = &maxBytes[index]
+		}
+		query := "SELECT " + strings.Join(expressions, ", ") + " FROM " + table
+		if err := conn.QueryRowContext(ctx, query).Scan(destinations...); err != nil {
+			return errors.New("backup configuration size inspection failed")
+		}
+		for index, size := range maxBytes {
+			if size.Valid && size.Int64 > MaxRestoreJSONColumnBytes {
+				field := fields[index]
+				return fmt.Errorf("backup %s.%s exceeds %d bytes", field.table, field.column, MaxRestoreJSONColumnBytes)
+			}
+		}
+	}
+	return nil
+}
+
+func validBackupJSONColumnValue(field backupJSONColumn, raw []byte) bool {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return true
+	}
+	switch field.table + "." + field.column {
+	case "inbounds.addrs":
+		var addresses []map[string]json.RawMessage
+		return json.Unmarshal(raw, &addresses) == nil
+	case "clients.config":
+		var config map[string]map[string]json.RawMessage
+		return json.Unmarshal(raw, &config) == nil
+	case "clients.inbounds":
+		var inboundIDs []uint
+		return json.Unmarshal(raw, &inboundIDs) == nil
+	case "clients.links":
+		var links []struct {
+			Type   string `json:"type"`
+			Remark string `json:"remark"`
+			URI    string `json:"uri"`
+		}
+		return json.Unmarshal(raw, &links) == nil
+	case "clients.history":
+		var history []model.ClientHistoryEntry
+		return json.Unmarshal(raw, &history) == nil
+	default:
+		return true
+	}
+}
+
+func validBackupJSONSetting(key string, raw []byte) bool {
+	switch key {
+	case "remoteBackupConfig":
+		var value struct {
+			Enabled         bool   `json:"enabled"`
+			IntervalMinutes int    `json:"intervalMinutes"`
+			Retention       int    `json:"retention"`
+			Destination     string `json:"destination"`
+			Username        string `json:"username"`
+			Password        string `json:"password"`
+		}
+		return json.Unmarshal(raw, &value) == nil
+	case "remoteBackupState":
+		var value struct {
+			LastOperation    string    `json:"lastOperation"`
+			LastStartedAt    time.Time `json:"lastStartedAt"`
+			LastFinishedAt   time.Time `json:"lastFinishedAt"`
+			LastSuccessAt    time.Time `json:"lastSuccessAt"`
+			LastArtifact     string    `json:"lastArtifact"`
+			NextDueAt        time.Time `json:"nextDueAt"`
+			LastError        string    `json:"lastError"`
+			RetentionWarning string    `json:"retentionWarning"`
+		}
+		return json.Unmarshal(raw, &value) == nil
+	case "outboundFailover":
+		var policies []struct {
+			Tag               string   `json:"tag"`
+			Members           []string `json:"members"`
+			TestURL           string   `json:"testUrl"`
+			IntervalSeconds   int      `json:"intervalSeconds"`
+			FailureThreshold  int      `json:"failureThreshold"`
+			RecoveryThreshold int      `json:"recoveryThreshold"`
+			Enabled           bool     `json:"enabled"`
+		}
+		return json.Unmarshal(raw, &policies) == nil
+	default:
+		return true
+	}
+}
+
+func validBackupJSON(raw []byte, kind backupJSONKind) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if !json.Valid(trimmed) {
+		return false
+	}
+	if bytes.Equal(trimmed, []byte("null")) || kind == backupJSONAny {
+		return true
+	}
+	switch kind {
+	case backupJSONObject:
+		return len(trimmed) > 0 && trimmed[0] == '{'
+	case backupJSONArray:
+		return len(trimmed) > 0 && trimmed[0] == '['
+	default:
+		return true
+	}
+}
+
 func ImportDB(file multipart.File) error {
 	return ImportDBWithMaintenance(file, false)
 }
@@ -288,6 +576,12 @@ func ImportDB(file multipart.File) error {
 // ImportDBWithMaintenance preserves an existing pause in the replacement
 // before the live connection is closed. Only the API captures lifecycle state.
 func ImportDBWithMaintenance(file multipart.File, preserveMaintenance bool) error {
+	return ImportDBWithMaintenanceAndValidator(file, preserveMaintenance, nil)
+}
+
+// ImportDBWithMaintenanceAndValidator validates the generated runtime config
+// on the isolated restore copy before touching the live database.
+func ImportDBWithMaintenanceAndValidator(file multipart.File, preserveMaintenance bool, validator RestoreSnapshotConfigValidator) error {
 	// Check if the file is a SQLite database
 	isValidDb, err := IsSQLiteDB(file)
 	if err != nil {
@@ -329,7 +623,7 @@ func ImportDBWithMaintenance(file multipart.File, preserveMaintenance bool) erro
 		return common.NewErrorf("Error closing temporary db: %v", err)
 	}
 
-	if err := validateAndSanitizeRestoreDB(tempPath); err != nil {
+	if err := validateAndSanitizeRestoreDBWithValidator(tempPath, validator); err != nil {
 		return common.NewErrorf("备份校验失败: %v", err)
 	}
 
@@ -348,7 +642,12 @@ func ImportDBWithMaintenance(file multipart.File, preserveMaintenance bool) erro
 			return common.NewError("Error preserving maintenance state in replacement db")
 		}
 	}
-	if err := AdvanceRestoredAuthSessionEpoch(db, newDb); err != nil {
+	liveDB := GetDB()
+	if liveDB == nil {
+		_ = newSQLDB.Close()
+		return errors.New("database is not initialized")
+	}
+	if err := AdvanceRestoredAuthSessionEpoch(liveDB, newDb); err != nil {
 		_ = newSQLDB.Close()
 		return common.NewError("Error advancing restored authentication session epoch")
 	}
@@ -357,33 +656,20 @@ func ImportDBWithMaintenance(file multipart.File, preserveMaintenance bool) erro
 	}
 
 	// Flush and close the live DB only after the replacement has passed all validation.
-	if err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error; err != nil {
+	if err := liveDB.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error; err != nil {
 		return common.NewErrorf("Error checkpointing current db: %v", err)
 	}
-	oldDB, oldDBErr := db.DB()
-	if oldDBErr != nil {
-		return common.NewErrorf("Error opening current db: %v", oldDBErr)
-	}
-	if err := oldDB.Close(); err != nil {
-		return common.NewErrorf("Error closing current db: %v", err)
+	if err := CloseDB(); err != nil {
+		reopenErr := InitDB(dbPath)
+		return errors.Join(common.NewErrorf("Error closing current db: %v", err), reopenErr)
 	}
 	removeSQLiteSidecars(dbPath)
 
 	// Backup the current database for fallback
 	fallbackPath := fmt.Sprintf("%s.backup", dbPath)
-	// Remove the existing fallback file (if any)
-	_, err = os.Stat(fallbackPath)
-	if err == nil {
-		errRemove := os.Remove(fallbackPath)
-		if errRemove != nil {
-			reopenErr := InitDB(dbPath)
-			return errors.Join(common.NewErrorf("Error removing existing fallback db file: %v", errRemove), reopenErr)
-		}
-	}
-	removeSQLiteSidecars(fallbackPath)
-	// Move the current database to the fallback location
-	err = os.Rename(dbPath, fallbackPath)
-	if err != nil {
+	// Rename replaces an existing fallback atomically on the supported Linux/macOS
+	// platforms. Do not delete the only previous recovery point before this succeeds.
+	if err := moveCurrentDatabaseToFallback(dbPath); err != nil {
 		reopenErr := InitDB(dbPath)
 		return errors.Join(common.NewErrorf("Error backing up current db file: %v", err), reopenErr)
 	}
@@ -400,7 +686,7 @@ func ImportDBWithMaintenance(file multipart.File, preserveMaintenance bool) erro
 		restoreErr := restoreFallbackDatabase(dbPath, fallbackPath)
 		return errors.Join(common.NewErrorf("Error opening restored db: %v", err), restoreErr)
 	}
-	if err := db.Transaction(func(tx *gorm.DB) error {
+	if err := GetDB().Transaction(func(tx *gorm.DB) error {
 		return RotateAuthSessionEpoch(tx)
 	}); err != nil {
 		restoreErr := restoreFallbackDatabase(dbPath, fallbackPath)
@@ -429,6 +715,15 @@ func createRestoreTempFile(dbPath string) (*os.File, error) {
 	return os.CreateTemp(filepath.Dir(dbPath), pattern)
 }
 
+func moveCurrentDatabaseToFallback(dbPath string) error {
+	fallbackPath := dbPath + ".backup"
+	if err := os.Rename(dbPath, fallbackPath); err != nil {
+		return err
+	}
+	removeSQLiteSidecars(fallbackPath)
+	return nil
+}
+
 func preserveRestoreMaintenance(conn *gorm.DB) error {
 	return conn.Transaction(func(tx *gorm.DB) error {
 		result := tx.Model(&model.Setting{}).Where("key = ?", "maintenanceMode").Update("value", "true")
@@ -451,11 +746,7 @@ func removeSQLiteSidecars(path string) {
 }
 
 func restoreFallbackDatabase(dbPath, fallbackPath string) error {
-	if db != nil {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	}
+	_ = CloseDB()
 	if err := os.Remove(dbPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return common.NewErrorf("Error removing failed restored db: %v", err)
 	}
@@ -473,12 +764,19 @@ func restoreFallbackDatabase(dbPath, fallbackPath string) error {
 // replace the live database. This keeps a bad backup from taking the panel
 // offline and removes machine-specific TLS paths that cannot work locally.
 func validateAndSanitizeRestoreDB(path string) error {
+	return validateAndSanitizeRestoreDBWithValidator(path, nil)
+}
+
+func validateAndSanitizeRestoreDBWithValidator(path string, validator RestoreSnapshotConfigValidator) error {
 	ctx, cancel := context.WithTimeout(context.Background(), restoreValidationTimeout)
 	defer cancel()
 	// Import and rehearsal share the same read-only acceptance gate. Only a
 	// real restore may subsequently sanitize machine-specific TLS paths.
 	if _, err := RehearseDB(ctx, path); err != nil {
 		return err
+	}
+	if _, err := MigrateOptionalTLSReferences(path); err != nil {
+		return fmt.Errorf("migrate optional TLS references in restore copy: %w", err)
 	}
 	conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 	if err != nil {
@@ -489,10 +787,13 @@ func validateAndSanitizeRestoreDB(path string) error {
 		return err
 	}
 	defer sqlDB.Close()
+	if err := CheckForeignKeyIntegrity(ctx, sqlDB); err != nil {
+		return err
+	}
 	conn = conn.WithContext(ctx)
 
 	var settings []model.Setting
-	if err := conn.Find(&settings).Error; err != nil {
+	if err := conn.Where("key IN ?", []string{"webCertFile", "webKeyFile", "webDomain", "subCertFile", "subKeyFile", "subDomain"}).Find(&settings).Error; err != nil {
 		return err
 	}
 	values := make(map[string]string, len(settings))
@@ -524,24 +825,34 @@ func validateAndSanitizeRestoreDB(path string) error {
 			updates[settings.cert], updates[settings.key], updates[settings.domain] = "", "", ""
 		}
 	}
-	if len(updates) == 0 {
-		return nil
-	}
-	return conn.Transaction(func(tx *gorm.DB) error {
-		for key, value := range updates {
-			result := tx.Model(&model.Setting{}).Where("key = ?", key).Update("value", value)
-			if result.Error != nil {
-				return result.Error
+	if len(updates) > 0 {
+		if err := conn.Transaction(func(tx *gorm.DB) error {
+			for key, value := range updates {
+				result := tx.Model(&model.Setting{}).Where("key = ?", key).Update("value", value)
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected == 0 {
+					return fmt.Errorf("backup settings are incomplete: missing %s", key)
+				}
 			}
-			if result.RowsAffected == 0 {
-				return fmt.Errorf("backup settings are incomplete: missing %s", key)
-			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	if validator != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := validator(ctx, path); err != nil {
+			return fmt.Errorf("generated sing-box config validation failed: %w", err)
+		}
+	}
+	return nil
 }
 func readRestoreTLSFile(path string) ([]byte, error) {
-	file, err := os.Open(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -566,6 +877,12 @@ func readRestoreTLSFile(path string) ([]byte, error) {
 // ValidateDB copies and validates a backup without touching the live database.
 // It is used by the restore preview so the user can inspect the backup first.
 func ValidateDB(file multipart.File) (map[string]interface{}, error) {
+	return ValidateDBWithConfigValidator(file, nil)
+}
+
+// ValidateDBWithConfigValidator includes generated sing-box configuration in
+// the preview acceptance gate without mutating the live database.
+func ValidateDBWithConfigValidator(file multipart.File, validator RestoreSnapshotConfigValidator) (map[string]interface{}, error) {
 	if valid, err := IsSQLiteDB(file); err != nil {
 		return nil, common.NewErrorf("Error checking db file format: %v", err)
 	} else if !valid {
@@ -596,7 +913,7 @@ func ValidateDB(file multipart.File) (map[string]interface{}, error) {
 	if err := tempFile.Close(); err != nil {
 		return nil, err
 	}
-	if err := validateAndSanitizeRestoreDB(tempPath); err != nil {
+	if err := validateAndSanitizeRestoreDBWithValidator(tempPath, validator); err != nil {
 		return nil, common.NewErrorf("备份校验失败: %v", err)
 	}
 
@@ -630,8 +947,7 @@ func ValidateDB(file multipart.File) (map[string]interface{}, error) {
 func IsSQLiteDB(file io.Reader) (bool, error) {
 	signature := []byte("SQLite format 3\x00")
 	buf := make([]byte, len(signature))
-	_, err := file.Read(buf)
-	if err != nil {
+	if _, err := io.ReadFull(file, buf); err != nil {
 		return false, err
 	}
 	return bytes.Equal(buf, signature), nil

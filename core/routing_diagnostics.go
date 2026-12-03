@@ -1,8 +1,10 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/miekg/dns"
@@ -58,6 +60,13 @@ type DNSExplainResult struct {
 	Note          string `json:"note,omitempty"`
 }
 
+type routeDiagnosticRuntime struct {
+	router              adapter.Router
+	dnsTransportManager adapter.DNSTransportManager
+	dnsOptions          *option.DNSOptions
+	context             context.Context
+}
+
 type selectorController interface {
 	Now() string
 	All() []string
@@ -65,11 +74,14 @@ type selectorController interface {
 }
 
 func RuleSetHealth(tags []string) []RuleSetRuntimeHealth {
+	routeDiagnosticMu.RLock()
+	defer routeDiagnosticMu.RUnlock()
+	runtime := routeDiagnostic
 	result := make([]RuleSetRuntimeHealth, 0, len(tags))
 	for _, tag := range tags {
 		item := RuleSetRuntimeHealth{Tag: tag}
-		if router != nil {
-			if ruleSet, loaded := router.RuleSet(tag); loaded {
+		if runtime.router != nil {
+			if ruleSet, loaded := runtime.router.RuleSet(tag); loaded {
 				metadata := ruleSet.Metadata()
 				item.Loaded = true
 				item.ContainsProcessRule = metadata.ContainsProcessRule
@@ -83,7 +95,10 @@ func RuleSetHealth(tags []string) []RuleSetRuntimeHealth {
 }
 
 func ExplainRoute(input RouteExplainInput) (RouteExplainResult, error) {
-	if router == nil {
+	routeDiagnosticMu.RLock()
+	defer routeDiagnosticMu.RUnlock()
+	runtime := routeDiagnostic
+	if runtime.router == nil {
 		return RouteExplainResult{}, errors.New("core not running")
 	}
 
@@ -118,12 +133,12 @@ func ExplainRoute(input RouteExplainInput) (RouteExplainResult, error) {
 		metadata.IPVersion = 6
 	}
 
-	dnsResult, err := explainDNS(input)
+	dnsResult, err := explainDNSWithRuntime(input, runtime)
 	if err != nil {
 		return RouteExplainResult{}, err
 	}
 
-	for index, rule := range router.Rules() {
+	for index, rule := range runtime.router.Rules() {
 		metadata.ResetRuleCache()
 		if !rule.Match(&metadata) {
 			continue
@@ -151,15 +166,71 @@ func ExplainRoute(input RouteExplainInput) (RouteExplainResult, error) {
 }
 
 func ExplainDNS(input RouteExplainInput) (*DNSExplainResult, error) {
-	return explainDNS(input)
+	routeDiagnosticMu.RLock()
+	defer routeDiagnosticMu.RUnlock()
+	return explainDNSWithRuntime(input, routeDiagnostic)
 }
 
-func explainDNS(input RouteExplainInput) (*DNSExplainResult, error) {
+func explainDNSWithRuntime(input RouteExplainInput, runtime routeDiagnosticRuntime) (*DNSExplainResult, error) {
+	before := dnsRuleSetRevisionsWithRuntime(runtime)
+	result, err := explainDNSOnce(input, runtime)
+	if err == nil {
+		result = stableDNSDiagnosticResult(result, before, dnsRuleSetRevisionsWithRuntime(runtime))
+	}
+	return result, err
+}
+
+func stableDNSDiagnosticResult(result *DNSExplainResult, before, after map[string]dnsRuleSetRevision) *DNSExplainResult {
+	if result != nil && !maps.Equal(before, after) {
+		return &DNSExplainResult{RuleIndex: -1, ActionType: "indeterminate", QueryType: result.QueryType, Note: "DNS rule set changed during diagnosis"}
+	}
+	return result
+}
+
+type dnsRuleSetRevision struct {
+	loaded   bool
+	revision uint64
+}
+
+func dnsRuleSetRevisions() map[string]dnsRuleSetRevision {
+	routeDiagnosticMu.RLock()
+	defer routeDiagnosticMu.RUnlock()
+	return dnsRuleSetRevisionsWithRuntime(routeDiagnostic)
+}
+
+func dnsRuleSetRevisionsWithRuntime(runtime routeDiagnosticRuntime) map[string]dnsRuleSetRevision {
+	revisions := make(map[string]dnsRuleSetRevision)
+	if runtime.dnsOptions == nil || runtime.router == nil {
+		return revisions
+	}
+	var collect func(option.DNSRule)
+	collect = func(rule option.DNSRule) {
+		if rule.Type == C.RuleTypeLogical {
+			for _, nested := range rule.LogicalOptions.Rules {
+				collect(nested)
+			}
+			return
+		}
+		for _, tag := range rule.DefaultOptions.RawDefaultDNSRule.RuleSet {
+			if ruleSet, loaded := runtime.router.RuleSet(tag); loaded {
+				revisions[tag] = dnsRuleSetRevision{loaded: true, revision: ruleSet.Metadata().Revision}
+			} else {
+				revisions[tag] = dnsRuleSetRevision{}
+			}
+		}
+	}
+	for _, rule := range runtime.dnsOptions.Rules {
+		collect(rule)
+	}
+	return revisions
+}
+
+func explainDNSOnce(input RouteExplainInput, runtime routeDiagnosticRuntime) (*DNSExplainResult, error) {
 	domain := strings.TrimSpace(input.Domain)
 	if domain == "" {
 		return nil, nil
 	}
-	if dns_transport_manager == nil {
+	if runtime.dnsTransportManager == nil {
 		return nil, errors.New("DNS router not running")
 	}
 
@@ -187,7 +258,7 @@ func explainDNS(input RouteExplainInput) (*DNSExplainResult, error) {
 		metadata.IPVersion = 6
 	}
 
-	if dns_options == nil {
+	if runtime.dnsOptions == nil {
 		return &DNSExplainResult{
 			RuleIndex:   -1,
 			DefaultUsed: true,
@@ -196,9 +267,9 @@ func explainDNS(input RouteExplainInput) (*DNSExplainResult, error) {
 		}, nil
 	}
 
-	rules := make([]adapter.DNSRule, 0, len(dns_options.Rules))
-	for index, ruleOptions := range dns_options.Rules {
-		rule, err := R.NewDNSRule(globalCtx, factory.NewLogger("dns-diagnostics"), ruleOptions, true, false)
+	rules := make([]adapter.DNSRule, 0, len(runtime.dnsOptions.Rules))
+	for index, ruleOptions := range runtime.dnsOptions.Rules {
+		rule, err := R.NewDNSRule(runtime.context, factory.NewLogger("dns-diagnostics"), ruleOptions, true, false)
 		if err != nil {
 			closeDNSDiagnosticRules(rules)
 			return nil, fmt.Errorf("parse DNS rule[%d]: %w", index, err)
@@ -213,6 +284,9 @@ func explainDNS(input RouteExplainInput) (*DNSExplainResult, error) {
 	defer closeDNSDiagnosticRules(rules)
 
 	for index, rule := range rules {
+		if reason := dnsRuleMissingContext(runtime.dnsOptions.Rules[index], input, runtime); reason != "" {
+			return &DNSExplainResult{RuleIndex: index, Rule: rule.String(), ActionType: "indeterminate", QueryType: queryTypeName, Note: reason}, nil
+		}
 		metadata.ResetRuleCache()
 		if !rule.Match(&metadata) {
 			continue
@@ -230,8 +304,11 @@ func explainDNS(input RouteExplainInput) (*DNSExplainResult, error) {
 			Action:     action.String(),
 			QueryType:  queryTypeName,
 		}
+		if action.Type() == C.RuleActionTypeEvaluate {
+			result.Note = "evaluate is an intermediate DNS query; the final resolver depends on actual responses"
+		}
 		if routeAction, ok := action.(*R.RuleActionDNSRoute); ok {
-			server, available := describeDNSServer(routeAction.Server)
+			server, available := describeDNSServer(routeAction.Server, runtime)
 			if !available {
 				continue
 			}
@@ -240,7 +317,7 @@ func explainDNS(input RouteExplainInput) (*DNSExplainResult, error) {
 		return result, nil
 	}
 
-	defaultTransport := dns_transport_manager.Default()
+	defaultTransport := runtime.dnsTransportManager.Default()
 	result := &DNSExplainResult{
 		RuleIndex:   -1,
 		DefaultUsed: true,
@@ -248,10 +325,66 @@ func explainDNS(input RouteExplainInput) (*DNSExplainResult, error) {
 		Note:        "no DNS rule matched; dns.final/default server will be used",
 	}
 	if defaultTransport != nil {
-		server, _ := describeDNSServer(defaultTransport.Tag())
+		server, _ := describeDNSServer(defaultTransport.Tag(), runtime)
 		applyDNSServer(result, server)
 	}
 	return result, nil
+}
+
+func dnsRuleMissingContext(rule option.DNSRule, input RouteExplainInput, runtime routeDiagnosticRuntime) string {
+	if rule.Type == C.RuleTypeLogical {
+		for _, nested := range rule.LogicalOptions.Rules {
+			if reason := dnsRuleMissingContext(nested, input, runtime); reason != "" {
+				return reason
+			}
+		}
+		return ""
+	}
+	match := rule.DefaultOptions.RawDefaultDNSRule
+	if len(match.Inbound) > 0 && strings.TrimSpace(input.Inbound) == "" {
+		return "DNS rule requires inbound context"
+	}
+	if len(match.AuthUser) > 0 && strings.TrimSpace(input.User) == "" {
+		return "DNS rule requires user context"
+	}
+	if len(match.Network) > 0 && strings.TrimSpace(input.Network) == "" {
+		return "DNS rule requires network context"
+	}
+	if len(match.Protocol) > 0 && strings.TrimSpace(input.Protocol) == "" {
+		return "DNS rule requires protocol context"
+	}
+	if len(match.SourceIPCIDR) > 0 || match.SourceIPIsPrivate || len(match.SourcePort) > 0 || len(match.SourcePortRange) > 0 || len(match.Port) > 0 || len(match.PortRange) > 0 || len(match.SourceMACAddress) > 0 || len(match.SourceHostname) > 0 {
+		return "DNS rule requires source or destination context unavailable to this diagnostic"
+	}
+	if len(match.ProcessName) > 0 || len(match.ProcessPath) > 0 || len(match.ProcessPathRegex) > 0 || len(match.PackageName) > 0 || len(match.PackageNameRegex) > 0 || len(match.User) > 0 || len(match.UserID) > 0 {
+		return "DNS rule requires process context unavailable to this diagnostic"
+	}
+	if len(match.QueryClientSubnet) > 0 || match.QueryDNSSEC {
+		return "DNS rule requires query metadata unavailable to this diagnostic"
+	}
+	if len(match.NetworkType) > 0 || match.NetworkIsExpensive || match.NetworkIsConstrained || len(match.WIFISSID) > 0 || len(match.WIFIBSSID) > 0 || match.InterfaceAddress != nil || match.NetworkInterfaceAddress != nil || len(match.DefaultInterfaceAddress) > 0 || match.DNSServerAddress != nil || match.DNSSearchDomain != nil || len(match.PreferredBy) > 0 || len(match.Outbound) > 0 || match.ClashMode != "" {
+		return "DNS rule requires environmental context unavailable to this diagnostic"
+	}
+	for _, tag := range match.RuleSet {
+		if runtime.router == nil {
+			return "DNS rule set cannot be inspected"
+		}
+		ruleSet, loaded := runtime.router.RuleSet(tag)
+		if !loaded {
+			return "DNS rule set is not loaded"
+		}
+		if dnsRuleSetNeedsContext(ruleSet.Metadata()) {
+			return "DNS rule set contains conditions requiring runtime context"
+		}
+	}
+	if match.MatchResponse.IsEnabled() || len(match.IPCIDR) > 0 || match.IPIsPrivate || match.IPAcceptAny {
+		return "DNS response-dependent rule requires a real query"
+	}
+	return ""
+}
+
+func dnsRuleSetNeedsContext(metadata adapter.RuleSetMetadata) bool {
+	return metadata.ContainsDiagnosticContextRule || metadata.ContainsProcessRule || metadata.ContainsWIFIRule || metadata.ContainsIPCIDRRule
 }
 
 type dnsServerDescription struct {
@@ -261,13 +394,13 @@ type dnsServerDescription struct {
 	port     uint16
 }
 
-func describeDNSServer(tag string) (dnsServerDescription, bool) {
-	transport, loaded := dns_transport_manager.Transport(tag)
+func describeDNSServer(tag string, runtime routeDiagnosticRuntime) (dnsServerDescription, bool) {
+	transport, loaded := runtime.dnsTransportManager.Transport(tag)
 	if !loaded {
 		return dnsServerDescription{}, false
 	}
 	description := dnsServerDescription{tag: transport.Tag(), typeName: transport.Type()}
-	for _, server := range dns_options.Servers {
+	for _, server := range runtime.dnsOptions.Servers {
 		if server.Tag != tag {
 			continue
 		}
@@ -304,6 +437,8 @@ func closeDNSDiagnosticRules(rules []adapter.DNSRule) {
 }
 
 func SelectorState(tag string) (current string, members []string, err error) {
+	outboundManagerMu.RLock()
+	defer outboundManagerMu.RUnlock()
 	if outbound_manager == nil {
 		return "", nil, errors.New("core not running")
 	}
@@ -319,6 +454,8 @@ func SelectorState(tag string) (current string, members []string, err error) {
 }
 
 func SelectOutbound(selectorTag, memberTag string) error {
+	outboundManagerMu.RLock()
+	defer outboundManagerMu.RUnlock()
 	if outbound_manager == nil {
 		return errors.New("core not running")
 	}

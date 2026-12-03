@@ -3,6 +3,7 @@ package sub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -44,5 +45,18 @@ func TestLinkServiceContextCancelsExternalSubscriptionFetch(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("canceling the subscription context did not stop the external fetch")
+	}
+}
+
+func TestLinkServiceReturnsErrorForUnavailableExternalSubscription(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		http.Error(writer, "upstream unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(server.Close)
+
+	links := json.RawMessage(`[{"type":"sub","uri":"` + testInternalSourceURL(server.URL) + `"}]`)
+	result, err := (&LinkService{}).GetLinksContext(context.Background(), &links, "all", "")
+	if result != nil || !errors.Is(err, errUpstreamSubscription) {
+		t.Fatalf("linked subscription result = %#v, %v; want failure without partial links", result, err)
 	}
 }

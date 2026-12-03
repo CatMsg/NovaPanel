@@ -10,6 +10,7 @@ const requiredFleetKeys = [
   'trafficPeriodRange',
   'trafficBilled',
   'trafficHistoryUnavailable',
+  'batchOffline',
 ] as const
 
 const requiredSessionKeys = ['dnsResolver', 'dnsRuleMatchHint'] as const

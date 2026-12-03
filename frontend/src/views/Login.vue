@@ -1,37 +1,81 @@
 <template>
   <v-container fluid class="login-page">
     <v-card class="login-card" rounded="xl" variant="flat">
-      <header class="login-brand">
-        <v-avatar size="48" class="login-brand__avatar">
-          <v-img :src="logoUrl" alt="NovaPanel logo"></v-img>
-        </v-avatar>
-        <span>NovaPanel</span>
-      </header>
-
       <v-form @submit.prevent="login" ref="form" class="login-form">
+        <v-alert
+          v-if="credentialChangeRequired"
+          type="warning"
+          variant="tonal"
+          density="compact"
+        >
+          {{ $t('admin.defaultCredentialRequired') }}
+        </v-alert>
+        <v-alert
+          v-if="validationMessage"
+          type="error"
+          variant="tonal"
+          density="compact"
+        >
+          {{ validationMessage }}
+        </v-alert>
         <v-text-field
           v-model="username"
           :label="$t('login.username')"
           :rules="usernameRules"
           autocomplete="username"
           required
+          :readonly="credentialChangeRequired"
         />
         <v-text-field
           v-model="password"
-          :label="$t('login.password')"
+          :label="credentialChangeRequired ? $t('admin.oldPass') : $t('login.password')"
           :rules="passwordRules"
           type="password"
           autocomplete="current-password"
           required
         />
+        <template v-if="credentialChangeRequired">
+          <v-text-field
+            v-model="newUsername"
+            :label="$t('admin.newUname')"
+            autocomplete="username"
+            required
+            @update:modelValue="validationMessage = ''"
+          />
+          <v-text-field
+            v-model="newPassword"
+            :label="$t('admin.newPass')"
+            type="password"
+            autocomplete="new-password"
+            required
+            @update:modelValue="validationMessage = ''"
+          />
+          <v-text-field
+            v-model="confirmPassword"
+            :label="$t('admin.confirmNewPass')"
+            type="password"
+            autocomplete="new-password"
+            required
+            @update:modelValue="validationMessage = ''"
+          />
+        </template>
         <v-btn
           :loading="loading"
           type="submit"
           color="primary"
           block
           class="login-submit"
-          v-text="$t('actions.submit')"
+          :text="credentialChangeRequired ? $t('admin.changeCred') : $t('actions.submit')"
         />
+        <v-btn
+          v-if="credentialChangeRequired"
+          :disabled="loading"
+          variant="text"
+          block
+          @click="logoutLimitedSession"
+        >
+          {{ $t('menu.logout') }}
+        </v-btn>
       </v-form>
 
       <footer class="login-options">
@@ -73,12 +117,12 @@
 </template>
 
 <script lang="ts" setup>
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { useLocale, useTheme } from 'vuetify'
 import { i18n, languages } from '@/locales'
 import { useRouter } from 'vue-router'
 import HttpUtil from '@/plugins/httputil'
-import logoUrl from '@/assets/logo.png'
+import api from '@/plugins/api'
 
 const theme = useTheme()
 const locale = useLocale()
@@ -101,12 +145,88 @@ const passwordRules = [
 ]
 
 const loading = ref(false)
+const credentialChangeRequired = ref(false)
+const credentialUserId = ref<number | null>(null)
+const newUsername = ref('')
+const newPassword = ref('')
+const confirmPassword = ref('')
+const validationMessage = ref('')
+
+const applyCredentialStatus = (status: any) => {
+  if (status?.required !== true) return
+  credentialChangeRequired.value = true
+  const userId = Number(status.userId)
+  credentialUserId.value = Number.isSafeInteger(userId) && userId > 0 ? userId : null
+  username.value = String(status.username ?? username.value)
+  newUsername.value = username.value
+}
+
+onMounted(async () => {
+  try {
+    const response = await api.get('api/checkLogin')
+    if (response.data?.success) applyCredentialStatus(response.data.obj)
+  } catch {
+    // An unauthenticated visit to the login page is expected.
+  }
+})
 
 const login = async () => {
-  if (username.value === '' || password.value === '') return
+  validationMessage.value = ''
+  if (username.value === '' || password.value === '') {
+    if (credentialChangeRequired.value) {
+      validationMessage.value = password.value === '' ? i18n.global.t('login.pwRules') : i18n.global.t('login.unRules')
+    }
+    return
+  }
   loading.value = true
+  if (credentialChangeRequired.value) {
+    if (!credentialUserId.value) {
+      validationMessage.value = i18n.global.t('admin.defaultCredentialRequired')
+      loading.value = false
+      return
+    }
+    if (newUsername.value.trim() === '') {
+      validationMessage.value = i18n.global.t('login.unRules')
+      loading.value = false
+      return
+    }
+    if ([...newPassword.value].length < 15) {
+      validationMessage.value = i18n.global.t('admin.newPassMinLength')
+      loading.value = false
+      return
+    }
+    if (newPassword.value !== confirmPassword.value) {
+      validationMessage.value = i18n.global.t('admin.newPassMismatch')
+      loading.value = false
+      return
+    }
+    const changed = await HttpUtil.post('api/changePass', {
+      id: credentialUserId.value,
+      oldPass: password.value,
+      newUsername: newUsername.value,
+      newPass: newPassword.value,
+    })
+    if (changed.success) {
+      await HttpUtil.post('api/logout', {})
+      credentialChangeRequired.value = false
+      credentialUserId.value = null
+      username.value = newUsername.value
+      password.value = ''
+      newPassword.value = ''
+      confirmPassword.value = ''
+      newUsername.value = ''
+      validationMessage.value = ''
+    }
+    loading.value = false
+    return
+  }
   const response = await HttpUtil.post('api/login', { user: username.value, pass: password.value })
   if (response.success) {
+    if (response.obj?.required === true) {
+      applyCredentialStatus(response.obj)
+      loading.value = false
+      return
+    }
     setTimeout(() => {
       loading.value = false
       router.push('/')
@@ -114,6 +234,20 @@ const login = async () => {
   } else {
     loading.value = false
   }
+}
+
+const logoutLimitedSession = async () => {
+  loading.value = true
+  await HttpUtil.post('api/logout', {})
+  credentialChangeRequired.value = false
+  credentialUserId.value = null
+  username.value = ''
+  password.value = ''
+  newUsername.value = ''
+  newPassword.value = ''
+  confirmPassword.value = ''
+  validationMessage.value = ''
+  loading.value = false
 }
 
 const changeLocale = (value: string | null) => {
@@ -145,20 +279,7 @@ const isActiveTheme = (value: string) => (localStorage.getItem('theme') ?? 'syst
   box-shadow: 0 20px 60px rgba(15, 23, 42, 0.1);
 }
 
-.login-brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  font-size: 1.1rem;
-  font-weight: 750;
-}
-
-.login-brand__avatar {
-  border: 1px solid rgba(125, 211, 252, 0.18);
-}
-
 .login-form {
-  margin-top: 24px;
   display: grid;
   gap: 8px;
 }

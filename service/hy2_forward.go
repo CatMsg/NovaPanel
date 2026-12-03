@@ -40,55 +40,21 @@ func (s *InboundService) RebuildInboundPortForwarding() error {
 	if runtime.GOOS != "linux" {
 		return nil
 	}
-
-	backend, err := ensureFirewallBackend()
-	if err != nil {
-		return err
-	}
-	logger.Info("rebuilding inbound port forwarding with backend: ", backend)
-
-	if err := runInboundForwardScript("purge", "", 0, nil); err != nil {
-		return err
-	}
-
-	return s.rebuildInboundPortForwardingFromCurrentState()
+	return (&SettingService{}).RebuildAllManagedPortForwarding(s, &EndpointService{})
 }
 
 func (s *InboundService) rebuildInboundPortForwardingFromCurrentState() error {
-	if runtime.GOOS != "linux" {
-		return nil
-	}
-
 	var inbounds []*model.Inbound
 	if err := database.GetDB().Model(model.Inbound{}).Find(&inbounds).Error; err != nil {
 		return err
 	}
 
 	var errs []error
-	mieruRemoved := false
 	for _, inbound := range inbounds {
 		if err := s.syncInboundPortForwarding(nil, inbound); err != nil {
-			var conflictErr *sshPortConflictError
-			if errors.As(err, &conflictErr) {
-				logger.Warning("inbound port forwarding conflict detected, removing inbound: ", inbound.Tag, " ports: ", conflictErr.ports)
-				if removeErr := s.removeInboundByTag(inbound.Tag); removeErr != nil {
-					wrapped := fmt.Errorf("remove conflicted inbound %s: %w", inbound.Tag, removeErr)
-					errs = append(errs, wrapped)
-					logger.Warning("remove conflicted inbound failed: ", wrapped)
-				}
-				if inbound.Type == "mieru" {
-					mieruRemoved = true
-				}
-				continue
-			}
 			wrapped := fmt.Errorf("rebuild %s: %w", inbound.Tag, err)
 			errs = append(errs, wrapped)
-			logger.Warning("inbound port forwarding rebuild failed: ", wrapped)
-		}
-	}
-	if mieruRemoved && mieruPtr != nil {
-		if err := mieruPtr.SyncFromDB(); err != nil {
-			errs = append(errs, fmt.Errorf("stop conflicted Mieru inbound: %w", err))
+			logger.Warning("inbound port forwarding rebuild failed; preserving inbound and skipping its forwarding rules: ", wrapped)
 		}
 	}
 
@@ -269,10 +235,6 @@ func configuredInboundNetworkProtocols(inbound *model.Inbound) ([]string, error)
 		return nil, fmt.Errorf("invalid network for inbound %s", inbound.Tag)
 	}
 	return protocols, nil
-}
-
-func runInboundForwardScript(action string, tag string, listenPort int, ports []int) error {
-	return runPortForwardScript(action, tag, listenPort, ports, []string{"tcp", "udp"})
 }
 
 func getInboundListenPort(inbound *model.Inbound) (int, error) {

@@ -21,6 +21,9 @@ type LinkParam struct {
 }
 
 func LinkGenerator(clientConfig json.RawMessage, i *model.Inbound, hostname string) []string {
+	if i == nil {
+		return nil
+	}
 	inbound, err := i.MarshalFull()
 	if err != nil {
 		return []string{}
@@ -53,9 +56,13 @@ func LinkGenerator(clientConfig json.RawMessage, i *model.Inbound, hostname stri
 			Addrs[0]["tls"] = tls
 		}
 	} else {
-		for index, addr := range Addrs {
+		validAddrs := make([]map[string]interface{}, 0, len(Addrs))
+		for _, addr := range Addrs {
+			if addr == nil {
+				continue
+			}
 			addrRemark, _ := addr["remark"].(string)
-			Addrs[index]["remark"] = i.Tag + addrRemark
+			addr["remark"] = i.Tag + addrRemark
 			if i.TlsId > 0 {
 				newTls := map[string]interface{}{}
 				for k, v := range tls {
@@ -71,10 +78,25 @@ func LinkGenerator(clientConfig json.RawMessage, i *model.Inbound, hostname stri
 				if i.Type == "tuic" {
 					newTls = ensureTuicALPN(newTls)
 				}
-				Addrs[index]["tls"] = newTls
+				addr["tls"] = newTls
 			}
+			validAddrs = append(validAddrs, addr)
 		}
+		Addrs = validAddrs
 	}
+	validAddrs := make([]map[string]interface{}, 0, len(Addrs))
+	for _, addr := range Addrs {
+		host, ok := addr["server"].(string)
+		if !ok || strings.TrimSpace(host) == "" {
+			continue
+		}
+		port, ok := integerValue(addr["server_port"])
+		if !ok || port < 1 || port > 65535 {
+			continue
+		}
+		validAddrs = append(validAddrs, addr)
+	}
+	Addrs = validAddrs
 
 	switch i.Type {
 	case "socks":
@@ -236,10 +258,18 @@ func ensureTuicALPN(tls map[string]interface{}) map[string]interface{} {
 	return tls
 }
 
+func linkHostPort(addr map[string]interface{}) string {
+	host, _ := addr["server"].(string)
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	return net.JoinHostPort(host, strconv.FormatFloat(numberAsFloat64(addr["server_port"]), 'f', 0, 64))
+}
+
 func socksLink(userConfig map[string]interface{}, addrs []map[string]interface{}) []string {
 	var links []string
 	for _, addr := range addrs {
-		links = append(links, fmt.Sprintf("socks5://%s:%s@%s:%d", userConfig["username"], userConfig["password"], addr["server"].(string), uint(addr["server_port"].(float64))))
+		username, _ := userConfig["username"].(string)
+		password, _ := userConfig["password"].(string)
+		links = append(links, "socks5://"+url.UserPassword(username, password).String()+"@"+linkHostPort(addr))
 	}
 	return links
 }
@@ -299,8 +329,7 @@ func shadowsocksLink(
 
 	var links []string
 	for _, addr := range addrs {
-		port, _ := addr["server_port"].(float64)
-		links = append(links, fmt.Sprintf("%s@%s:%.0f#%s", uriBase, addr["server"].(string), port, addr["remark"].(string)))
+		links = append(links, fmt.Sprintf("%s@%s#%s", uriBase, linkHostPort(addr), addr["remark"].(string)))
 	}
 	return links
 }
@@ -340,8 +369,7 @@ func naiveLink(
 			params = append(params, LinkParam{"tfo", "0"})
 		}
 
-		port, _ := addr["server_port"].(float64)
-		uri := baseUri + toBase64([]byte(fmt.Sprintf("%s:%s@%s:%.0f", username, password, addr["server"].(string), port)))
+		uri := baseUri + toBase64([]byte(fmt.Sprintf("%s:%s@%s", username, password, linkHostPort(addr))))
 		links = append(links, addParams(uri, params, addr["remark"].(string)))
 	}
 	return links
@@ -382,19 +410,23 @@ func hysteriaLink(
 			params = append(params, LinkParam{"fastopen", "0"})
 		}
 		var outJson map[string]interface{}
-		if err := json.Unmarshal(inbound["out_json"].(json.RawMessage), &outJson); err != nil {
+		raw, ok := inbound["out_json"].(json.RawMessage)
+		if !ok || json.Unmarshal(raw, &outJson) != nil {
 			return []string{} // Handle error
 		}
 		if mport, ok := outJson["server_ports"].([]interface{}); ok {
 			mportList := make([]string, len(mport))
 			for i, v := range mport {
-				mportList[i] = v.(string)
+				port, ok := v.(string)
+				if !ok {
+					return []string{}
+				}
+				mportList[i] = port
 			}
 			params = append(params, LinkParam{"mport", strings.Join(mportList, ",")})
 		}
 
-		port, _ := addr["server_port"].(float64)
-		uri := fmt.Sprintf("%s%s:%.0f", baseUri, addr["server"].(string), port)
+		uri := baseUri + linkHostPort(addr)
 		links = append(links, addParams(uri, params, addr["remark"].(string)))
 	}
 
@@ -407,7 +439,7 @@ func hysteria2Link(
 	addrs []map[string]interface{}) []string {
 
 	password, _ := userConfig["password"].(string)
-	baseUri := fmt.Sprintf("%s%s@", "hysteria2://", password)
+	baseUri := "hysteria2://" + url.User(password).String() + "@"
 	var links []string
 
 	for _, addr := range addrs {
@@ -435,19 +467,23 @@ func hysteria2Link(
 			params = append(params, LinkParam{"fastopen", "0"})
 		}
 		var outJson map[string]interface{}
-		if err := json.Unmarshal(inbound["out_json"].(json.RawMessage), &outJson); err != nil {
+		raw, ok := inbound["out_json"].(json.RawMessage)
+		if !ok || json.Unmarshal(raw, &outJson) != nil {
 			return []string{} // Handle error
 		}
 		if mport, ok := outJson["server_ports"].([]interface{}); ok {
 			mportList := make([]string, len(mport))
 			for i, v := range mport {
-				mportList[i] = v.(string)
+				port, ok := v.(string)
+				if !ok {
+					return []string{}
+				}
+				mportList[i] = port
 			}
 			params = append(params, LinkParam{"mport", strings.Join(mportList, ",")})
 		}
 
-		port, _ := addr["server_port"].(float64)
-		uri := fmt.Sprintf("%s%s:%.0f", baseUri, addr["server"].(string), port)
+		uri := baseUri + linkHostPort(addr)
 		links = append(links, addParams(uri, params, addr["remark"].(string)))
 	}
 
@@ -459,7 +495,7 @@ func anytlsLink(
 	addrs []map[string]interface{}) []string {
 
 	password, _ := userConfig["password"].(string)
-	baseUri := fmt.Sprintf("%s%s@", "anytls://", password)
+	baseUri := "anytls://" + url.User(password).String() + "@"
 	var links []string
 
 	for _, addr := range addrs {
@@ -468,8 +504,7 @@ func anytlsLink(
 			getTlsParams(&params, tls, "insecure")
 		}
 
-		port, _ := addr["server_port"].(float64)
-		uri := fmt.Sprintf("%s%s:%.0f", baseUri, addr["server"].(string), port)
+		uri := baseUri + linkHostPort(addr)
 		links = append(links, addParams(uri, params, addr["remark"].(string)))
 	}
 
@@ -483,7 +518,7 @@ func tuicLink(
 
 	password, _ := userConfig["password"].(string)
 	uuid, _ := userConfig["uuid"].(string)
-	baseUri := fmt.Sprintf("%s%s:%s@", "tuic://", uuid, password)
+	baseUri := "tuic://" + url.UserPassword(uuid, password).String() + "@"
 	var links []string
 
 	for _, addr := range addrs {
@@ -495,8 +530,7 @@ func tuicLink(
 			params = append(params, LinkParam{"congestion_control", congestionControl})
 		}
 
-		port, _ := addr["server_port"].(float64)
-		uri := fmt.Sprintf("%s%s:%.0f", baseUri, addr["server"].(string), port)
+		uri := baseUri + linkHostPort(addr)
 		links = append(links, addParams(uri, params, addr["remark"].(string)))
 	}
 
@@ -523,8 +557,7 @@ func vlessLink(
 				params = append(params, LinkParam{"flow", flow})
 			}
 		}
-		port, _ := addr["server_port"].(float64)
-		uri := fmt.Sprintf("vless://%s@%s:%.0f", uuid, addr["server"].(string), port)
+		uri := fmt.Sprintf("vless://%s@%s", uuid, linkHostPort(addr))
 		uri = addParams(uri, params, addr["remark"].(string))
 		links = append(links, uri)
 	}
@@ -559,11 +592,10 @@ func trojanLink(
 	for _, addr := range addrs {
 		params := make([]LinkParam, len(baseParams))
 		copy(params, baseParams)
-		if tls, ok := addr["tls"].(map[string]interface{}); ok && tls["enabled"].(bool) {
+		if tls, ok := addr["tls"].(map[string]interface{}); ok && boolValue(tls["enabled"]) {
 			getTlsParams(&params, tls, "allowInsecure")
 		}
-		port, _ := addr["server_port"].(float64)
-		uri := fmt.Sprintf("trojan://%s@%s:%.0f", password, addr["server"].(string), port)
+		uri := "trojan://" + url.User(password).String() + "@" + linkHostPort(addr)
 		uri = addParams(uri, params, addr["remark"].(string))
 		links = append(links, uri)
 	}

@@ -11,18 +11,18 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="NovaPanel" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <script>
+  <script nonce="{{ .ScriptNonce }}">
     window.BASE_URL = "{{ .BASE_URL }}"
 
     // Dev Mode
     if (window.BASE_URL.charAt(0) === '{') window.BASE_URL = "/app/"
   </script>
-  <title>NovaPanel</title>
+  <title></title>
 </head>
 
 <body>
   <div id="app"></div>
-  <script>
+  <script nonce="{{ .ScriptNonce }}">
     if ("serviceWorker" in navigator) {
       window.addEventListener("beforeinstallprompt", function (event) {
         event.preventDefault()

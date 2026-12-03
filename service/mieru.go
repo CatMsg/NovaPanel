@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/CatMsg/NovaPanel/config"
 	"github.com/CatMsg/NovaPanel/core"
@@ -35,7 +37,10 @@ const (
 	mieruStartupTimeout   = 6 * time.Second
 	mieruStopTimeout      = 4 * time.Second
 	mieruQueryTimeout     = 4 * time.Second
+	mieruQueryOutputLimit = 16 << 20
 	mieruLogLimit         = 80
+	mieruMaxLogLineBytes  = 4 * 1024
+	mieruLogTruncatedMark = " ... [truncated]"
 	mieruDebugDuration    = 10 * time.Minute
 	mieruWatchInterval    = 20 * time.Second
 	mieruSourceIPInterval = 5 * time.Second
@@ -237,6 +242,9 @@ func buildMieruBridgeInboundFromDB(db *gorm.DB, inbound *model.Inbound) ([]byte,
 func (s *MieruService) SyncFromDB() error {
 	if s == nil {
 		return nil
+	}
+	if config.IsDevelopmentSafeMode() {
+		return s.Stop()
 	}
 	if IsMaintenanceMode() {
 		return s.Stop()
@@ -487,7 +495,7 @@ func (s *MieruService) EnableTemporaryDebug() (time.Time, error) {
 }
 
 func (s *MieruService) StartWatchdog() {
-	if s == nil || runtime.GOOS != "linux" || IsTrafficBudgetBlocked() || IsMaintenanceMode() {
+	if s == nil || runtime.GOOS != "linux" || config.IsDevelopmentSafeMode() || IsTrafficBudgetBlocked() || IsMaintenanceMode() {
 		return
 	}
 	s.mu.Lock()
@@ -1301,24 +1309,110 @@ func stopMieruRuntime(runtimeState *mieruRuntime) {
 }
 
 func (r *mieruRuntime) captureOutput(reader interface{ Read([]byte) (int, error) }) {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+	buffered := bufio.NewReaderSize(reader, 64*1024)
+	line := make([]byte, 0, mieruMaxLogLineBytes+1)
+	pendingSpace := make([]byte, 0, mieruMaxLogLineBytes+1)
+	started, truncated, pendingOverflow := false, false, false
+
+	emitLine := func() {
+		text := string(line)
+		if !truncated {
+			text = strings.TrimSpace(text)
+		}
+		if text != "" {
+			text = truncateMieruLogLine(text)
+			r.mu.Lock()
+			r.logs = append(r.logs, text)
+			if len(r.logs) > mieruLogLimit {
+				r.logs = append([]string(nil), r.logs[len(r.logs)-mieruLogLimit:]...)
+			}
+			r.mu.Unlock()
+			logger.Info("mita: ", text)
+		}
+		line = line[:0]
+		pendingSpace = pendingSpace[:0]
+		started, truncated, pendingOverflow = false, false, false
+	}
+
+	appendBounded := func(dst, data []byte) ([]byte, bool) {
+		remaining := mieruMaxLogLineBytes + 1 - len(dst)
+		if remaining <= 0 {
+			return dst, len(data) > 0
+		}
+		if len(data) > remaining {
+			dst = append(dst, data[:remaining]...)
+			return dst, true
+		}
+		dst = append(dst, data...)
+		return dst, len(dst) > mieruMaxLogLineBytes
+	}
+
+	for {
+		char, size, err := buffered.ReadRune()
+		if err != nil {
+			emitLine()
+			if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) {
+				r.setError(err.Error())
+			}
+			return
+		}
+		if char == '\n' {
+			emitLine()
 			continue
 		}
-		r.mu.Lock()
-		r.logs = append(r.logs, line)
-		if len(r.logs) > mieruLogLimit {
-			r.logs = append([]string(nil), r.logs[len(r.logs)-mieruLogLimit:]...)
+
+		var encoded [utf8.UTFMax]byte
+		var charBytes []byte
+		if char == utf8.RuneError && size == 1 {
+			// Preserve malformed UTF-8 bytes as Scanner.Text did.
+			if err := buffered.UnreadRune(); err != nil {
+				r.setError(err.Error())
+				return
+			}
+			b, err := buffered.ReadByte()
+			if err != nil {
+				r.setError(err.Error())
+				return
+			}
+			encoded[0] = b
+			charBytes = encoded[:1]
+		} else {
+			encodedSize := utf8.EncodeRune(encoded[:], char)
+			charBytes = encoded[:encodedSize]
 		}
-		r.mu.Unlock()
-		logger.Info("mita: ", line)
+
+		if unicode.IsSpace(char) {
+			if started && !truncated {
+				var overflow bool
+				pendingSpace, overflow = appendBounded(pendingSpace, charBytes)
+				pendingOverflow = pendingOverflow || overflow
+			}
+			continue
+		}
+
+		if !truncated {
+			var overflow bool
+			line, overflow = appendBounded(line, pendingSpace)
+			truncated = overflow || pendingOverflow
+			pendingSpace = pendingSpace[:0]
+			pendingOverflow = false
+			if !truncated {
+				line, truncated = appendBounded(line, charBytes)
+			}
+		}
+		started = true
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, os.ErrClosed) {
-		r.setError(err.Error())
+}
+
+func truncateMieruLogLine(line string) string {
+	if len(line) <= mieruMaxLogLineBytes {
+		return line
 	}
+	end := mieruMaxLogLineBytes - len(mieruLogTruncatedMark)
+	for end > 0 && !utf8.RuneStart(line[end]) {
+		end--
+	}
+	return line[:end] + mieruLogTruncatedMark
 }
 
 func (r *mieruRuntime) setError(message string) {
@@ -1345,13 +1439,24 @@ func runMitaQueryWithContext(parent context.Context, timeout time.Duration, bina
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	command := exec.CommandContext(ctx, binary, args...)
+	configureCommandCancellation(command)
 	configPath, _ := mitaRuntimePaths()
 	command.Env = mergeEnvironment(os.Environ(), append([]string{
 		"MITA_CONFIG_JSON_FILE=" + configPath,
 		"MITA_UDS_PATH=" + socketPath,
 		"MITA_INSECURE_UDS=1",
 	}, envOverrides...))
-	output, err := command.CombinedOutput()
+	outputBuffer := &limitedCommandOutput{
+		limit:   mieruQueryOutputLimit,
+		onLimit: cancel,
+	}
+	command.Stdout = outputBuffer
+	command.Stderr = outputBuffer
+	err := command.Run()
+	output, truncated := outputBuffer.snapshot()
+	if truncated {
+		return output, fmt.Errorf("mita output exceeded %d-byte limit", mieruQueryOutputLimit)
+	}
 	if ctx.Err() != nil {
 		return output, ctx.Err()
 	}

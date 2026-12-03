@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/CatMsg/NovaPanel/logger"
+	"github.com/CatMsg/NovaPanel/security"
 	"github.com/CatMsg/NovaPanel/service"
 
 	"github.com/gin-gonic/gin"
@@ -104,6 +105,11 @@ func (s *SubHandler) aggregate(c *gin.Context) {
 			c.String(http.StatusServiceUnavailable, "Aggregate subscription timed out; retry shortly.")
 			return
 		}
+		if errors.Is(err, errUpstreamSubscription) {
+			c.Header("Retry-After", "5")
+			c.String(http.StatusBadGateway, "An upstream subscription is unavailable; retry shortly.")
+			return
+		}
 		c.String(400, "Error!")
 		return
 	}
@@ -119,13 +125,13 @@ func (s *SubHandler) aggregateHeaders(c *gin.Context) {
 	}
 	defer release()
 
-	mode, err := s.SettingService.GetSubMode()
+	snapshot, err := s.AggregateService.readAggregateLocalSnapshot(requestHost(c))
 	if err != nil {
 		logger.Error(err)
 		c.String(400, "Error!")
 		return
 	}
-	if mode != "master" {
+	if snapshot.Data.mode != "master" {
 		c.String(404, "")
 		return
 	}
@@ -136,11 +142,11 @@ func (s *SubHandler) aggregateHeaders(c *gin.Context) {
 	var usage aggregateUsage
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "clash":
-		_, usage, err = s.AggregateService.collectAggregateClashProxiesContext(ctx, requestHost(c))
+		_, usage, err = s.AggregateService.collectAggregateClashProxiesSnapshot(ctx, snapshot.Data)
 	case "json":
-		_, _, usage, err = s.AggregateService.collectAggregateJSONOutboundsContext(ctx, requestHost(c))
+		_, _, usage, err = s.AggregateService.collectAggregateJSONOutboundsSnapshot(ctx, snapshot.Data)
 	default:
-		_, usage, err = s.AggregateService.collectAggregateLinksContext(ctx, requestHost(c))
+		_, usage, err = s.AggregateService.collectAggregateLinksSnapshot(ctx, snapshot.Data)
 	}
 	if errors.Is(err, context.Canceled) {
 		return
@@ -152,10 +158,15 @@ func (s *SubHandler) aggregateHeaders(c *gin.Context) {
 			c.Status(http.StatusServiceUnavailable)
 			return
 		}
+		if errors.Is(err, errUpstreamSubscription) {
+			c.Header("Retry-After", "5")
+			c.Status(http.StatusBadGateway)
+			return
+		}
 		c.String(400, "Error!")
 		return
 	}
-	s.addHeaders(c, s.AggregateService.aggregateHeaders(usage))
+	s.addHeaders(c, s.AggregateService.aggregateHeaders(usage, snapshot.Data.updateInterval))
 	c.Status(200)
 }
 
@@ -165,15 +176,16 @@ func (s *SubHandler) subs(c *gin.Context) {
 	if negotiated {
 		c.Header("Vary", "User-Agent, Accept")
 	}
-	if isFormat && (format == "info" || format == "html") {
-		s.userCenter(c, subId)
-		return
-	}
 	ctx, release, ok := beginUserSubscriptionRequest(c)
 	if !ok {
 		return
 	}
 	defer release()
+
+	if isFormat && (format == "info" || format == "html") {
+		s.userCenter(c, subId)
+		return
+	}
 
 	var headers []string
 	var result *string
@@ -200,6 +212,11 @@ func (s *SubHandler) subs(c *gin.Context) {
 			c.String(http.StatusServiceUnavailable, "Subscription request timed out; retry shortly.")
 			return
 		}
+		if errors.Is(err, errUpstreamSubscription) {
+			c.Header("Retry-After", "5")
+			c.String(http.StatusBadGateway, "An upstream subscription is unavailable; retry shortly.")
+			return
+		}
 		c.String(400, "Error!")
 		return
 	}
@@ -216,6 +233,13 @@ func (s *SubHandler) userCenter(c *gin.Context, subID string) {
 		c.String(400, "Error!")
 		return
 	}
+	nonce, err := security.NewCSPNonce()
+	if err != nil {
+		logger.Error(err)
+		c.String(http.StatusInternalServerError, "Error!")
+		return
+	}
+	view.ScriptNonce = nonce
 
 	var body bytes.Buffer
 	if err := renderUserCenter(&body, view); err != nil {
@@ -226,7 +250,7 @@ func (s *SubHandler) userCenter(c *gin.Context, subID string) {
 
 	s.addHeaders(c, headers)
 	c.Header("Cache-Control", "private, no-store")
-	c.Header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	c.Header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-"+nonce+"'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 	c.Header("Referrer-Policy", "no-referrer")
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Data(200, "text/html; charset=utf-8", body.Bytes())
@@ -289,6 +313,12 @@ func isClashSubscriptionClient(userAgent string) bool {
 }
 
 func (s *SubHandler) subHeaders(c *gin.Context) {
+	_, release, ok := beginUserSubscriptionRequest(c)
+	if !ok {
+		return
+	}
+	defer release()
+
 	subId := c.Param("subid")
 	client, err := s.SubService.getClientBySubId(subId)
 	if err != nil {

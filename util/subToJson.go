@@ -20,6 +20,8 @@ import (
 
 const maxExternalSubscriptionSize = 16 << 20
 
+var ErrExternalSubscriptionFetch = errors.New("external subscription fetch failed")
+
 var externalSubscriptionTransport = func() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// Subscription URLs are administrator-configured but fetched through public
@@ -103,13 +105,21 @@ func GetExternalLinkWithHeadersTimeout(rawURL string, timeout time.Duration) (st
 }
 
 func GetExternalLinkWithHeadersContext(ctx context.Context, rawURL string, timeout time.Duration) (string, http.Header) {
+	data, headers, _ := FetchExternalLinkWithHeadersContext(ctx, rawURL, timeout)
+	return data, headers
+}
+
+// FetchExternalLinkWithHeadersContext preserves fetch failures for callers that
+// must not silently emit partial subscriptions. Error messages never include
+// the configured URL because it may contain credentials in its query string.
+func FetchExternalLinkWithHeadersContext(ctx context.Context, rawURL string, timeout time.Duration) (string, http.Header, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	requestURL, transport, pinnedRedirectOrigin, closeTransport, err := prepareExternalSubscriptionURL(rawURL)
 	if err != nil {
 		logger.Warning("sub: Invalid external subscription URL")
-		return "", nil
+		return "", nil, fmt.Errorf("%w: invalid URL", ErrExternalSubscriptionFetch)
 	}
 	if closeTransport {
 		defer transport.CloseIdleConnections()
@@ -146,31 +156,45 @@ func GetExternalLinkWithHeadersContext(ctx context.Context, rawURL string, timeo
 	request, err := http.NewRequestWithContext(requestContext, http.MethodGet, requestURL, nil)
 	if err != nil {
 		logger.Warning("sub: Invalid external subscription request")
-		return "", nil
+		return "", nil, fmt.Errorf("%w: invalid request", ErrExternalSubscriptionFetch)
 	}
 	response, err := client.Do(request)
 	if err != nil {
 		logger.Warning("sub: Error making external subscription HTTP request")
-		return "", nil
+		switch {
+		case errors.Is(err, context.Canceled):
+			return "", nil, errors.Join(ErrExternalSubscriptionFetch, context.Canceled)
+		case errors.Is(err, context.DeadlineExceeded):
+			return "", nil, errors.Join(ErrExternalSubscriptionFetch, context.DeadlineExceeded)
+		default:
+			return "", nil, fmt.Errorf("%w: request failed", ErrExternalSubscriptionFetch)
+		}
 	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		logger.Warning("sub: Upstream returned HTTP status:", response.StatusCode)
-		return "", response.Header.Clone()
+		return "", response.Header.Clone(), fmt.Errorf("%w: upstream returned HTTP %d", ErrExternalSubscriptionFetch, response.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxExternalSubscriptionSize+1))
 	if err != nil {
 		logger.Warning("sub: Error reading external subscription response")
-		return "", nil
+		switch {
+		case errors.Is(err, context.Canceled):
+			return "", nil, errors.Join(ErrExternalSubscriptionFetch, context.Canceled)
+		case errors.Is(err, context.DeadlineExceeded):
+			return "", nil, errors.Join(ErrExternalSubscriptionFetch, context.DeadlineExceeded)
+		default:
+			return "", nil, fmt.Errorf("%w: response read failed", ErrExternalSubscriptionFetch)
+		}
 	}
 	if len(body) > maxExternalSubscriptionSize {
 		logger.Warning("sub: Upstream response exceeds 16 MiB limit")
-		return "", response.Header.Clone()
+		return "", response.Header.Clone(), fmt.Errorf("%w: response exceeds size limit", ErrExternalSubscriptionFetch)
 	}
 
 	data := StrOrBase64Encoded(string(body))
-	return data, response.Header.Clone()
+	return data, response.Header.Clone(), nil
 }
 
 func externalSubscriptionOrigin(parsed *url.URL) string {
@@ -215,7 +239,10 @@ func GetExternalSub(url string) ([]map[string]interface{}, error) {
 		return nil, common.NewError("no url")
 	}
 
-	data := GetExternalLink(url)
+	data, _, err := FetchExternalLinkWithHeadersContext(context.Background(), url, 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
 	if len(data) == 0 {
 		return nil, common.NewError("no result")
 	}
@@ -230,8 +257,8 @@ func GetExternalSub(url string) ([]map[string]interface{}, error) {
 		}
 		outbounds, ok := jsonData["outbounds"].([]any)
 		if !ok {
-			logger.Warning("sub: Error getting outbounds:", err)
-			return nil, err
+			logger.Warning("sub: External JSON subscription has no outbounds array")
+			return nil, common.NewError("no result")
 		}
 		for _, outbound := range outbounds {
 			outboundMap, ok := outbound.(map[string]interface{})

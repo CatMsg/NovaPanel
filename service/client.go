@@ -106,6 +106,36 @@ func (s *ClientService) getById(id string) (*[]model.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(client) == 0 {
+		return &client, nil
+	}
+
+	needsResetLocation := false
+	for i := range client {
+		if client[i].AutoReset && !client[i].DelayStart {
+			needsResetLocation = true
+			break
+		}
+	}
+	if !needsResetLocation {
+		return &client, nil
+	}
+
+	resetLocation, err := (&SettingService{}).GetTimeLocation()
+	if err != nil {
+		return nil, err
+	}
+	for i := range client {
+		if !client[i].AutoReset || client[i].DelayStart ||
+			(client[i].NextReset > 0 && isClientMonthlyReset(client[i].NextReset, resetLocation)) {
+			continue
+		}
+		// Older panels could persist an enabled monthly reset with a missing or
+		// malformed date. Repair only the edit response; GET must not write data.
+		if err := normalizeClientResetSchedule(&client[i], time.Now().Unix(), resetLocation); err != nil {
+			return nil, err
+		}
+	}
 
 	return &client, nil
 }
@@ -342,9 +372,8 @@ func normalizeClientResetSchedule(client *model.Client, now int64, location *tim
 		location = time.UTC
 	}
 	if client.NextReset <= 0 || !isClientMonthlyReset(client.NextReset, location) {
-		if client.Id != 0 {
-			return common.NewError("auto-reset clients must use a calendar-month reset date")
-		}
+		// Normalize legacy or timezone-stale schedules on save. A reset date is
+		// always derived from the panel timezone; repairing it must not reset usage.
 		client.NextReset = nextClientMonthlyReset(now, location)
 	}
 	return nil
@@ -779,7 +808,8 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, bool, error
 	}
 	for _, client := range resetClients {
 		if client.NextReset <= 0 || !isClientMonthlyReset(client.NextReset, resetLocation) {
-			return nil, false, common.NewErrorf("用户 %s 的每月重置时间无效，请编辑后重新保存", client.Name)
+			logger.Warningf("skip monthly reset for user %q: invalid reset time; review and save the schedule", client.Name)
+			continue
 		}
 		if client.NextReset > dt {
 			continue

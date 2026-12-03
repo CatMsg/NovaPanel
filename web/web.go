@@ -18,6 +18,7 @@ import (
 	"github.com/CatMsg/NovaPanel/logger"
 	"github.com/CatMsg/NovaPanel/middleware"
 	"github.com/CatMsg/NovaPanel/network"
+	"github.com/CatMsg/NovaPanel/security"
 	"github.com/CatMsg/NovaPanel/service"
 
 	"github.com/gin-contrib/gzip"
@@ -89,7 +90,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	assetsBasePath := base_url + "assets/"
 
 	store := cookie.NewStore(secret)
-	engine.Use(sessions.Sessions("novas", store))
+	engine.Use(sessions.Sessions(api.SessionCookieName, store))
 
 	engine.Use(func(c *gin.Context) {
 		uri := c.Request.RequestURI
@@ -135,23 +136,52 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	// Serve index.html as the entry point
 	// Handle all other routes by serving index.html
 	engine.NoRoute(func(c *gin.Context) {
-		if c.Request.URL.Path == strings.TrimSuffix(base_url, "/") {
+		requestPath := c.Request.URL.Path
+		if requestPath == strings.TrimSuffix(base_url, "/") {
+			if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+				c.Header("Allow", "GET, HEAD")
+				c.AbortWithStatus(http.StatusMethodNotAllowed)
+				return
+			}
 			c.Redirect(http.StatusTemporaryRedirect, base_url)
 			return
 		}
-		if !strings.HasPrefix(c.Request.URL.Path, base_url) {
+		if !strings.HasPrefix(requestPath, base_url) {
 			c.String(404, "")
 			return
 		}
-		if c.Request.URL.Path != base_url+"login" && !api.IsLogin(c) {
+		relativePath := strings.TrimPrefix(requestPath, base_url)
+		if relativePath == "api" || strings.HasPrefix(relativePath, "api/") ||
+			relativePath == "apiv2" || strings.HasPrefix(relativePath, "apiv2/") {
+			c.String(http.StatusNotFound, "")
+			return
+		}
+		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+			c.Header("Allow", "GET, HEAD")
+			c.AbortWithStatus(http.StatusMethodNotAllowed)
+			return
+		}
+		active, err := api.SessionActive(c)
+		if err != nil {
+			c.String(http.StatusServiceUnavailable, "unable to validate login session")
+			return
+		}
+		if requestPath != base_url+"login" && !active {
 			c.Redirect(http.StatusTemporaryRedirect, base_url+"login")
 			return
 		}
-		if c.Request.URL.Path == base_url+"login" && api.IsLogin(c) {
+		if requestPath == base_url+"login" && active {
 			c.Redirect(http.StatusTemporaryRedirect, base_url)
 			return
 		}
-		c.HTML(http.StatusOK, "index.html", gin.H{"BASE_URL": base_url})
+		nonce, err := security.NewCSPNonce()
+		if err != nil {
+			logger.Error("unable to generate page CSP nonce: ", err)
+			c.String(http.StatusInternalServerError, "unable to prepare page")
+			return
+		}
+		c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'nonce-"+nonce+"'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
+		c.HTML(http.StatusOK, "index.html", gin.H{"BASE_URL": base_url, "ScriptNonce": nonce})
 	})
 
 	return engine, nil
@@ -192,7 +222,7 @@ func (s *Server) Start() (err error) {
 		return err
 	}
 	if certFile != "" || keyFile != "" {
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		cert, err := service.LoadTLSKeyPair(certFile, keyFile)
 		if err != nil {
 			_ = listener.Close()
 			return err

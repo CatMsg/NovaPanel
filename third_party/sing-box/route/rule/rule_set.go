@@ -76,6 +76,19 @@ func isDNSQueryTypeHeadlessRule(rule option.DefaultHeadlessRule) bool {
 	return len(rule.QueryType) > 0
 }
 
+func isDiagnosticContextHeadlessRule(rule option.DefaultHeadlessRule) bool {
+	rule.QueryType = nil
+	rule.Domain = nil
+	rule.DomainSuffix = nil
+	rule.DomainKeyword = nil
+	rule.DomainRegex = nil
+	rule.DomainMatcher = nil
+	rule.AdGuardDomain = nil
+	rule.AdGuardDomainMatcher = nil
+	rule.Invert = false
+	return !reflect.DeepEqual(rule, option.DefaultHeadlessRule{})
+}
+
 func isNonIPCIDRHeadlessRule(rule option.DefaultHeadlessRule) bool {
 	ipOnly := option.DefaultHeadlessRule{
 		IPCIDR: rule.IPCIDR,
@@ -87,11 +100,12 @@ func isNonIPCIDRHeadlessRule(rule option.DefaultHeadlessRule) bool {
 
 func buildRuleSetMetadata(headlessRules []option.HeadlessRule) adapter.RuleSetMetadata {
 	return adapter.RuleSetMetadata{
-		ContainsProcessRule:      HasHeadlessRule(headlessRules, isProcessHeadlessRule),
-		ContainsWIFIRule:         HasHeadlessRule(headlessRules, isWIFIHeadlessRule),
-		ContainsIPCIDRRule:       HasHeadlessRule(headlessRules, isIPCIDRHeadlessRule),
-		ContainsDNSQueryTypeRule: HasHeadlessRule(headlessRules, isDNSQueryTypeHeadlessRule),
-		ContainsNonIPCIDRRule:    HasHeadlessRule(headlessRules, isNonIPCIDRHeadlessRule),
+		ContainsDiagnosticContextRule: HasHeadlessRule(headlessRules, isDiagnosticContextHeadlessRule),
+		ContainsProcessRule:           HasHeadlessRule(headlessRules, isProcessHeadlessRule),
+		ContainsWIFIRule:              HasHeadlessRule(headlessRules, isWIFIHeadlessRule),
+		ContainsIPCIDRRule:            HasHeadlessRule(headlessRules, isIPCIDRHeadlessRule),
+		ContainsDNSQueryTypeRule:      HasHeadlessRule(headlessRules, isDNSQueryTypeHeadlessRule),
+		ContainsNonIPCIDRRule:         HasHeadlessRule(headlessRules, isNonIPCIDRHeadlessRule),
 	}
 }
 

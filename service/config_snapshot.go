@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/CatMsg/NovaPanel/database/model"
@@ -22,6 +23,7 @@ const maxConfigSnapshotHistoryEntries = 200
 // applies are compensated by restoring this before-image under saveConfigMu.
 type configSnapshot struct {
 	settings      []model.Setting
+	afterSettings []model.Setting
 	tls           []model.Tls
 	inbounds      []model.Inbound
 	outbounds     []model.Outbound
@@ -68,6 +70,10 @@ func captureConfigSnapshot(tx *gorm.DB, includeStats bool) (*configSnapshot, err
 // Capture in the configuration write transaction, before commit. A later read
 // cannot distinguish a requested reset from concurrent traffic.
 func (snapshot *configSnapshot) captureAfterImage(tx *gorm.DB) error {
+	var settings []model.Setting
+	if err := tx.Find(&settings).Error; err != nil {
+		return fmt.Errorf("snapshot after-image settings: %w", err)
+	}
 	var clients []model.Client
 	if err := tx.Find(&clients).Error; err != nil {
 		return fmt.Errorf("snapshot after-image clients: %w", err)
@@ -78,6 +84,7 @@ func (snapshot *configSnapshot) captureAfterImage(tx *gorm.DB) error {
 			return fmt.Errorf("snapshot after-image stats: %w", err)
 		}
 	}
+	snapshot.afterSettings = settings
 	snapshot.afterClients = clients
 	snapshot.afterStats = stats
 	snapshot.afterCaptured = true
@@ -91,10 +98,11 @@ func (snapshot *configSnapshot) restore(tx *gorm.DB) error {
 	if !snapshot.afterCaptured {
 		return errors.New("configuration snapshot is missing its transactional after-image")
 	}
-	preservedSettings, err := currentOperationalSettings(tx)
-	if err != nil {
-		return err
+	var currentSettings []model.Setting
+	if err := tx.Order("key ASC").Find(&currentSettings).Error; err != nil {
+		return fmt.Errorf("read settings before rollback: %w", err)
 	}
+	settings := mergeRollbackSettings(snapshot.settings, snapshot.afterSettings, currentSettings)
 	if err := snapshot.restoreClients(tx); err != nil {
 		return err
 	}
@@ -133,13 +141,6 @@ func (snapshot *configSnapshot) restore(tx *gorm.DB) error {
 			return err
 		}
 	}
-	settings := make([]model.Setting, 0, len(snapshot.settings)+len(preservedSettings))
-	for _, setting := range snapshot.settings {
-		if !isOperationalSetting(setting.Key) {
-			settings = append(settings, setting)
-		}
-	}
-	settings = append(settings, preservedSettings...)
 	if len(settings) > 0 {
 		// Settings may include write-only remote backup credentials. Never let
 		// debug SQL logging interpolate them during compensation.
@@ -151,18 +152,53 @@ func (snapshot *configSnapshot) restore(tx *gorm.DB) error {
 	return nil
 }
 
-func currentOperationalSettings(tx *gorm.DB) ([]model.Setting, error) {
-	var current []model.Setting
-	if err := tx.Order("key ASC").Find(&current).Error; err != nil {
-		return nil, fmt.Errorf("read operational settings before rollback: %w", err)
+// mergeRollbackSettings rolls back values committed by the failed save while
+// retaining settings changed or deleted after its after-image was captured.
+func mergeRollbackSettings(before, after, current []model.Setting) []model.Setting {
+	beforeByKey := make(map[string]model.Setting, len(before))
+	afterByKey := make(map[string]model.Setting, len(after))
+	currentByKey := make(map[string]model.Setting, len(current))
+	keys := make(map[string]struct{}, len(before)+len(after)+len(current))
+	for _, setting := range before {
+		beforeByKey[setting.Key] = setting
+		keys[setting.Key] = struct{}{}
 	}
-	preserved := make([]model.Setting, 0, 4)
+	for _, setting := range after {
+		afterByKey[setting.Key] = setting
+		keys[setting.Key] = struct{}{}
+	}
 	for _, setting := range current {
-		if isOperationalSetting(setting.Key) {
-			preserved = append(preserved, setting)
+		currentByKey[setting.Key] = setting
+		keys[setting.Key] = struct{}{}
+	}
+
+	orderedKeys := make([]string, 0, len(keys))
+	for key := range keys {
+		orderedKeys = append(orderedKeys, key)
+	}
+	sort.Strings(orderedKeys)
+	merged := make([]model.Setting, 0, len(orderedKeys))
+	for _, key := range orderedKeys {
+		live, liveExists := currentByKey[key]
+		committed, committedExists := afterByKey[key]
+		if isOperationalSetting(key) || !sameSettingState(live, liveExists, committed, committedExists) {
+			if liveExists {
+				merged = append(merged, live)
+			}
+			continue
+		}
+		if original, exists := beforeByKey[key]; exists {
+			merged = append(merged, original)
 		}
 	}
-	return preserved, nil
+	return merged
+}
+
+func sameSettingState(left model.Setting, leftExists bool, right model.Setting, rightExists bool) bool {
+	if leftExists != rightExists {
+		return false
+	}
+	return !leftExists || left.Value == right.Value
 }
 
 func isOperationalSetting(key string) bool {

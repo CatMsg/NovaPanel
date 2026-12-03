@@ -1,6 +1,6 @@
 {
   "name": "novapanel-frontend",
-  "version": "1.6.162",
+  "version": "1.6.163",
   "private": true,
   "scripts": {
     "dev": "vite --host",
@@ -48,7 +48,8 @@
     "vue-tsc": "^3.2.6"
   },
   "overrides": {
-    "minimatch": "^11.0.3",
+    "cross-spawn": "^7.1.2",
+    "minimatch": "^11.0.8",
     "moment-jalaali": "0.10.5",
     "postcss": "8.5.25"
   }

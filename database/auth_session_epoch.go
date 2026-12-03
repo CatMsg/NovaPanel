@@ -29,9 +29,13 @@ func RotateAuthSessionEpoch(tx *gorm.DB) error {
 	}
 	next := strconv.FormatUint(epoch+1, 10)
 	if !exists {
-		return tx.Create(&model.Setting{Key: AuthSessionEpochSettingKey, Value: next}).Error
+		if err := tx.Create(&model.Setting{Key: AuthSessionEpochSettingKey, Value: next}).Error; err != nil {
+			return err
+		}
+	} else if err := tx.Model(model.Setting{}).Where("key = ?", AuthSessionEpochSettingKey).Update("value", next).Error; err != nil {
+		return err
 	}
-	return tx.Model(model.Setting{}).Where("key = ?", AuthSessionEpochSettingKey).Update("value", next).Error
+	return clearSessionRevocations(tx)
 }
 
 // AdvanceRestoredAuthSessionEpoch makes every pre-restore session stale even
@@ -57,11 +61,17 @@ func AdvanceRestoredAuthSessionEpoch(liveDB, restoredDB *gorm.DB) error {
 		if result.Error != nil {
 			return result.Error
 		}
-		if result.RowsAffected > 0 {
-			return nil
+		if result.RowsAffected == 0 {
+			if err := tx.Create(&model.Setting{Key: AuthSessionEpochSettingKey, Value: next}).Error; err != nil {
+				return err
+			}
 		}
-		return tx.Create(&model.Setting{Key: AuthSessionEpochSettingKey, Value: next}).Error
+		return clearSessionRevocations(tx)
 	})
+}
+
+func clearSessionRevocations(tx *gorm.DB) error {
+	return tx.Where("key LIKE ?", SessionRevocationPrefix+"%").Delete(&model.Setting{}).Error
 }
 
 func readAuthSessionEpoch(db *gorm.DB) (uint64, bool, error) {

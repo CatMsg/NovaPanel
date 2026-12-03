@@ -66,9 +66,28 @@ status_existing_novas() {
   return 0
 }
 
-start_novas() {
-  sh "$SCRIPT_DIR/build.sh"
+archive_log() {
+  if [ ! -s "$LOG_FILE" ]; then
+    : > "$LOG_FILE"
+    return
+  fi
+
+  timestamp=$(date '+%Y%m%d-%H%M%S')
+  archive="$LOG_FILE.$timestamp"
+  suffix=1
+  while [ -e "$archive" ]; do
+    archive="$LOG_FILE.$timestamp.$suffix"
+    suffix=$((suffix + 1))
+  done
+  mv "$LOG_FILE" "$archive"
   : > "$LOG_FILE"
+}
+
+start_novas() {
+  # Keep the current panel available if rebuilding dependencies or the binary fails.
+  sh "$SCRIPT_DIR/build.sh"
+  stop_existing_novas
+  archive_log
   env NOVAS_DB_FOLDER="db" NOVAS_DEBUG=true NOVAS_DEVELOPMENT_DEFAULT_ADMIN=1 ./novas >>"$LOG_FILE" 2>&1 &
   APP_PID=$!
   printf '%s\n' "$APP_PID" > "$PID_FILE"
@@ -90,11 +109,9 @@ cmd="${1:-run}"
 
 case "${cmd}" in
   run|start)
-    stop_existing_novas
     start_novas
     ;;
   restart)
-    stop_existing_novas
     start_novas
     ;;
   stop)
@@ -123,9 +140,12 @@ case "${cmd}" in
 Usage: sh runNovas.sh [run|start|stop|restart|status|logs|help]
   run/start  build then start and follow logs
   stop       stop the current novas process
-  restart    stop, build, then start
+  restart    build first, then stop the old process and start
   status     show the current novas process and paths
   logs       show the last 200 log lines, or use -f to follow
+
+Local development defaults to loopback-only panel/subscription listeners and disables proxy listeners, scheduled jobs, remote backup scheduling, and firewall changes.
+Set NOVAS_DEVELOPMENT_ENABLE_DATA_PLANE=1 only when intentionally testing those effects on an isolated host.
 EOF
     ;;
   *)

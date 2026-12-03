@@ -38,6 +38,31 @@ job_needs() {
 }
 
 release_needs="$(job_needs "$workflow" publish-release)"
+if ! awk '
+    /^jobs:$/ { in_jobs = 1; next }
+    in_jobs && /^[^ ]/ { in_jobs = 0 }
+    in_jobs && /^  [[:alnum:]_-]+:$/ {
+        if (job != "" && !has_timeout) {
+            printf "Release job has no positive timeout-minutes: %s\n", job > "/dev/stderr"
+            failed = 1
+        }
+        job = $1
+        sub(/:$/, "", job)
+        has_timeout = 0
+        next
+    }
+    in_jobs && job != "" && /^    timeout-minutes: [1-9][0-9]*$/ { has_timeout = 1 }
+    END {
+        if (job != "" && !has_timeout) {
+            printf "Release job has no positive timeout-minutes: %s\n", job > "/dev/stderr"
+            failed = 1
+        }
+        exit failed
+    }
+' "$workflow"; then
+    echo "Every release workflow job must have a positive timeout-minutes value" >&2
+    exit 1
+fi
 for workflow_file in "$workflow" "$ci_workflow" "$root/.github/workflows/native-install-test.yml"; do
     grep -Fq 'CGO_LDFLAGS_ALLOW: "^-l:libcronet[.]a$"' "$workflow_file" || {
         echo "Go workflows must narrowly allow Cronet's static archive linker flag: $workflow_file" >&2
@@ -47,55 +72,57 @@ done
 grep -Fq 'CGO_LDFLAGS_ALLOW="^-l:libcronet[.]a$"' "$root/Dockerfile"
 grep -Fq "CGO_LDFLAGS_ALLOW='^-l:libcronet[.]a$'" "$root/build.sh"
 for readme in "$root/README.md" "$root/README.en.md" "$root/README.ja.md" "$root/README.ko.md" "$root/README.ru.md" "$root/README.zh-TW.md"; do
-    if grep -Fq 'raw.githubusercontent.com/CatMsg/NovaPanel/main/install.sh' "$readme"; then
-        echo "installer bootstrap must not execute the mutable main branch: $readme" >&2
-        exit 1
-    fi
     if [[ "$(basename "$readme")" != README.md ]]; then
         grep -Fq '](README.md)' "$readme" || {
-            echo "localized README must link to the canonical verified installer: $readme" >&2
+            echo "localized README must link to the canonical installer instructions: $readme" >&2
             exit 1
         }
         continue
     fi
     install_example="$(awk '
-        /^```bash$/ { capture = 1; block = ""; next }
-        capture && /^```$/ { if (index(block, "bash \"$_novas_script\"")) { printf "%s", block; found = 1 }; capture = 0; next }
-        capture { block = block $0 "\n" }
-        END { if (!found) exit 1 }
+        /^## 安装$/ { in_install = 1; next }
+        in_install && /^## / { exit }
+        in_install && /^```bash$/ { in_code = 1; next }
+        in_install && /^```$/ && in_code { exit }
+        in_install && in_code { print }
     ' "$readme")" || {
-        echo "canonical installer command is missing: $readme" >&2
+        echo "installer command is missing: $readme" >&2
         exit 1
     }
-    for required in \
-        'api.github.com/repos/CatMsg/NovaPanel/releases/latest' \
-        'NovaPanel-install.sh.sigstore.json' \
-        'if [[ -s "$_novas_bundle" ]]; then' \
-        'attestation verify "$_novas_script"' \
-        '--bundle "$_novas_bundle"' \
-        '--source-ref refs/heads/main' \
-        "_novas_tag\" != 'v1.6.149'" \
-        '71a91cf3e7a9d18a2f803e272d46266b4100162f9bfcbc69991d626f94534583' \
-        'bash -n "$_novas_script"' \
-        'bash "$_novas_script" "$_novas_tag"'; do
-        grep -Fq -- "$required" <<<"$install_example" || {
-            echo "canonical installer bootstrap is missing '$required'" >&2
-            exit 1
-        }
-    done
-    verify_line="$(grep -nF 'attestation verify "$_novas_script"' <<<"$install_example" | head -n1 | cut -d: -f1)"
-    legacy_digest_line="$(grep -nF 'sha256sum "$_novas_script"' <<<"$install_example" | head -n1 | cut -d: -f1)"
-    syntax_line="$(grep -nF 'bash -n "$_novas_script"' <<<"$install_example" | head -n1 | cut -d: -f1)"
-    execute_line="$(grep -nF 'bash "$_novas_script" "$_novas_tag"' <<<"$install_example" | head -n1 | cut -d: -f1)"
-    if [[ -z "$verify_line" || -z "$legacy_digest_line" || -z "$syntax_line" || -z "$execute_line" ]] || ((verify_line >= syntax_line || legacy_digest_line >= syntax_line || syntax_line >= execute_line)) || ! bash -n <<<"$install_example"; then
-        echo "installer must pass provenance and syntax checks before execution: $readme" >&2
+    expected_install='set -o pipefail && curl -fsSL https://raw.githubusercontent.com/CatMsg/NovaPanel/main/install.sh | bash'
+    if [[ "$install_example" != "$expected_install" ]] || ! bash -n <<<"$install_example"; then
+        echo "README must show the concise latest-install command: $readme" >&2
         exit 1
     fi
 done
+grep -Fq 'verify_archive_checksum "$version" "$archive" || return 1' "$root/install.sh" || {
+    echo "installer must verify release archive SHA-256" >&2
+    exit 1
+}
+grep -Fq 'verify_archive_provenance "$version" "$archive" "$staging" || return 1' "$root/install.sh" || {
+    echo "installer must verify release archive provenance" >&2
+    exit 1
+}
 if ! grep -Fq 'test-sing-box-race' <<<"$release_needs" || ! grep -Fq 'bash ./scripts/test-sing-box-race.sh' "$workflow"; then
     echo "Release must retain the Sing-Box race gate as a required parallel job" >&2
     exit 1
 fi
+if ! grep -A4 -F '      preflight_only:' "$workflow" | grep -Fq '        default: false'; then
+    echo "Release preflight must remain opt-in by default to preserve existing manual-release behavior" >&2
+    exit 1
+fi
+grep -Fq 'if: ${{ success() && inputs.preflight_only != true }}' "$workflow" || {
+    echo "Release publishing must be skipped in preflight-only mode" >&2
+    exit 1
+}
+grep -Fq 'if: ${{ inputs.preflight_only == true }}' "$workflow" || {
+    echo "Preflight-only mode must report successful checks without publishing" >&2
+    exit 1
+}
+grep -Fq 'name: 预检完成（未发布）' "$workflow" || {
+    echo "Preflight-only mode must identify its no-release result" >&2
+    exit 1
+}
 
 expect_tag "v$version" "" "$version" "refs/heads/main"
 expect_tag "v$version" "v$version" "$version" "refs/heads/main"
@@ -186,5 +213,19 @@ if grep -Eq -- '--clobber|gh release edit .*--title' "$workflow"; then
     echo "release workflow must not overwrite existing releases or assets" >&2
     exit 1
 fi
+
+cleanup_job="$(sed -n '/^  cleanup-failed-runs:/,/^  [[:alnum:]_-][[:alnum:]_-]*:/p' "$workflow")"
+grep -Fq 'gh api --paginate "repos/$REPO/actions/workflows/$WORKFLOW_FILE/runs?status=completed&per_page=100"' <<<"$cleanup_job" || {
+    echo "failed release-run cleanup must scan all workflow-run pages" >&2
+    exit 1
+}
+grep -Fq '.head_branch == env.CURRENT_BRANCH and .conclusion == "failure"' <<<"$cleanup_job" || {
+    echo "failed release-run cleanup must remove superseded failures on the current branch" >&2
+    exit 1
+}
+grep -Fq '(.id | tostring) != env.CURRENT_RUN_ID' <<<"$cleanup_job" || {
+    echo "failed release-run cleanup must not delete the current workflow run" >&2
+    exit 1
+}
 
 printf 'Release policy checks passed for %s.\n' "$version"

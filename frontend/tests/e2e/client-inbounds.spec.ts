@@ -24,6 +24,13 @@ const pageData = {
 }
 
 test('new and bulk client forms offer supported empty-user inbounds only', async ({ page }) => {
+  await page.addInitScript(() => {
+    const target = window as Window & { __windowErrors?: string[] }
+    target.__windowErrors = []
+    window.addEventListener('error', event => {
+      target.__windowErrors?.push(`${event.message} (${event.filename}:${event.lineno}:${event.colno})`)
+    })
+  })
   await installBaseMocks(page, true)
   let savedClient: Record<string, unknown> | undefined
   await page.route('**/api/load**', route => route.fulfill({
@@ -73,4 +80,6 @@ test('new and bulk client forms offer supported empty-user inbounds only', async
   for (const tag of ['non-user-protocol', 'managed-shadowsocks', 'shadowtls-v2', 'invalid-id']) {
     await expect(page.getByRole('option', { name: tag })).toHaveCount(0)
   }
+  const windowErrors = await page.evaluate(() => (window as Window & { __windowErrors?: string[] }).__windowErrors ?? [])
+  expect(windowErrors, windowErrors.join('\n')).toEqual([])
 })

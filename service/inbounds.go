@@ -1,6 +1,7 @@
 package service
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -174,6 +175,12 @@ func (s *InboundService) GetAll() (*[]map[string]interface{}, error) {
 type inboundUserRef struct {
 	Name      string `gorm:"column:name"`
 	InboundID uint   `gorm:"column:inbound_id"`
+}
+
+type inboundProtocolUser struct {
+	Name       string         `gorm:"column:client_name"`
+	ConfigType sql.NullString `gorm:"column:config_type"`
+	Config     sql.NullString `gorm:"column:protocol_config"`
 }
 
 func loadInboundUsersMap(db *gorm.DB) (map[uint][]string, error) {
@@ -515,35 +522,6 @@ func inboundSubscriptionMetadataOnly(oldInbound, inbound *model.Inbound) bool {
 	return reflect.DeepEqual(oldValue, newValue)
 }
 
-func (s *InboundService) removeInboundByTag(tag string) error {
-	return retryWriteTx(func(tx *gorm.DB) error {
-		oldInbound := &model.Inbound{}
-		err := tx.Model(model.Inbound{}).Select("id", "tag", "type").Where("tag = ?", tag).First(oldInbound).Error
-		if err != nil {
-			return err
-		}
-
-		if corePtr.IsRunning() && oldInbound.Type != "masque" {
-			err = corePtr.RemoveInbound(tag)
-			if err != nil && err != os.ErrInvalid {
-				return err
-			}
-		}
-
-		if err := s.ClientService.UpdateClientsOnInboundDelete(tx, oldInbound.Id, tag); err != nil {
-			return err
-		}
-		if err := deleteManagedPortEntriesForInboundTx(tx, oldInbound.Id); err != nil {
-			return err
-		}
-
-		if err := tx.Where("tag = ?", tag).Delete(model.Inbound{}).Error; err != nil {
-			return err
-		}
-		return nil
-	})
-}
-
 func (s *InboundService) UpdateOutJsons(tx *gorm.DB, inboundIds []uint, hostname string) error {
 	var inbounds []model.Inbound
 	err := tx.Model(model.Inbound{}).Preload("Tls").Where("id in ?", inboundIds).Find(&inbounds).Error
@@ -784,9 +762,9 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 
 	if inboundType == "snell" {
 		type snellClient struct {
-			Id     uint   `gorm:"column:id"`
-			Name   string `gorm:"column:name"`
-			Config string `gorm:"column:config"`
+			Id     uint           `gorm:"column:id"`
+			Name   string         `gorm:"column:name"`
+			Config sql.NullString `gorm:"column:config"`
 		}
 		var clients []snellClient
 		err := db.Raw(
@@ -807,7 +785,7 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 				usersJson = append(usersJson, user)
 				continue
 			}
-			client := model.Client{Id: row.Id, Name: row.Name, Config: json.RawMessage(row.Config)}
+			client := model.Client{Id: row.Id, Name: row.Name, Config: json.RawMessage(row.Config.String)}
 			userKey, changed, err := ensureSnellClientUserKey(&client, false)
 			if err != nil {
 				return nil, err
@@ -842,17 +820,25 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 		return usersJson, nil
 	}
 
-	var users []string
-
+	var clients []inboundProtocolUser
+	protocolPath := "$." + inboundType
+	queryArgs := make([]interface{}, 0, len(args)+2)
+	queryArgs = append(queryArgs, protocolPath, protocolPath)
+	queryArgs = append(queryArgs, args...)
 	err := db.Raw(
-		fmt.Sprintf(`SELECT json_extract(clients.config, "$.%s")
-			FROM clients WHERE enable = true AND %s`,
-			inboundType, condition), args...).Scan(&users).Error
+		fmt.Sprintf(`SELECT clients.name AS client_name,
+			json_type(clients.config, ?) AS config_type,
+			json_extract(clients.config, ?) AS protocol_config
+			FROM clients WHERE enable = true AND %s`, condition), queryArgs...).Scan(&clients).Error
 	if err != nil {
 		return nil, err
 	}
 	var usersJson []json.RawMessage
-	for _, user := range users {
+	for _, client := range clients {
+		if !client.ConfigType.Valid || client.ConfigType.String != "object" || !client.Config.Valid {
+			return nil, common.NewErrorf("用户 %q 未配置 %s 协议凭据，请先编辑用户", client.Name, inboundType)
+		}
+		user := client.Config.String
 		if inboundType == "vless" {
 			user, err = applyVLESSInboundFlow(user, inbound)
 			if err != nil {

@@ -103,7 +103,7 @@ func (s *Server) Start() (err error) {
 	}
 
 	if certFile != "" || keyFile != "" {
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		cert, err := service.LoadTLSKeyPair(certFile, keyFile)
 		if err != nil {
 			_ = listener.Close()
 			return err

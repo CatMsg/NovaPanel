@@ -12,8 +12,8 @@ cur_dir=$(pwd)
 AUTO_UPGRADE="${NOVAS_AUTO_UPGRADE:-0}"
 
 github_api_url="https://api.github.com/repos/CatMsg/NovaPanel/releases/latest"
-github_cli_version="2.103.2"
-github_cli_archive_sha256="62ccf747115ddc61237efffdde66a3c8f70ba249433dc64f70801089b59c59c8"
+github_cli_version="2.106.0"
+github_cli_archive_sha256="a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033"
 # v1.6.149 predates publishing a Sigstore bundle; allow only its independently verified archive digest.
 legacy_attestation_version="v1.6.149"
 legacy_attestation_sha256="e4da2eb684dc1fadc9efef5d7db22c03da9c9558039cafb18eb22a3fc7dd2988"
@@ -40,7 +40,7 @@ download_to_file() {
         return 1
     fi
 
-    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 -o "$dest" "$url"
+    curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 --max-time 300 --retry 3 --retry-delay 2 -o "$dest" "$url"
 }
 
 verify_archive_checksum() {
@@ -71,7 +71,7 @@ installer_gh_version_supported() {
     local version="$1" major minor patch
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
     IFS=. read -r major minor patch <<< "$version"
-    ((major > 2 || (major == 2 && minor > 103) || (major == 2 && minor == 103 && patch >= 2)))
+    ((major > 2 || (major == 2 && minor >= 106)))
 }
 
 ensure_attestation_gh() {
@@ -152,7 +152,7 @@ verify_archive_provenance() {
 
 get_latest_release_tag() {
     local response
-    response=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 "$github_api_url") || return 1
+    response=$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 --max-time 60 --retry 3 --retry-delay 2 "$github_api_url") || return 1
 
     printf '%s\n' "$response" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' | head -n1
 }
@@ -189,10 +189,39 @@ install_base() {
     esac
 }
 
+installer_ufw_state_from_output() {
+    printf '%s\n' "$1" | awk '
+        {
+            line = tolower($0)
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "status: active") { print "active"; exit }
+            if (line == "status: inactive") { print "inactive"; exit }
+        }
+    '
+}
+
 install_firewall_backend() {
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-        echo -e "${green}已检测到可用的 ufw。${plain}"
-        return 0
+    local ufw_status ufw_state
+    if command -v ufw >/dev/null 2>&1; then
+        if ! ufw_status=$(LC_ALL=C ufw status 2>&1); then
+            echo "无法读取 UFW 状态，停止安装以避免切换端口管理器: ${ufw_status}" >&2
+            return 1
+        fi
+        ufw_state=$(installer_ufw_state_from_output "$ufw_status")
+        case "$ufw_state" in
+            active)
+                echo -e "${green}已检测到可用的 ufw。${plain}"
+                return 0
+                ;;
+            inactive)
+                echo -e "${yellow}UFW 已明确停用，保留现有端口管理后端，不会自动启用防火墙。${plain}"
+                ;;
+            *)
+                echo "无法确认 UFW 状态，停止安装以避免切换端口管理器: ${ufw_status}" >&2
+                return 1
+                ;;
+        esac
     fi
 
     if command -v nft >/dev/null 2>&1 || command -v iptables >/dev/null 2>&1 || command -v ip6tables >/dev/null 2>&1; then
@@ -335,7 +364,7 @@ installer_ssh_ports() {
 }
 
 install_fresh_ufw() (
-    local home="$1" root="${2:-}" ssh_ports settings panel_port sub_port port status ipv6_config
+    local home="$1" root="${2:-}" ssh_ports settings panel_port sub_port port status ufw_state ipv6_config
     local ports=()
     local ufw_was_active=0 activation_attempted=0 ufw_committed=0
     if ! command -v ss >/dev/null 2>&1; then
@@ -359,9 +388,10 @@ install_fresh_ufw() (
     fi
     command -v ufw >/dev/null 2>&1 || { echo "UFW installation failed" >&2; return 1; }
     status=$(LC_ALL=C ufw status) || return 1
-    case "$status" in
-        'Status: active'*) ufw_was_active=1 ;;
-        'Status: inactive'*) ;;
+    ufw_state=$(installer_ufw_state_from_output "$status")
+    case "$ufw_state" in
+        active) ufw_was_active=1 ;;
+        inactive) ;;
         *) echo "Cannot snapshot UFW activation state" >&2; return 1 ;;
     esac
     installer_ufw_recover() {
@@ -415,7 +445,8 @@ install_fresh_ufw() (
     LC_ALL=C ufw --force enable || return 1
     LC_ALL=C ufw reload || return 1
     status=$(LC_ALL=C ufw status) || return 1
-    [[ "$status" == *'Status: active'* ]] || { echo "UFW did not become active" >&2; return 1; }
+    ufw_state=$(installer_ufw_state_from_output "$status")
+    [[ "$ufw_state" == active ]] || { echo "UFW did not become active" >&2; return 1; }
     for port in "${ports[@]}"; do
         if ! printf '%s\n' "$status" | awk -v p="$port/tcp" '
             $1 == p && $2 == "ALLOW" && /Anywhere/ {v4=1}
@@ -582,12 +613,15 @@ novas_configure() {
 }
 
 installer_deployment_cleanup() {
-    local staging="$1" rc="$2"
+    local rc="$1" staging="${NOVAS_INSTALLER_STAGING:-}"
     trap - EXIT
-    if [[ -f "$staging/ufw-new-activation" ]]; then
-        LC_ALL=C ufw --force disable || echo "CRITICAL: UFW recovery failed; check firewall access from console" >&2
+    NOVAS_INSTALLER_STAGING=""
+    if [[ -n "$staging" ]]; then
+        if [[ -f "$staging/ufw-new-activation" ]]; then
+            LC_ALL=C ufw --force disable || echo "CRITICAL: UFW recovery failed; check firewall access from console" >&2
+        fi
+        rm -rf -- "$staging"
     fi
-    rm -rf "$staging"
     exit "$rc"
 }
 
@@ -604,7 +638,8 @@ install_novas() {
     fi
     staging=$(mktemp -d "${staging_root%/}/novapanel-install.XXXXXX") || return 1
     local UFW_RECOVERY_STATE="$staging/ufw-new-activation"
-    trap "installer_deployment_cleanup '$staging' \$?" EXIT
+    NOVAS_INSTALLER_STAGING="$staging"
+    trap 'installer_deployment_cleanup "$?"' EXIT
     archive="$staging/NovaPanel-linux-${platform_arch}.tar.gz"
     download_to_file "https://github.com/CatMsg/NovaPanel/releases/download/$version/NovaPanel-linux-${platform_arch}.tar.gz" "$archive" || return 1
     verify_archive_checksum "$version" "$archive" || return 1
@@ -652,7 +687,8 @@ install_novas() {
     rm -f "$UFW_RECOVERY_STATE"
     echo "NovaPanel $version 安装成功。使用 novas 管理面板。"
     /usr/local/novas/novas uri
-    rm -rf "$staging"
+    rm -rf -- "$staging"
+    NOVAS_INSTALLER_STAGING=""
     trap - EXIT
 }
 

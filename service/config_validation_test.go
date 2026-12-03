@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,67 @@ import (
 	"github.com/sagernet/sing-box/option"
 	singservice "github.com/sagernet/sing/service"
 )
+
+func TestValidateControlAPIServiceAccess(t *testing.T) {
+	tests := []struct {
+		name    string
+		service map[string]interface{}
+		wantErr string
+	}{
+		{
+			name:    "API service requires authentication even on loopback",
+			service: map[string]interface{}{"type": "api", "listen": "127.0.0.1"},
+			wantErr: "必须设置 secret",
+		},
+		{
+			name:    "public API service requires TLS",
+			service: map[string]interface{}{"type": "api", "listen": "0.0.0.0", "secret": "test-secret"},
+			wantErr: "必须启用 TLS",
+		},
+		{
+			name:    "public API service with TLS is accepted",
+			service: map[string]interface{}{"type": "api", "listen": "::", "secret": "test-secret", "tls": map[string]interface{}{"enabled": true}},
+		},
+		{
+			name:    "loopback API service with secret may use local HTTP",
+			service: map[string]interface{}{"type": "api", "listen": "::1", "secret": "test-secret"},
+		},
+		{
+			name:    "localhost API service with secret may use local HTTP",
+			service: map[string]interface{}{"type": "api", "listen": "localhost", "secret": "test-secret"},
+		},
+		{
+			name:    "other service types are unaffected",
+			service: map[string]interface{}{"type": "derp", "listen": "::"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config, err := json.Marshal(map[string]interface{}{"services": []interface{}{test.service}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = validateControlAPIServiceAccess(config)
+			if test.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected validation error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("validation error = %v, want containing %q", err, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateRuntimeConfigRejectsUnauthenticatedControlAPI(t *testing.T) {
+	config := []byte(`{"services":[{"type":"api","tag":"control","listen":"127.0.0.1","listen_port":12345}]}`)
+	err := validateRuntimeConfig(config)
+	if err == nil || !strings.Contains(err.Error(), "必须设置 secret") {
+		t.Fatalf("validation error = %v, want missing API secret error", err)
+	}
+}
 
 func TestValidateConfigReferencesAcceptsValidRoute(t *testing.T) {
 	config := []byte(`{

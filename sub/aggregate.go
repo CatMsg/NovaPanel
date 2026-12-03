@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -30,6 +31,16 @@ type aggregateUsage struct {
 	download int64
 	total    int64
 	expire   int64
+}
+
+type aggregateLocalSnapshot struct {
+	mode           string
+	sources        []string
+	selfAggregate  string
+	jsonConfig     string
+	clashConfig    string
+	encode         bool
+	updateInterval int
 }
 
 func isIPLiteral(host string) bool {
@@ -65,52 +76,85 @@ func (a *AggregateService) GetAggregate(format string, host string) (*string, []
 }
 
 func (a *AggregateService) GetAggregateContext(ctx context.Context, format string, host string) (*string, []string, error) {
-	mode, err := a.SettingService.GetSubMode()
+	snapshot, err := a.readAggregateLocalSnapshot(host)
 	if err != nil {
 		return nil, nil, err
 	}
-	if mode != "master" {
+	if snapshot.Data.mode != "master" {
 		return nil, nil, common.NewError("aggregate subscription is disabled in slave mode")
 	}
 
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "clash":
-		proxies, usage, err := a.collectAggregateClashProxiesContext(ctx, host)
+		proxies, usage, err := a.collectAggregateClashProxiesSnapshot(ctx, snapshot.Data)
 		if err != nil {
 			return nil, nil, err
 		}
-		return a.buildAggregateClashProxies(proxies, usage)
+		return a.buildAggregateClashProxies(proxies, usage, snapshot.Data.clashConfig, snapshot.Data.updateInterval)
 	case "json":
-		outbounds, tags, usage, err := a.collectAggregateJSONOutboundsContext(ctx, host)
+		outbounds, tags, usage, err := a.collectAggregateJSONOutboundsSnapshot(ctx, snapshot.Data)
 		if err != nil {
 			return nil, nil, err
 		}
-		return a.buildAggregateJson(outbounds, tags, usage)
+		return a.buildAggregateJson(outbounds, tags, usage, snapshot.Data.jsonConfig, snapshot.Data.updateInterval)
 	}
 
-	links, usage, err := a.collectAggregateLinksContext(ctx, host)
+	links, usage, err := a.collectAggregateLinksSnapshot(ctx, snapshot.Data)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	return a.buildAggregatePlain(links, usage)
+	return a.buildAggregatePlain(links, usage, snapshot.Data.encode, snapshot.Data.updateInterval)
 }
 
-func (a *AggregateService) buildAggregatePlain(links []string, usage aggregateUsage) (*string, []string, error) {
-	result := strings.Join(links, "\n")
+func (a *AggregateService) readAggregateLocalSnapshot(host string) (subscriptionSnapshot[aggregateLocalSnapshot], error) {
+	return readSubscriptionSnapshot(func() (aggregateLocalSnapshot, error) {
+		mode, err := a.SettingService.GetSubMode()
+		if err != nil {
+			return aggregateLocalSnapshot{}, err
+		}
+		snapshot := aggregateLocalSnapshot{mode: mode}
+		if mode != "master" {
+			return snapshot, nil
+		}
+		snapshot.sources, err = a.SettingService.GetSubMasterSources()
+		if err != nil {
+			return aggregateLocalSnapshot{}, err
+		}
+		snapshot.selfAggregate, err = a.selfAggregateURI(host)
+		if err != nil {
+			return aggregateLocalSnapshot{}, err
+		}
+		snapshot.jsonConfig, err = a.SettingService.GetSubJsonExt()
+		if err != nil {
+			return aggregateLocalSnapshot{}, err
+		}
+		snapshot.clashConfig, err = a.SettingService.GetSubClashExt()
+		if err != nil {
+			return aggregateLocalSnapshot{}, err
+		}
+		snapshot.encode, err = a.SettingService.GetSubEncode()
+		if err != nil {
+			return aggregateLocalSnapshot{}, err
+		}
+		snapshot.updateInterval, err = a.SettingService.GetSubUpdates()
+		if err != nil {
+			return aggregateLocalSnapshot{}, err
+		}
+		return snapshot, nil
+	})
+}
 
-	subEncode, err := a.SettingService.GetSubEncode()
-	if err != nil {
-		return nil, nil, err
-	}
-	if subEncode {
+func (a *AggregateService) buildAggregatePlain(links []string, usage aggregateUsage, encode bool, updateInterval int) (*string, []string, error) {
+	result := strings.Join(links, "\n")
+	if encode {
 		result = base64.StdEncoding.EncodeToString([]byte(result))
 	}
 
-	return &result, a.aggregateHeaders(usage), nil
+	return &result, a.aggregateHeaders(usage, updateInterval), nil
 }
 
-func (a *AggregateService) buildAggregateJson(outbounds []map[string]interface{}, outTags []string, usage aggregateUsage) (*string, []string, error) {
+func (a *AggregateService) buildAggregateJson(outbounds []map[string]interface{}, outTags []string, usage aggregateUsage, jsonExt string, updateInterval int) (*string, []string, error) {
 	jsonConfig := map[string]interface{}{}
 	if err := json.Unmarshal([]byte(defaultJson), &jsonConfig); err != nil {
 		return nil, nil, err
@@ -121,7 +165,7 @@ func (a *AggregateService) buildAggregateJson(outbounds []map[string]interface{}
 	if len(endpoints) > 0 {
 		jsonConfig["endpoints"] = endpoints
 	}
-	if err := a.JsonService.addOthers(&jsonConfig); err != nil {
+	if err := a.JsonService.addOthersWithConfig(&jsonConfig, jsonExt); err != nil {
 		return nil, nil, err
 	}
 
@@ -134,12 +178,11 @@ func (a *AggregateService) buildAggregateJson(outbounds []map[string]interface{}
 		return nil, nil, err
 	}
 
-	return a.aggregateFormatResult(string(result), usage)
+	return a.aggregateFormatResult(string(result), usage, updateInterval)
 }
 
-func (a *AggregateService) buildAggregateClashProxies(proxies []map[string]interface{}, usage aggregateUsage) (*string, []string, error) {
-	basicConfig, err := a.ClashService.getClashConfig()
-	if err != nil || len(basicConfig) == 0 {
+func (a *AggregateService) buildAggregateClashProxies(proxies []map[string]interface{}, usage aggregateUsage, basicConfig string, updateInterval int) (*string, []string, error) {
+	if len(basicConfig) == 0 {
 		basicConfig = basicClashConfig
 	}
 
@@ -148,18 +191,12 @@ func (a *AggregateService) buildAggregateClashProxies(proxies []map[string]inter
 		return nil, nil, err
 	}
 
-	return a.aggregateFormatResult(result, usage)
+	return a.aggregateFormatResult(result, usage, updateInterval)
 }
 
-func (a *AggregateService) collectAggregateClashProxiesContext(ctx context.Context, host string) ([]map[string]interface{}, aggregateUsage, error) {
-	sources, err := a.SettingService.GetSubMasterSources()
-	if err != nil {
-		return nil, aggregateUsage{}, err
-	}
-	selfAggregateURI, err := a.selfAggregateURI(host)
-	if err != nil {
-		return nil, aggregateUsage{}, err
-	}
+func (a *AggregateService) collectAggregateClashProxiesSnapshot(ctx context.Context, snapshot aggregateLocalSnapshot) ([]map[string]interface{}, aggregateUsage, error) {
+	sources := snapshot.sources
+	selfAggregateURI := snapshot.selfAggregate
 
 	seen := make(map[string]struct{})
 	seenSources := make(map[string]struct{})
@@ -182,16 +219,17 @@ func (a *AggregateService) collectAggregateClashProxiesContext(ctx context.Conte
 
 		clashSource, err := subscriptionSourceWithFormat(source, "clash")
 		if err != nil {
-			logger.Warning("aggregate: skip invalid source URL")
-			continue
+			return nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("invalid source URL"))
 		}
-		data, headers := util.GetExternalLinkWithHeadersContext(ctx, clashSource, 15*time.Second)
+		data, headers, err := util.FetchExternalLinkWithHeadersContext(ctx, clashSource, 15*time.Second)
 		if err := ctx.Err(); err != nil {
 			return nil, aggregateUsage{}, err
 		}
+		if err != nil {
+			return nil, aggregateUsage{}, aggregateSourceError(sourceIndex, err)
+		}
 		if strings.TrimSpace(data) == "" {
-			logger.Warning("aggregate: failed to load remote clash subscription")
-			continue
+			return nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("empty source response"))
 		}
 		usage.addHeader(headers.Get("Subscription-Userinfo"))
 
@@ -200,13 +238,11 @@ func (a *AggregateService) collectAggregateClashProxiesContext(ctx context.Conte
 			sourceProxies, err = a.clashProxiesFromPlainSource(data)
 		}
 		if err != nil {
-			logger.Warning("aggregate: skip invalid clash source")
-			continue
+			return nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("invalid Clash source"))
 		}
 		sourceProxies, err = filterRawClashHTTPProxies(sourceProxies)
 		if err != nil {
-			logger.Warning("aggregate: skip invalid clash proxy data")
-			continue
+			return nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("invalid Clash proxy data"))
 		}
 		for _, proxy := range sourceProxies {
 			name := strings.TrimSpace(asString(proxy["name"]))
@@ -235,20 +271,10 @@ func (a *AggregateService) collectAggregateClashProxiesContext(ctx context.Conte
 	return proxies, usage, nil
 }
 
-func (a *AggregateService) collectAggregateJSONOutboundsContext(ctx context.Context, host string) ([]map[string]interface{}, []string, aggregateUsage, error) {
-	sources, err := a.SettingService.GetSubMasterSources()
-	if err != nil {
-		return nil, nil, aggregateUsage{}, err
-	}
-	jsonExt, err := a.SettingService.GetSubJsonExt()
-	if err != nil {
-		return nil, nil, aggregateUsage{}, err
-	}
-	localDNSTags := aggregateJSONDNSTags(jsonExt)
-	selfAggregateURI, err := a.selfAggregateURI(host)
-	if err != nil {
-		return nil, nil, aggregateUsage{}, err
-	}
+func (a *AggregateService) collectAggregateJSONOutboundsSnapshot(ctx context.Context, snapshot aggregateLocalSnapshot) ([]map[string]interface{}, []string, aggregateUsage, error) {
+	sources := snapshot.sources
+	localDNSTags := aggregateJSONDNSTags(snapshot.jsonConfig)
+	selfAggregateURI := snapshot.selfAggregate
 
 	outbounds := make([]map[string]interface{}, 0)
 	tags := make([]string, 0)
@@ -272,39 +298,45 @@ func (a *AggregateService) collectAggregateJSONOutboundsContext(ctx context.Cont
 
 		jsonSource, err := subscriptionSourceWithFormat(source, "json")
 		if err != nil {
-			logger.Warning("aggregate: skip invalid source URL")
-			continue
+			return nil, nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("invalid source URL"))
 		}
-		data, headers := util.GetExternalLinkWithHeadersContext(ctx, jsonSource, 15*time.Second)
+		data, headers, err := util.FetchExternalLinkWithHeadersContext(ctx, jsonSource, 15*time.Second)
 		if err := ctx.Err(); err != nil {
 			return nil, nil, aggregateUsage{}, err
 		}
+		if err != nil {
+			return nil, nil, aggregateUsage{}, aggregateSourceError(sourceIndex, err)
+		}
 		if strings.TrimSpace(data) == "" {
-			logger.Warning("aggregate: failed to load remote JSON subscription")
-			continue
+			return nil, nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("empty source response"))
 		}
 		usage.addHeader(headers.Get("Subscription-Userinfo"))
 
 		sourceOutbounds, structured, parseErr := aggregateJSONOutbounds(data)
 		if parseErr != nil {
-			logger.Warning("aggregate: skip malformed JSON subscription")
-			continue
+			return nil, nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("malformed JSON subscription"))
 		}
 		if !structured {
 			links := aggregatePlainLinks(data)
+			if len(links) == 0 {
+				return nil, nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("source contains no links"))
+			}
 			converted, _, convertErr := a.outboundsFromLinks(links)
-			if convertErr == nil && converted != nil {
+			if convertErr == nil && converted != nil && len(*converted) > 0 {
 				sourceOutbounds = *converted
 			} else {
-				err = convertErr
+				if convertErr != nil {
+					err = convertErr
+				} else {
+					err = errors.New("plain subscription contains no supported nodes")
+				}
 			}
 			if err != nil {
-				logger.Warning("aggregate: skip invalid plain subscription")
-				continue
+				return nil, nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("invalid plain subscription"))
 			}
 		}
 		if err := appendAggregateOutbounds(sourceOutbounds, sourceIndex, localDNSTags, &outbounds, &tags, seenNodes, seenTags); err != nil {
-			logger.Warning("aggregate: skip invalid outbound data")
+			return nil, nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("invalid outbound data"))
 		}
 	}
 
@@ -594,13 +626,12 @@ func (a *AggregateService) clashProxiesFromPlainSource(data string) ([]map[strin
 	return clashProxiesFromSource(result)
 }
 
-func (a *AggregateService) aggregateHeaders(usage aggregateUsage) []string {
-	return a.buildSubscriptionHeaders("NovaPanel Aggregate", usage)
+func (a *AggregateService) aggregateHeaders(usage aggregateUsage, updateInterval int) []string {
+	return a.buildSubscriptionHeaders("NovaPanel Aggregate", usage, updateInterval)
 }
 
-func (a *AggregateService) buildSubscriptionHeaders(profileTitle string, usage aggregateUsage) []string {
-	updateInterval, err := a.SettingService.GetSubUpdates()
-	if err != nil {
+func (a *AggregateService) buildSubscriptionHeaders(profileTitle string, usage aggregateUsage, updateInterval int) []string {
+	if updateInterval <= 0 {
 		updateInterval = 12
 	}
 	return []string{
@@ -613,25 +644,19 @@ func (a *AggregateService) buildSubscriptionHeaders(profileTitle string, usage a
 	}
 }
 
-func (a *AggregateService) aggregateFormatResult(result string, usage aggregateUsage) (*string, []string, error) {
-	return &result, a.aggregateHeaders(usage), nil
+func (a *AggregateService) aggregateFormatResult(result string, usage aggregateUsage, updateInterval int) (*string, []string, error) {
+	return &result, a.aggregateHeaders(usage, updateInterval), nil
 }
 
-func (a *AggregateService) collectAggregateLinksContext(ctx context.Context, host string) ([]string, aggregateUsage, error) {
-	sources, err := a.SettingService.GetSubMasterSources()
-	if err != nil {
-		return nil, aggregateUsage{}, err
-	}
-	selfAggregateURI, err := a.selfAggregateURI(host)
-	if err != nil {
-		return nil, aggregateUsage{}, err
-	}
+func (a *AggregateService) collectAggregateLinksSnapshot(ctx context.Context, snapshot aggregateLocalSnapshot) ([]string, aggregateUsage, error) {
+	sources := snapshot.sources
+	selfAggregateURI := snapshot.selfAggregate
 
 	seen := make(map[string]struct{})
 	seenSources := make(map[string]struct{})
 	links := make([]string, 0)
 	usage := aggregateUsage{}
-	for _, source := range sources {
+	for sourceIndex, source := range sources {
 		if err := ctx.Err(); err != nil {
 			return nil, aggregateUsage{}, err
 		}
@@ -645,21 +670,23 @@ func (a *AggregateService) collectAggregateLinksContext(ctx context.Context, hos
 		}
 		seenSources[sourceKey] = struct{}{}
 
-		data, headers := util.GetExternalLinkWithHeadersContext(ctx, source, 15*time.Second)
+		data, headers, err := util.FetchExternalLinkWithHeadersContext(ctx, source, 15*time.Second)
 		if err := ctx.Err(); err != nil {
 			return nil, aggregateUsage{}, err
 		}
+		if err != nil {
+			return nil, aggregateUsage{}, aggregateSourceError(sourceIndex, err)
+		}
 		if len(data) == 0 {
-			logger.Warning("aggregate: failed to load remote subscription")
-			continue
+			return nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("empty source response"))
 		}
 
 		usage.addHeader(headers.Get("Subscription-Userinfo"))
-		for _, line := range strings.Split(data, "\n") {
-			link := strings.TrimSpace(line)
-			if link == "" || strings.HasPrefix(link, "#") {
-				continue
-			}
+		sourceLinks := aggregatePlainLinks(data)
+		if len(sourceLinks) == 0 {
+			return nil, aggregateUsage{}, aggregateSourceError(sourceIndex, errors.New("source contains no links"))
+		}
+		for _, link := range sourceLinks {
 			if _, exists := seen[link]; exists {
 				continue
 			}
@@ -672,6 +699,10 @@ func (a *AggregateService) collectAggregateLinksContext(ctx context.Context, hos
 		return nil, aggregateUsage{}, common.NewError("no subscription links found")
 	}
 	return links, usage, nil
+}
+
+func aggregateSourceError(sourceIndex int, cause error) error {
+	return fmt.Errorf("%w: source %d: %w", errUpstreamSubscription, sourceIndex+1, cause)
 }
 
 func (a *AggregateService) selfAggregateURI(host string) (string, error) {

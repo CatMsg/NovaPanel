@@ -433,6 +433,9 @@ func (s *RemoteBackupService) backup(ctx context.Context, d *backupDAV, owner st
 	if _, err := database.RehearseDB(ctx, path); err != nil {
 		return nil, err
 	}
+	if err := ValidateRestoreSnapshotConfig(ctx, path); err != nil {
+		return nil, fmt.Errorf("generated sing-box config validation failed: %w", err)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, errors.New("cannot open private snapshot")
@@ -665,7 +668,10 @@ func (s *RemoteBackupService) rehearse(ctx context.Context, d *backupDAV, owner,
 	if err != nil {
 		return nil, err
 	}
-	result := &RemoteBackupResult{Artifact: &m, Summary: summary, Message: "Size, SHA-256, SQLite quick_check and required schema passed; live database untouched"}
+	if err := ValidateRestoreSnapshotConfig(ctx, path); err != nil {
+		return nil, fmt.Errorf("recovery snapshot sing-box config validation failed: %w", err)
+	}
+	result := &RemoteBackupResult{Artifact: &m, Summary: summary, Message: "Size, SHA-256, SQLite integrity, schema and generated sing-box config passed; live database untouched"}
 	if download {
 		result.RecoveryPath, result.Cleanup, keep = path, cleanup, true
 	}

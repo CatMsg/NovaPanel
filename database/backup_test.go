@@ -3,6 +3,8 @@ package database
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,14 +16,52 @@ import (
 	"gorm.io/gorm"
 )
 
+type oneByteReader struct{ reader io.Reader }
+
+func (r oneByteReader) Read(p []byte) (int, error) {
+	if len(p) > 1 {
+		p = p[:1]
+	}
+	return r.reader.Read(p)
+}
+
+func TestIsSQLiteDBHandlesShortReads(t *testing.T) {
+	valid := oneByteReader{reader: bytes.NewReader([]byte("SQLite format 3\x00"))}
+	got, err := IsSQLiteDB(valid)
+	if err != nil || !got {
+		t.Fatalf("fragmented SQLite signature = %t, err=%v; want true", got, err)
+	}
+
+	truncated := oneByteReader{reader: bytes.NewReader([]byte("SQLite"))}
+	got, err = IsSQLiteDB(truncated)
+	if got || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated SQLite signature = %t, err=%v; want unexpected EOF", got, err)
+	}
+}
+
 func TestBackupStripsRemoteSecretsAndRehearsalIsReadOnly(t *testing.T) {
 	if err := InitDB(filepath.Join(t.TempDir(), "snapshot-source.db")); err != nil {
 		t.Fatal(err)
 	}
+	settings := map[string]string{}
+	for _, key := range CurrentRequiredSettingKeys() {
+		settings[key] = ""
+	}
+	settings["secret"] = "restore-test-signing-secret-32-bytes"
+	settings["timeLocation"] = "UTC"
+	settings["webPort"] = "2095"
+	settings["subPort"] = "2096"
+	settings["webPath"] = "/app/"
+	settings["subPath"] = "/sub/"
+	settings["config"] = `{"log":{"level":"info"}}`
+	settings["maintenanceMode"] = "false"
 	for key, value := range map[string]string{
 		"remoteBackupConfig": `{"password":"synthetic-never-export"}`, "remoteBackupOwner": "synthetic-owner", "remoteBackupState": "synthetic-state",
-		"webCertFile": "", "webKeyFile": "", "webDomain": "", "subCertFile": "", "subKeyFile": "", "subDomain": "", "maintenanceMode": "false", "test-marker": "preserve",
+		"webCertFile": "", "webKeyFile": "", "webDomain": "", "subCertFile": "", "subKeyFile": "", "subDomain": "", "test-marker": "preserve",
 	} {
+		settings[key] = value
+	}
+	for key, value := range settings {
 		if err := GetDB().Create(&model.Setting{Key: key, Value: value}).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -130,6 +170,9 @@ func TestImportDBAdvancesAuthSessionEpochFromLiveDatabase(t *testing.T) {
 	if err := GetDB().Create(&model.Setting{Key: AuthSessionEpochSettingKey, Value: "7"}).Error; err != nil {
 		t.Fatalf("set live auth session epoch: %v", err)
 	}
+	if err := RevokeSession(GetDB(), "id:live-revoked"); err != nil {
+		t.Fatalf("revoke live session: %v", err)
+	}
 
 	backupPath := filepath.Join(t.TempDir(), "legacy-backup.db")
 	backupDB, err := gorm.Open(sqlite.Open(backupPath), &gorm.Config{})
@@ -137,21 +180,12 @@ func TestImportDBAdvancesAuthSessionEpochFromLiveDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	createCompleteTestSchema(t, backupDB)
-	settings := []model.Setting{
-		{Key: "maintenanceMode", Value: "false"},
-		{Key: "remoteBackupConfig", Value: ""},
-		{Key: "remoteBackupOwner", Value: ""},
-		{Key: "remoteBackupState", Value: ""},
-		{Key: "webCertFile", Value: ""},
-		{Key: "webKeyFile", Value: ""},
-		{Key: "webDomain", Value: ""},
-		{Key: "subCertFile", Value: ""},
-		{Key: "subKeyFile", Value: ""},
-		{Key: "subDomain", Value: ""},
-		{Key: "fleetServers", Value: "[]"},
-	}
+	settings := restoreReviewSettings("[]")
 	if err := backupDB.Create(&settings).Error; err != nil {
 		t.Fatalf("prepare legacy backup: %v", err)
+	}
+	if err := RevokeSession(backupDB, "id:backup-revoked"); err != nil {
+		t.Fatalf("prepare backup revocation: %v", err)
 	}
 	backupSQL, err := backupDB.DB()
 	if err != nil {
@@ -175,6 +209,48 @@ func TestImportDBAdvancesAuthSessionEpochFromLiveDatabase(t *testing.T) {
 	}
 	if epoch, err := GetAuthSessionEpoch(GetDB()); err != nil || epoch != 9 {
 		t.Fatalf("restored auth session epoch = %d, err=%v; want 9", epoch, err)
+	}
+	for _, identity := range []string{"id:live-revoked", "id:backup-revoked"} {
+		epoch, revoked, err := ReadSessionState(GetDB(), identity)
+		if err != nil || epoch != 9 || revoked {
+			t.Fatalf("restored state for %s: epoch=%d revoked=%v err=%v", identity, epoch, revoked, err)
+		}
+	}
+}
+
+func TestImportDBRejectsSnapshotConfigBeforeLiveSwap(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NOVAS_DB_FOLDER", dir)
+	if err := InitDB(config.GetDBPath()); err != nil {
+		t.Fatalf("initialize live database: %v", err)
+	}
+	if err := GetDB().Create(&model.Setting{Key: "restore-marker", Value: "keep-live"}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	backupPath := restoreReviewSnapshot(t, "[]")
+	backupFile, err := os.Open(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backupFile.Close()
+	called := false
+	validator := func(_ context.Context, snapshot string) error {
+		called = true
+		if snapshot == config.GetDBPath() {
+			t.Fatal("validator received live database path instead of isolated restore copy")
+		}
+		return errors.New("synthetic sing-box parse failure")
+	}
+	if err := ImportDBWithMaintenanceAndValidator(backupFile, false, validator); err == nil || !strings.Contains(err.Error(), "synthetic sing-box parse failure") {
+		t.Fatalf("restore should reject invalid generated config: %v", err)
+	}
+	if !called {
+		t.Fatal("restore config validator was not called")
+	}
+	var marker model.Setting
+	if err := GetDB().Where("key = ?", "restore-marker").First(&marker).Error; err != nil || marker.Value != "keep-live" {
+		t.Fatalf("failed restore changed live database marker: marker=%+v err=%v", marker, err)
 	}
 }
 
@@ -247,18 +323,23 @@ func TestValidateAndSanitizeRestoreDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	createCompleteTestSchema(t, conn)
-	settings := []model.Setting{
-		{Key: "maintenanceMode", Value: "false"},
-		{Key: "remoteBackupConfig", Value: ""},
-		{Key: "remoteBackupOwner", Value: ""},
-		{Key: "remoteBackupState", Value: ""},
-		{Key: "webCertFile", Value: "/missing/web.crt"},
-		{Key: "webKeyFile", Value: "/missing/web.key"},
-		{Key: "webDomain", Value: "example.com"},
-		{Key: "subCertFile", Value: "/missing/sub.crt"},
-		{Key: "subKeyFile", Value: "/missing/sub.key"},
-		{Key: "subDomain", Value: "sub.example.com"},
-		{Key: "fleetServers", Value: `[{"id":"tk","name":"tk"}]`},
+	fleet := `[{"id":"tk","name":"tk"}]`
+	settings := restoreReviewSettings(fleet)
+	for index := range settings {
+		switch settings[index].Key {
+		case "webCertFile":
+			settings[index].Value = "/missing/web.crt"
+		case "webKeyFile":
+			settings[index].Value = "/missing/web.key"
+		case "webDomain":
+			settings[index].Value = "example.com"
+		case "subCertFile":
+			settings[index].Value = "/missing/sub.crt"
+		case "subKeyFile":
+			settings[index].Value = "/missing/sub.key"
+		case "subDomain":
+			settings[index].Value = "sub.example.com"
+		}
 	}
 	if err := conn.Create(&settings).Error; err != nil {
 		t.Fatal(err)
@@ -326,6 +407,52 @@ func TestRestoreFallbackDatabaseReopensLiveConnection(t *testing.T) {
 	}
 	if setting.Value != "fallback" {
 		t.Fatalf("marker = %q, want fallback", setting.Value)
+	}
+}
+
+func TestMoveCurrentDatabaseToFallbackPreservesExistingBackupOnFailure(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "missing.db")
+	fallbackPath := dbPath + ".backup"
+	previousBackup := []byte("previous known-good backup")
+	if err := os.WriteFile(fallbackPath, previousBackup, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := moveCurrentDatabaseToFallback(dbPath); err == nil {
+		t.Fatal("move without a current database unexpectedly succeeded")
+	}
+	got, err := os.ReadFile(fallbackPath)
+	if err != nil {
+		t.Fatalf("read previous fallback after failed move: %v", err)
+	}
+	if !bytes.Equal(got, previousBackup) {
+		t.Fatalf("previous fallback changed after failed move: %q", got)
+	}
+}
+
+func TestMoveCurrentDatabaseToFallbackAtomicallyReplacesExistingBackup(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "current.db")
+	fallbackPath := dbPath + ".backup"
+	currentDatabase := []byte("current database")
+	if err := os.WriteFile(dbPath, currentDatabase, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fallbackPath, []byte("older backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := moveCurrentDatabaseToFallback(dbPath); err != nil {
+		t.Fatalf("move current database to fallback: %v", err)
+	}
+	got, err := os.ReadFile(fallbackPath)
+	if err != nil {
+		t.Fatalf("read replacement fallback: %v", err)
+	}
+	if !bytes.Equal(got, currentDatabase) {
+		t.Fatalf("fallback = %q, want current database %q", got, currentDatabase)
+	}
+	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("current database path still exists after move: %v", err)
 	}
 }
 

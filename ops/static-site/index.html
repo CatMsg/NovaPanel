@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#e9e8df">
+  <title>Personal Cloud | 登录</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #e9e8df;
+      --panel: #f7f6ef;
+      --ink: #172723;
+      --muted: #747c73;
+      --line: #dcddd3;
+      --lime: #d2e47b;
+      --forest: #263d36;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      color: var(--ink);
+      background: var(--paper);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      min-width: 320px;
+      min-height: 100vh;
+      min-height: 100svh;
+      display: grid;
+      place-items: center;
+      margin: 0;
+      padding: clamp(14px, 3vw, 38px);
+      background:
+        radial-gradient(ellipse at 14% 8%, rgb(255 255 255 / 75%), transparent 27rem),
+        var(--paper);
+    }
+    .portal {
+      width: min(100%, 1120px);
+      min-height: min(720px, calc(100svh - 76px));
+      display: grid;
+      grid-template-columns: 1.07fr .93fr;
+      overflow: hidden;
+      border: 1px solid rgb(23 39 35 / 12%);
+      border-radius: 28px;
+      background: var(--panel);
+      box-shadow: 0 28px 80px rgb(34 48 42 / 12%);
+    }
+    .welcome {
+      position: relative;
+      min-height: 640px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      padding: clamp(32px, 5vw, 62px);
+      color: #f5f2e8;
+      background:
+        radial-gradient(circle at 73% 50%, rgb(120 152 119 / 19%), transparent 17rem),
+        linear-gradient(150deg, #1b2c28 0%, #263c35 54%, #344a3e 100%);
+    }
+    .welcome::before,
+    .welcome::after {
+      position: absolute;
+      width: 380px;
+      height: 380px;
+      border: 1px solid rgb(229 237 206 / 12%);
+      border-radius: 50%;
+      content: "";
+      pointer-events: none;
+    }
+    .welcome::before { right: -205px; bottom: -150px; }
+    .welcome::after { right: -145px; bottom: -91px; }
+    .brand {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: .92rem;
+      font-weight: 650;
+      letter-spacing: .02em;
+    }
+    .brand-mark {
+      width: 37px;
+      height: 37px;
+      display: grid;
+      place-items: center;
+      border: 1px solid rgb(245 242 232 / 30%);
+      border-radius: 12px;
+      color: var(--lime);
+    }
+    .brand-mark svg { width: 21px; height: 21px; }
+    .welcome-copy {
+      position: relative;
+      z-index: 1;
+      max-width: 500px;
+      margin-top: clamp(76px, 11vw, 132px);
+    }
+    .eyebrow, .preview-tag, .mini-label {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: .65rem;
+      letter-spacing: .16em;
+      text-transform: uppercase;
+    }
+    .eyebrow { margin: 0 0 22px; color: var(--lime); }
+    h1 {
+      margin: 0;
+      font-family: Georgia, "Songti SC", "SimSun", serif;
+      font-size: clamp(2.5rem, 5.3vw, 4.7rem);
+      font-weight: 400;
+      letter-spacing: -.065em;
+      line-height: 1.15;
+    }
+    .welcome-copy > p:last-child {
+      max-width: 350px;
+      margin: 22px 0 0;
+      color: rgb(245 242 232 / 68%);
+      font-size: .98rem;
+      line-height: 1.85;
+    }
+    .cloud-art {
+      position: absolute;
+      right: 7%;
+      bottom: 10%;
+      width: min(42%, 245px);
+      aspect-ratio: 1;
+      display: grid;
+      place-items: center;
+      border: 1px solid rgb(231 237 208 / 20%);
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 28%, rgb(210 228 123 / 19%), transparent 58%);
+      box-shadow: inset 0 0 50px rgb(210 228 123 / 6%);
+    }
+    .cloud-art::before, .cloud-art::after {
+      position: absolute;
+      inset: 13%;
+      border: 1px solid rgb(231 237 208 / 14%);
+      border-radius: 50%;
+      content: "";
+    }
+    .cloud-art::after { inset: 27%; border-style: dashed; }
+    .cloud-icon { position: relative; z-index: 1; width: 76px; color: var(--lime); }
+    .cloud-caption {
+      position: absolute;
+      right: 8%;
+      bottom: 12%;
+      z-index: 2;
+      color: rgb(245 242 232 / 61%);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: .58rem;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+    .welcome-foot {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: auto;
+      color: rgb(245 242 232 / 54%);
+      font-size: .75rem;
+    }
+    .welcome-foot::before {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--lime);
+      box-shadow: 0 0 0 4px rgb(210 228 123 / 13%);
+      content: "";
+    }
+    .login-side {
+      display: grid;
+      place-items: center;
+      padding: clamp(30px, 5vw, 66px);
+    }
+    .login-card { width: min(100%, 370px); }
+    .preview-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 32px;
+      color: #798270;
+      font-size: .59rem;
+    }
+    .preview-tag::before {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #b5c86a;
+      content: "";
+    }
+    h2 {
+      margin: 0;
+      font-family: Georgia, "Songti SC", "SimSun", serif;
+      font-size: 2.35rem;
+      font-weight: 400;
+      letter-spacing: -.055em;
+    }
+    .login-intro { margin: 10px 0 32px; color: var(--muted); font-size: .9rem; line-height: 1.7; }
+    .field { display: block; margin-top: 18px; }
+    .field-label { display: block; margin-bottom: 8px; color: #4d5851; font-size: .78rem; font-weight: 600; }
+    .field input {
+      width: 100%;
+      height: 52px;
+      padding: 0 15px;
+      border: 1px solid #d9dbd1;
+      border-radius: 11px;
+      outline: none;
+      background: #f1f1e9;
+      color: #727a70;
+      font: inherit;
+      font-size: .86rem;
+      transition: border-color .18s ease, box-shadow .18s ease, background .18s ease;
+    }
+    .field input:focus { border-color: #82905e; background: #fff; box-shadow: 0 0 0 3px rgb(130 144 94 / 14%); }
+    .field input::placeholder { color: #9aa096; opacity: 1; }
+    .sign-in {
+      width: 100%;
+      height: 53px;
+      margin-top: 26px;
+      border: 0;
+      border-radius: 11px;
+      background: #82905e;
+      color: #f9f8f1;
+      font: inherit;
+      font-size: .9rem;
+      font-weight: 650;
+      cursor: pointer;
+      transition: background .18s ease, transform .18s ease;
+    }
+    .sign-in:hover { background: #66754b; }
+    .sign-in:active { transform: translateY(1px); }
+    .sign-in:focus-visible { outline: 3px solid rgb(130 144 94 / 32%); outline-offset: 3px; }
+    .login-error {
+      margin: 13px 0 0;
+      padding: 11px 13px;
+      border: 1px solid #e8c7ba;
+      border-radius: 9px;
+      background: #fff1eb;
+      color: #a33f2d;
+      font-size: .78rem;
+      line-height: 1.55;
+    }
+    .login-divider { height: 1px; margin: 34px 0 20px; background: var(--line); }
+    .secure-note { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: .73rem; }
+    .secure-note svg { width: 17px; height: 17px; flex: none; color: var(--forest); }
+    .legal { margin-top: 34px; color: #969b92; font-size: .64rem; line-height: 1.7; text-align: center; }
+    @media (max-width: 820px) {
+      body { padding: 14px; }
+      .portal { grid-template-columns: 1fr .95fr; min-height: min(700px, calc(100svh - 28px)); }
+      .welcome { min-height: 600px; padding: 34px; }
+      .welcome-copy { margin-top: 95px; }
+      .cloud-art { right: 8%; bottom: 15%; width: 42%; }
+      .login-side { padding: 34px; }
+    }
+    @media (max-width: 650px) {
+      body { display: block; padding: 0; background: var(--panel); }
+      .portal { width: 100%; min-height: 100vh; min-height: 100svh; display: flex; flex-direction: column; border: 0; border-radius: 0; box-shadow: none; }
+      .welcome { min-height: 380px; padding: 25px 24px 28px; }
+      .brand { font-size: .85rem; }
+      .brand-mark { width: 34px; height: 34px; }
+      .welcome-copy { margin-top: 55px; }
+      .eyebrow { margin-bottom: 14px; font-size: .59rem; }
+      h1 { max-width: 390px; font-size: clamp(2.5rem, 10.8vw, 3.6rem); }
+      .welcome-copy > p:last-child { max-width: 280px; margin-top: 13px; font-size: .84rem; }
+      .cloud-art { right: 8%; bottom: 11%; width: 27%; min-width: 95px; }
+      .cloud-icon { width: 44px; }
+      .cloud-caption { right: 7%; bottom: 7%; font-size: .48rem; }
+      .welcome-foot { margin-top: 40px; font-size: .68rem; }
+      .login-side { flex: 1; align-items: start; padding: 35px 25px 28px; }
+      .login-card { width: min(100%, 420px); margin-inline: auto; }
+      .preview-tag { margin-bottom: 20px; }
+      h2 { font-size: 2.05rem; }
+      .login-intro { margin-bottom: 25px; }
+      .legal { margin-top: 25px; }
+    }
+    @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  </style>
+</head>
+<body>
+  <main class="portal">
+    <section class="welcome" aria-labelledby="welcome-title">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 15.5a4.5 4.5 0 0 1 1.2-8.84A6.2 6.2 0 0 1 18 8.2a3.8 3.8 0 0 1 .2 7.6H5Z"/>
+            <path d="M8 18.5h8"/>
+          </svg>
+        </span>
+        <span>Personal Cloud</span>
+      </div>
+      <div class="welcome-copy">
+        <p class="eyebrow">Your space / Your pace</p>
+        <h1 id="welcome-title">把日常，安放在自己的空间。</h1>
+        <p>一处只属于你的文件空间。安静、私密，随时可达。</p>
+      </div>
+      <div class="cloud-art" role="img" aria-label="云端空间的抽象插画">
+        <svg class="cloud-icon" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+          <path d="M20 48.5a12.5 12.5 0 0 1 3.3-24.56A17.3 17.3 0 0 1 56.1 28.4a10.56 10.56 0 0 1 .6 21.1H20Z" stroke="currentColor" stroke-width="2.2"/>
+          <path d="M40 39v20m0 0-8-8m8 8 8-8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="cloud-caption">Only yours</span>
+      </div>
+      <div class="welcome-foot">A quieter place for your digital life</div>
+    </section>
+
+    <section class="login-side" aria-labelledby="login-title">
+      <div class="login-card">
+        <span class="preview-tag">Private cloud access</span>
+        <h2 id="login-title">欢迎回来</h2>
+        <p class="login-intro">登录以继续访问你的云空间。</p>
+        <label class="field">
+          <span class="field-label">账号</span>
+          <input id="account" type="text" placeholder="邮箱或用户名" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </label>
+        <label class="field">
+          <span class="field-label">密码</span>
+          <input id="password" type="password" placeholder="请输入密码" autocomplete="new-password">
+        </label>
+        <button class="sign-in" id="sign-in" type="button">登录云空间</button>
+        <p class="login-error" id="login-error" role="alert" hidden>密码错误。</p>
+        <div class="login-divider"></div>
+        <div class="secure-note">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3.5 19 6v5.4c0 4.3-2.8 7.7-7 9.1-4.2-1.4-7-4.8-7-9.1V6l7-2.5Z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+          <span>你的空间，只对你开放。</span>
+        </div>
+        <p class="legal">私人云端 · 安全访问界面</p>
+      </div>
+    </section>
+  </main>
+  <script>
+    const accountField = document.getElementById("account");
+    const passwordField = document.getElementById("password");
+    const errorMessage = document.getElementById("login-error");
+    const signInButton = document.getElementById("sign-in");
+
+    function showLoginMessage(message) {
+      errorMessage.textContent = message;
+      errorMessage.hidden = false;
+    }
+
+    async function submitLogin() {
+      const body = new URLSearchParams({
+        username: accountField.value.trim(),
+        password: passwordField.value,
+      });
+      signInButton.disabled = true;
+      signInButton.textContent = "正在登录…";
+      errorMessage.hidden = true;
+
+      try {
+        const response = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+          body,
+          credentials: "same-origin",
+          cache: "no-store",
+          redirect: "error",
+        });
+        if (response.status === 401) {
+          showLoginMessage("密码错误。");
+        } else if (!response.ok) {
+          showLoginMessage("密码错误。");
+        } else {
+          window.location.assign("/home");
+        }
+      } catch {
+        showLoginMessage("密码错误。");
+      } finally {
+        accountField.value = "";
+        passwordField.value = "";
+        signInButton.disabled = false;
+        signInButton.textContent = "登录云空间";
+      }
+    }
+
+    signInButton.addEventListener("click", submitLogin);
+    [accountField, passwordField].forEach((field) => {
+      field.addEventListener("input", () => { errorMessage.hidden = true; });
+      field.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          submitLogin();
+        }
+      });
+    });
+  </script>
+</body>
+</html>

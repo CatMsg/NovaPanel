@@ -17,8 +17,16 @@ func NewCronJob() *CronJob {
 	return &CronJob{}
 }
 
+func newScheduler(loc *time.Location) *cron.Cron {
+	return cron.New(
+		cron.WithLocation(loc),
+		cron.WithSeconds(),
+		cron.WithChain(cron.SkipIfStillRunning(cron.DefaultLogger)),
+	)
+}
+
 func (c *CronJob) Start(loc *time.Location) error {
-	c.cron = cron.New(cron.WithLocation(loc), cron.WithSeconds())
+	c.cron = newScheduler(loc)
 	jobs := []struct {
 		spec string
 		job  cron.Job

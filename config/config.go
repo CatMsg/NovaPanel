@@ -46,6 +46,19 @@ func IsDebug() bool {
 	return RuntimeEnv("DEBUG") == "true"
 }
 
+// IsDevelopmentMode identifies the local run mode that enables the development
+// default administrator and loopback-only panel listeners.
+func IsDevelopmentMode() bool {
+	return RuntimeEnv("DEVELOPMENT_DEFAULT_ADMIN") == "1"
+}
+
+// IsDevelopmentSafeMode keeps imported production data from opening listeners
+// or triggering host/remote side effects during ordinary local UI development.
+// A developer must explicitly opt in before enabling the data plane.
+func IsDevelopmentSafeMode() bool {
+	return IsDevelopmentMode() && RuntimeEnv("DEVELOPMENT_ENABLE_DATA_PLANE") != "1"
+}
+
 func RuntimeEnv(suffix string) string {
 	return os.Getenv("NOVAS_" + suffix)
 }

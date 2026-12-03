@@ -114,7 +114,11 @@ func (s *MaintenanceService) ImportDatabase(file multipart.File) error {
 	s.transitionMu.Lock()
 	defer s.transitionMu.Unlock()
 
-	return database.ImportDBWithMaintenance(file, IsMaintenanceMode())
+	return database.ImportDBWithMaintenanceAndValidator(
+		file,
+		IsMaintenanceMode(),
+		database.RestoreSnapshotConfigValidator(ValidateRestoreSnapshotConfig),
+	)
 }
 
 func (s *MaintenanceService) pauseLocked() error {

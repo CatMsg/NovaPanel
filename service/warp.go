@@ -69,6 +69,19 @@ type warpLicenseResponse struct {
 	} `json:"errors"`
 }
 
+func warpLicenseFromExt(raw json.RawMessage) (string, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", nil
+	}
+	var ext struct {
+		LicenseKey string `json:"license_key"`
+	}
+	if err := json.Unmarshal(raw, &ext); err != nil {
+		return "", fmt.Errorf("parse stored WARP endpoint metadata: %w", err)
+	}
+	return ext.LicenseKey, nil
+}
+
 func doWarpRequest(req *http.Request) ([]byte, error) {
 	resp, err := warpHTTPClient.Do(req)
 	if err != nil {

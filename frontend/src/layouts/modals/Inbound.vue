@@ -419,9 +419,7 @@ export default {
   },
   watch: {
     visible(newValue) {
-      if (newValue) {
-        this.loading = true
-      }
+      this.loading = newValue && Number(this.$props.id) > 0
     },
   },
   components: {

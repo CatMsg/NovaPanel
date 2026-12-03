@@ -19,6 +19,7 @@ type UserCenterService struct {
 }
 
 type userCenterView struct {
+	ScriptNonce      string
 	Name             string
 	Enabled          bool
 	Online           bool
@@ -41,11 +42,32 @@ type userCenterView struct {
 	ProfileTitle     string
 }
 
+type userCenterSnapshot struct {
+	client         *model.Client
+	resetLocation  *time.Location
+	updateInterval int
+}
+
 func (s *UserCenterService) Build(subID string, now time.Time) (userCenterView, []string, error) {
-	client, err := s.ClientService.GetByName(subID)
+	snapshot, err := readSubscriptionSnapshot(func() (userCenterSnapshot, error) {
+		client, err := s.ClientService.GetByName(subID)
+		if err != nil {
+			return userCenterSnapshot{}, err
+		}
+		resetLocation := now.Location()
+		if client.AutoReset {
+			resetLocation, err = s.SettingService.GetTimeLocation()
+			if err != nil {
+				return userCenterSnapshot{}, err
+			}
+		}
+		updateInterval, _ := s.SettingService.GetSubUpdates()
+		return userCenterSnapshot{client: client, resetLocation: resetLocation, updateInterval: updateInterval}, nil
+	})
 	if err != nil {
 		return userCenterView{}, nil, err
 	}
+	client := snapshot.Data.client
 
 	online, err := s.StatsService.IsUserOnline(client.Name)
 	if err != nil {
@@ -55,18 +77,9 @@ func (s *UserCenterService) Build(subID string, now time.Time) (userCenterView, 
 		online = false
 	}
 
-	resetLocation := now.Location()
-	if client.AutoReset {
-		resetLocation, err = s.SettingService.GetTimeLocation()
-		if err != nil {
-			return userCenterView{}, nil, err
-		}
-	}
-
-	updateInterval, _ := s.SettingService.GetSubUpdates()
-	view := newUserCenterView(client, online, updateInterval, now, resetLocation)
+	view := newUserCenterView(client, online, snapshot.Data.updateInterval, now, snapshot.Data.resetLocation)
 	applyInheritedUserPoolUsage(&view, client)
-	return view, getClientSubscriptionHeaders(client, updateInterval), nil
+	return view, getClientSubscriptionHeaders(client, snapshot.Data.updateInterval), nil
 }
 
 func applyInheritedUserPoolUsage(view *userCenterView, client *model.Client) {
@@ -362,7 +375,7 @@ var userCenterTemplate = template.Must(template.New("user-center").Parse(`<!doct
     <p class="foot">此页面只展示当前订阅标识可访问的信息 · NovaPanel</p>
   </main>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script>
+  <script nonce="{{.ScriptNonce}}">
     (() => {
       const subscriptionURL = (format) => {
         const url = new URL(window.location.href);

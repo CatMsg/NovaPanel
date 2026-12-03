@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/CatMsg/NovaPanel/logger"
 	"github.com/op/go-logging"
@@ -50,6 +51,21 @@ esac
 	stopMieruRuntime(runtimeState)
 	if runtimeState.running.Load() {
 		t.Fatal("fake mita was still running after stop")
+	}
+}
+
+func TestMieruSyncAndWatchdogAreDisabledInDevelopmentSafeMode(t *testing.T) {
+	t.Setenv("NOVAS_DEVELOPMENT_DEFAULT_ADMIN", "1")
+	t.Setenv("NOVAS_DEVELOPMENT_ENABLE_DATA_PLANE", "")
+	service := NewMieruService()
+	if err := service.SyncFromDB(); err != nil {
+		t.Fatalf("sync Mieru in development safe mode: %v", err)
+	}
+	service.StartWatchdog()
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if service.active != nil || service.watchCancel != nil {
+		t.Fatal("development safe mode started a Mieru runtime or watchdog")
 	}
 }
 
@@ -333,6 +349,95 @@ func TestBuildMieruAuthRequestRejectsOversizedCredentials(t *testing.T) {
 	}
 	if string(request) != string([]byte{0x01, 0x04, 'u', 's', 'e', 'r', 0x04, 'p', 'a', 's', 's'}) {
 		t.Fatalf("unexpected authentication request: %x", request)
+	}
+}
+
+func TestMieruCaptureOutputTruncatesOversizedLines(t *testing.T) {
+	runtimeState := &mieruRuntime{logs: make([]string, 0, mieruLogLimit)}
+	line := strings.Repeat("界", mieruMaxLogLineBytes)
+	runtimeState.captureOutput(strings.NewReader(line + "\n"))
+
+	runtimeState.mu.Lock()
+	defer runtimeState.mu.Unlock()
+	if len(runtimeState.logs) != 1 {
+		t.Fatalf("captured %d lines, want 1", len(runtimeState.logs))
+	}
+	got := runtimeState.logs[0]
+	if len(got) > mieruMaxLogLineBytes {
+		t.Fatalf("stored log line is %d bytes, max is %d", len(got), mieruMaxLogLineBytes)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatal("truncated log line is not valid UTF-8")
+	}
+	if !strings.HasSuffix(got, mieruLogTruncatedMark) {
+		t.Fatalf("truncated log line lacks marker: %q", got[len(got)-len(mieruLogTruncatedMark):])
+	}
+}
+
+func TestMieruCaptureOutputDrainsOversizedPipeAndContinues(t *testing.T) {
+	runtimeState := &mieruRuntime{logs: make([]string, 0, mieruLogLimit)}
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	writeDone := make(chan error, 1)
+	payload := strings.Repeat("x", (1<<20)+1) + "\nnext line\n"
+	go func() {
+		_, err := io.WriteString(writer, payload)
+		_ = writer.CloseWithError(err)
+		writeDone <- err
+	}()
+
+	runtimeState.captureOutput(reader)
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatalf("write child output: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader stopped draining the child output pipe")
+	}
+
+	runtimeState.mu.Lock()
+	defer runtimeState.mu.Unlock()
+	if len(runtimeState.logs) != 2 {
+		t.Fatalf("captured %d log lines, want 2: %#v", len(runtimeState.logs), runtimeState.logs)
+	}
+	first := runtimeState.logs[0]
+	if len(first) > mieruMaxLogLineBytes || !utf8.ValidString(first) || !strings.HasSuffix(first, mieruLogTruncatedMark) {
+		t.Fatalf("oversized line was not safely truncated: bytes=%d validUTF8=%v line=%q", len(first), utf8.ValidString(first), first)
+	}
+	if runtimeState.logs[1] != "next line" {
+		t.Fatalf("log after oversized line = %q, want %q", runtimeState.logs[1], "next line")
+	}
+	if runtimeState.lastError != "" {
+		t.Fatalf("oversized output set runtime error: %q", runtimeState.lastError)
+	}
+}
+
+func TestMieruCaptureOutputMarksTruncatedInternalWhitespace(t *testing.T) {
+	runtimeState := &mieruRuntime{logs: make([]string, 0, mieruLogLimit)}
+	runtimeState.captureOutput(strings.NewReader("start" + strings.Repeat(" ", mieruMaxLogLineBytes*2) + "end\n"))
+
+	runtimeState.mu.Lock()
+	defer runtimeState.mu.Unlock()
+	if len(runtimeState.logs) != 1 {
+		t.Fatalf("captured %d log lines, want 1", len(runtimeState.logs))
+	}
+	got := runtimeState.logs[0]
+	if len(got) != mieruMaxLogLineBytes || !strings.HasPrefix(got, "start") || !strings.HasSuffix(got, mieruLogTruncatedMark) {
+		t.Fatalf("long internal whitespace was not truncated consistently: bytes=%d line=%q", len(got), got)
+	}
+}
+
+func TestMieruCaptureOutputTrimsUnboundedOuterWhitespace(t *testing.T) {
+	runtimeState := &mieruRuntime{logs: make([]string, 0, mieruLogLimit)}
+	spaces := strings.Repeat(" ", mieruMaxLogLineBytes*2)
+	runtimeState.captureOutput(strings.NewReader(spaces + "message" + spaces + "\n"))
+
+	runtimeState.mu.Lock()
+	defer runtimeState.mu.Unlock()
+	if len(runtimeState.logs) != 1 || runtimeState.logs[0] != "message" {
+		t.Fatalf("outer whitespace changed the captured log: %#v", runtimeState.logs)
 	}
 }
 

@@ -8,6 +8,11 @@ on:
         required: false
         default: ""
         type: string
+      preflight_only:
+        description: "仅运行全部检查和构建，不创建/发布 Release；构建产物在 Actions 中保留 1 天"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -28,6 +33,7 @@ jobs:
   test-frontend:
     name: 前端检查
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: 检出仓库
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -79,6 +85,7 @@ jobs:
 
   build-frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: 检出仓库
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -113,6 +120,7 @@ jobs:
   test-backend:
     name: 后端测试
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: 检出仓库
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -289,6 +297,7 @@ jobs:
             arch: amd64
             file_arch: x86-64
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: 检出仓库
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -478,6 +487,7 @@ jobs:
 
   publish-release:
     name: 发布 Release 产物
+    if: ${{ success() && inputs.preflight_only != true }}
     needs:
       - build-linux
       - test-frontend
@@ -486,6 +496,7 @@ jobs:
       - test-fresh-ufw-linux
       - test-acme-cron-linux
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
       attestations: read
@@ -661,12 +672,33 @@ jobs:
           draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')"
           [[ "$draft" == "false" ]] || { echo "Release still marked as draft" >&2; exit 1; }
 
+  preflight-summary:
+    name: 预检完成（未发布）
+    if: ${{ inputs.preflight_only == true }}
+    needs:
+      - build-linux
+      - test-frontend
+      - test-backend
+      - test-sing-box-race
+      - test-fresh-ufw-linux
+      - test-acme-cron-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: 提示构建产物位置
+        run: |
+          echo "全部预检、测试和 Linux 构建已通过；未创建或发布 GitHub Release。"
+          echo "打包文件可在本次 Actions run 的 Artifacts 中下载，保留 1 天。"
+
   cleanup-failed-runs:
     name: 清理失败的旧 Run
     needs:
       - publish-release
     if: ${{ needs.publish-release.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       actions: write
       contents: read
@@ -676,18 +708,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           WORKFLOW_FILE: release.yml
-          CURRENT_SHA: ${{ github.sha }}
+          CURRENT_BRANCH: ${{ github.ref_name }}
           CURRENT_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
 
-          runs=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_FILE/runs?status=completed&per_page=100" \
+          runs=$(gh api --paginate "repos/$REPO/actions/workflows/$WORKFLOW_FILE/runs?status=completed&per_page=100" \
             --jq '.workflow_runs[]
-              | select(.head_sha == env.CURRENT_SHA and .conclusion != "success" and (.id | tostring) != env.CURRENT_RUN_ID)
+              | select(.head_branch == env.CURRENT_BRANCH and .conclusion == "failure" and (.id | tostring) != env.CURRENT_RUN_ID)
               | .id')
 
           if [ -z "$runs" ]; then
-            echo "没有需要清理的失败 Run"
+            echo "当前分支没有需要清理的失败发布 Run"
             exit 0
           fi
 

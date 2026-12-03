@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -35,6 +36,23 @@ func TestGetDbPreventsCachingSensitiveBackup(t *testing.T) {
 	}
 	if got := recorder.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+}
+
+func TestGetCheckOutboundRejectsCallerSuppliedURL(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/checkOutbound?tag=direct&link=http%3A%2F%2F127.0.0.1%2Flatest%2Fmeta-data", nil)
+
+	(&ApiService{}).GetCheckOutbound(context)
+
+	var response Msg
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v; body=%s", err, recorder.Body.String())
+	}
+	if response.Success || !strings.Contains(response.Msg, "custom outbound test URLs are not supported") {
+		t.Fatalf("response = %+v, want custom URL rejection before probing", response)
 	}
 }
 

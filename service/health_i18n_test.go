@@ -42,3 +42,25 @@ func TestLocalizeHealthReportKeepsChineseDefaultAndTranslatesTraditional(t *test
 		t.Fatalf("unexpected Traditional Chinese health check: %#v", traditional.Checks[0])
 	}
 }
+
+func TestLocalizeLoginProtectionPolicyFailure(t *testing.T) {
+	status := LoginProtectionStatus{Supported: true, Installed: true, Active: true, BanTimeSeconds: -1}
+	check := loginProtectionHealthCheck(status)
+	report := &HealthReport{
+		Checks:      []HealthCheck{check},
+		Diagnostics: map[string]interface{}{"loginProtection": status},
+	}
+	localized := LocalizeHealthReport(report, "en")
+	if localized.Checks[0].Status != "error" || !strings.Contains(localized.Checks[0].Summary, "-1 seconds") {
+		t.Fatalf("unexpected localized active-policy failure: %+v", localized.Checks[0])
+	}
+
+	status.Error = "query failed"
+	check = loginProtectionHealthCheck(status)
+	report.Checks[0] = check
+	report.Diagnostics["loginProtection"] = status
+	localized = LocalizeHealthReport(report, "en")
+	if !strings.Contains(localized.Checks[0].Summary, "Could not read") {
+		t.Fatalf("unexpected localized unreadable-policy failure: %+v", localized.Checks[0])
+	}
+}

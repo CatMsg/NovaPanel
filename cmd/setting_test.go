@@ -85,3 +85,81 @@ func TestUpdateSettingStoresDomainsAndTLSPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateSettingRejectsInvalidInputsBeforeMutatingSettings(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		subPath     string
+		webCertFile string
+	}{
+		{name: "invalid later route path", subPath: "/sub/:id/"},
+		{name: "missing later certificate", webCertFile: filepath.Join(t.TempDir(), "missing.pem")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dbFolder := t.TempDir()
+			t.Setenv("NOVAS_DB_FOLDER", dbFolder)
+			t.Cleanup(func() { _ = database.CloseDB() })
+			if err := database.InitDB(config.GetDBPath()); err != nil {
+				t.Fatalf("initialize database: %v", err)
+			}
+			settings := &service.SettingService{}
+			before, err := settings.GetWebPath()
+			if err != nil {
+				t.Fatalf("read panel path before update: %v", err)
+			}
+
+			err = updateSetting(0, "/panel-v2/", 0, test.subPath, "", "", test.webCertFile, "", "", "", false, false)
+			if err == nil {
+				t.Fatal("expected invalid setting input to be rejected")
+			}
+			after, readErr := settings.GetWebPath()
+			if readErr != nil {
+				t.Fatalf("read panel path after rejected update: %v", readErr)
+			}
+			if after != before {
+				t.Fatalf("panel path changed to %q after rejected update; want unchanged %q", after, before)
+			}
+		})
+	}
+}
+
+func TestUpdateSettingRollsBackAllValuesWhenDatabaseWriteFails(t *testing.T) {
+	dbFolder := t.TempDir()
+	t.Setenv("NOVAS_DB_FOLDER", dbFolder)
+	t.Cleanup(func() { _ = database.CloseDB() })
+	if err := database.InitDB(config.GetDBPath()); err != nil {
+		t.Fatal(err)
+	}
+	settings := &service.SettingService{}
+	oldWebPath, err := settings.GetWebPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSubPath, err := settings.GetSubPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.GetDB().Exec(`
+CREATE TRIGGER reject_sub_path_update
+BEFORE UPDATE OF value ON settings
+WHEN OLD.key = 'subPath'
+BEGIN
+  SELECT RAISE(ABORT, 'injected settings write failure');
+END;`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := updateSetting(0, "/panel-v2/", 0, "/subscriptions-v2/", "", "", "", "", "", "", false, false); err == nil {
+		t.Fatal("expected injected database write failure")
+	}
+	gotWebPath, err := settings.GetWebPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSubPath, err := settings.GetSubPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotWebPath != oldWebPath || gotSubPath != oldSubPath {
+		t.Fatalf("settings partially changed after failed update: webPath=%q subPath=%q; want %q and %q", gotWebPath, gotSubPath, oldWebPath, oldSubPath)
+	}
+}

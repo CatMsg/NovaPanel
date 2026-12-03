@@ -3,8 +3,12 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/CatMsg/NovaPanel/config"
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
 	"github.com/CatMsg/NovaPanel/logger"
@@ -13,7 +17,19 @@ import (
 	"gorm.io/gorm"
 )
 
+const (
+	maxAdminUsernameBytes       = 128
+	maxAPITokenDescriptionBytes = 256
+	minAdminPasswordRunes       = 15
+)
+
 type UserService struct {
+}
+
+type CredentialChangeStatus struct {
+	Required bool   `json:"required"`
+	UserID   uint   `json:"userId,omitempty"`
+	Username string `json:"username,omitempty"`
 }
 
 var ErrInvalidCredentials = errors.New("invalid credentials")
@@ -21,6 +37,8 @@ var ErrInvalidCredentials = errors.New("invalid credentials")
 const (
 	authSessionEpochKey     = database.AuthSessionEpochSettingKey
 	initialAuthSessionEpoch = database.InitialAuthSessionEpoch
+	tokenExpirySecondsDay   = int64(24 * 60 * 60)
+	maxUnixTimestamp        = int64(1<<63 - 1)
 )
 
 func (s *UserService) saveUserTx(tx *gorm.DB, user *model.User) error {
@@ -55,11 +73,30 @@ func (s *UserService) GetFirstUser() (*model.User, error) {
 	return user, nil
 }
 
+func (s *UserService) GetCredentialChangeStatus(username string) (CredentialChangeStatus, error) {
+	if config.IsDevelopmentMode() || username == "" {
+		return CredentialChangeStatus{}, nil
+	}
+	db := database.GetDB()
+	if db == nil {
+		return CredentialChangeStatus{}, errors.New("database is not initialized")
+	}
+	var user model.User
+	if err := db.Model(model.User{}).Select("id", "username", "password").Where("username = ?", username).First(&user).Error; err != nil {
+		return CredentialChangeStatus{}, err
+	}
+	if !security.IsDefaultUserPassword(user.Username, user.Password) {
+		return CredentialChangeStatus{}, nil
+	}
+	return CredentialChangeStatus{Required: true, UserID: user.Id, Username: user.Username}, nil
+}
+
 func (s *UserService) UpdateFirstUser(username string, password string) error {
-	if username == "" {
-		return common.NewError("username can not be empty")
-	} else if password == "" {
-		return common.NewError("password can not be empty")
+	if err := validateAdminUsername(username); err != nil {
+		return err
+	}
+	if err := validateAdminPassword(password); err != nil {
+		return err
 	}
 	hashedPassword, err := security.HashUserPassword(username, password)
 	if err != nil {
@@ -78,6 +115,9 @@ func (s *UserService) UpdateFirstUser(username string, password string) error {
 		user.Username = username
 		user.Password = hashedPassword
 		if err := s.saveUserTx(tx, user); err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", user.Id).Delete(&model.Tokens{}).Error; err != nil {
 			return err
 		}
 		return incrementAuthSessionEpochTx(tx)
@@ -234,8 +274,11 @@ func (s *UserService) GetUsers() (*[]model.User, error) {
 }
 
 func (s *UserService) ChangePass(id string, oldPass string, newUser string, newPass string) error {
-	if newUser == "" || newPass == "" {
-		return common.NewError("username and password can not be empty")
+	if err := validateAdminUsername(newUser); err != nil {
+		return err
+	}
+	if err := validateAdminPassword(newPass); err != nil {
+		return err
 	}
 	return retryWriteTx(func(tx *gorm.DB) error {
 		user := &model.User{}
@@ -259,27 +302,75 @@ func (s *UserService) ChangePass(id string, oldPass string, newUser string, newP
 		if err := s.saveUserTx(tx, user); err != nil {
 			return err
 		}
+		if err := tx.Where("user_id = ?", user.Id).Delete(&model.Tokens{}).Error; err != nil {
+			return err
+		}
 		return incrementAuthSessionEpochTx(tx)
 	})
 }
 
+func validateAdminPassword(password string) error {
+	if !utf8.ValidString(password) {
+		return common.NewError("password must be valid UTF-8")
+	}
+	if utf8.RuneCountInString(password) < minAdminPasswordRunes {
+		return common.NewErrorf("password must contain at least %d characters", minAdminPasswordRunes)
+	}
+	return nil
+}
+
+func validateAdminUsername(username string) error {
+	if strings.TrimSpace(username) == "" {
+		return common.NewError("username can not be empty")
+	}
+	if len(username) > maxAdminUsernameBytes {
+		return common.NewErrorf("username cannot exceed %d bytes", maxAdminUsernameBytes)
+	}
+	for _, char := range username {
+		if unicode.IsControl(char) {
+			return common.NewError("username cannot contain control characters")
+		}
+	}
+	return nil
+}
+
 func (s *UserService) LoadTokens() ([]byte, error) {
+	tokens, _, err := s.LoadTokenSnapshot()
+	return tokens, err
+}
+
+func (s *UserService) LoadTokenSnapshot() ([]byte, uint64, error) {
 	db := database.GetDB()
-	var tokens []model.Tokens
-	err := db.Model(model.Tokens{}).Preload("User").Where("expiry == 0 or expiry > ?", time.Now().Unix()).Find(&tokens).Error
+	var tokenJSON []byte
+	var epoch uint64
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		epoch, err = database.GetAuthSessionEpoch(tx)
+		if err != nil {
+			return err
+		}
+		var tokens []model.Tokens
+		if err := tx.Model(model.Tokens{}).Preload("User").Where("expiry == 0 or expiry > ?", time.Now().Unix()).Find(&tokens).Error; err != nil {
+			return err
+		}
+		result := make([]map[string]interface{}, 0, len(tokens))
+		for _, token := range tokens {
+			if token.User == nil {
+				continue
+			}
+			result = append(result, map[string]interface{}{
+				"token":    token.Token,
+				"expiry":   token.Expiry,
+				"username": token.User.Username,
+			})
+		}
+		tokenJSON, err = json.Marshal(result)
+		return err
+	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	var result []map[string]interface{}
-	for _, t := range tokens {
-		result = append(result, map[string]interface{}{
-			"token":    t.Token,
-			"expiry":   t.Expiry,
-			"username": t.User.Username,
-		})
-	}
-	jsonResult, _ := json.MarshalIndent(result, "", "  ")
-	return jsonResult, nil
+	return tokenJSON, epoch, nil
 }
 
 func (s *UserService) GetUserTokens(username string) (*[]model.Tokens, error) {
@@ -294,16 +385,26 @@ func (s *UserService) GetUserTokens(username string) (*[]model.Tokens, error) {
 }
 
 func (s *UserService) AddToken(username string, expiry int64, desc string) (string, error) {
-	if expiry > 0 {
-		expiry = expiry*86400 + time.Now().Unix()
+	var err error
+	if len(desc) > maxAPITokenDescriptionBytes {
+		return "", common.NewErrorf("token description cannot exceed %d bytes", maxAPITokenDescriptionBytes)
 	}
+	if expiry > 0 {
+		expiry, err = tokenExpiryFromDays(expiry, time.Now().Unix())
+	} else if expiry < 0 {
+		return "", common.NewError("token expiry days cannot be negative")
+	}
+	if err != nil {
+		return "", err
+	}
+	secret := common.Random(32)
 	token := &model.Tokens{
-		Token:  common.Random(32),
+		Token:  security.HashAPIToken(secret),
 		Desc:   desc,
 		Expiry: expiry,
 	}
 
-	err := retryWrite(func(db *gorm.DB) error {
+	err = retryWrite(func(db *gorm.DB) error {
 		userId, err := s.resolveUserIDTx(db, username)
 		if err != nil {
 			return err
@@ -315,11 +416,33 @@ func (s *UserService) AddToken(username string, expiry int64, desc string) (stri
 		return "", err
 	}
 
-	return token.Token, nil
+	return secret, nil
 }
 
-func (s *UserService) DeleteToken(id string) error {
+func (s *UserService) DeleteToken(id, username string) error {
 	return retryWrite(func(db *gorm.DB) error {
-		return db.Model(model.Tokens{}).Where("id = ?", id).Delete(&model.Tokens{}).Error
+		result := db.Model(model.Tokens{}).
+			Where("id = ? AND user_id = (SELECT id FROM users WHERE username = ?)", id, username).
+			Delete(&model.Tokens{})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
 	})
+}
+
+func tokenExpiryFromDays(days, now int64) (int64, error) {
+	if days < 0 {
+		return 0, common.NewError("token expiry days cannot be negative")
+	}
+	if days == 0 {
+		return 0, nil
+	}
+	if now < 0 || days > (maxUnixTimestamp-now)/tokenExpirySecondsDay {
+		return 0, common.NewError("token expiry is too large")
+	}
+	return days*tokenExpirySecondsDay + now, nil
 }

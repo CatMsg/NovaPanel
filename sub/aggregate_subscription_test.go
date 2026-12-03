@@ -2,6 +2,7 @@ package sub
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -381,6 +382,45 @@ func TestAggregateEmptyStructuredJSONDoesNotBecomePlainLinks(t *testing.T) {
 	}
 	if links := aggregatePlainLinks(`{"outbounds":[]}`); len(links) != 1 {
 		t.Fatalf("test input unexpectedly has no raw fallback line: %#v", links)
+	}
+}
+
+func TestAggregateFailsInsteadOfReturningPartialSources(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/broken" {
+			http.Error(writer, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		switch request.URL.Query().Get("format") {
+		case "clash":
+			_, _ = writer.Write([]byte("proxies:\n  - name: first\n    type: socks5\n    server: first.example\n    port: 1080\n"))
+		case "json":
+			_, _ = writer.Write([]byte(`{"outbounds":[{"type":"socks","tag":"first","server":"first.example","server_port":1080}]}`))
+		default:
+			_, _ = writer.Write([]byte("vless://first@first.example:443#first\n"))
+		}
+	}))
+	defer server.Close()
+
+	if err := database.InitDB(filepath.Join(t.TempDir(), "aggregate-source-failure.db")); err != nil {
+		t.Fatalf("init temporary DB: %v", err)
+	}
+	baseURL := testInternalSourceURL(server.URL)
+	seedSubscriptionTestSettings(t,
+		model.Setting{Key: "subMode", Value: "master"},
+		model.Setting{Key: "subMasterSources", Value: baseURL + "/good\n" + baseURL + "/broken?token=private"},
+		model.Setting{Key: "subEncode", Value: "false"},
+		model.Setting{Key: "subUpdates", Value: "24"},
+	)
+
+	for _, format := range []string{"", "clash", "json"} {
+		result, _, err := (&AggregateService{}).GetAggregate(format, "panel.example")
+		if result != nil || !errors.Is(err, errUpstreamSubscription) {
+			t.Errorf("format %q returned partial result=%v, err=%v; want upstream failure", format, result != nil, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "private") {
+			t.Errorf("format %q leaked source credentials: %v", format, err)
+		}
 	}
 }
 

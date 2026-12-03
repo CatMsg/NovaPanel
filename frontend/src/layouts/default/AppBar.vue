@@ -63,17 +63,18 @@
   </v-app-bar>
   <v-dialog v-model="commandOpen" max-width="560" @after-leave="finishCommandLeave">
     <v-card class="command-palette" rounded="xl">
-      <v-text-field
-        ref="commandInput"
-        v-model="commandQuery"
-        :placeholder="$t('ui.nav.commandHint')"
-        prepend-inner-icon="mdi-magnify"
-        variant="solo"
-        density="comfortable"
-        hide-details
-        autofocus
-        @keydown.enter.prevent="openFirstCommand"
-      />
+      <form class="command-palette__search" @submit.prevent="openFirstCommand" @keydown.enter.capture.prevent="openFirstCommand">
+        <v-text-field
+          ref="commandInput"
+          v-model="commandQuery"
+          :placeholder="$t('ui.nav.commandHint')"
+          prepend-inner-icon="mdi-magnify"
+          variant="solo"
+          density="comfortable"
+          hide-details
+          autofocus
+        />
+      </form>
       <v-divider />
       <v-list v-if="filteredCommands.length" density="comfortable" nav>
         <v-list-item
@@ -163,9 +164,9 @@ const stopRouteWatch = watch(() => route.fullPath, () => {
   commandQuery.value = ''
 })
 
-onMounted(() => window.addEventListener('keydown', handleShortcut))
+onMounted(() => window.addEventListener('keydown', handleShortcut, true))
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleShortcut)
+  window.removeEventListener('keydown', handleShortcut, true)
   stopRouteWatch()
 })
 

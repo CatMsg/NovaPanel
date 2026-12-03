@@ -36,11 +36,13 @@
 
 ## 发布失败后安全重试
 
+发布前可以在 GitHub Actions 手动运行“发布 NovaPanel”工作流，并将 `preflight_only` 设为 `true`。这会运行与正式发布相同的检查和 Linux 构建，但跳过创建/发布 Release；构建产物仅在 Actions 中保留 1 天。该选项默认关闭，留空或选择 `false` 时保持原有发布行为。
+
 1. 修复失败原因后可重跑同一发布工作流。若远端已有同一提交对应的未发布 Draft Release，工作流会续传该草稿，不会重新创建或覆盖 Release。
 2. 已存在的资产只会在 GitHub API SHA-256 与本次构建文件完全一致时复用；缺少摘要或摘要不同都会停止发布，不能手工覆盖后继续。
 3. 已发布 tag、指向其他提交的 tag、没有对应 Draft Release 的 tag 均不可续跑。不要删除或移动已发布 tag；检查版本号和失败草稿后走新的版本发布。
 
-Linux 发布包由实际构建作业生成 GitHub OIDC/Sigstore provenance，bundle 与压缩包一起发布。发布作业和 Linux 安装器会验证每个压缩包的签名、仓库、发布工作流、`main` 来源和构建提交，并拒绝自托管 runner 证明。安装器优先使用 GitHub CLI `2.103.2` 或更新版本，否则下载固定的 `2.103.2` 并校验 SHA-256 后临时使用；不会写入系统目录或使用 GitHub 登录凭据。消费者也可独立验证：
+Linux 发布包由实际构建作业生成 GitHub OIDC/Sigstore provenance，bundle 与压缩包一起发布。发布作业和 Linux 安装器会验证每个压缩包的签名、仓库、发布工作流、`main` 来源和构建提交，并拒绝自托管 runner 证明。安装器优先使用 GitHub CLI `2.106.0` 或更新版本，否则下载固定的 `2.106.0` 并校验 SHA-256 后临时使用；不会写入系统目录或使用 GitHub 登录凭据。消费者也可独立验证：
 
 ```bash
 gh attestation verify NovaPanel-linux-amd64.tar.gz \
@@ -108,7 +110,7 @@ iMac/macOS 本地开发沿用 `sh runNovas.sh`、原有 `db/novas.db` 和 2095 �
 
 ## 2026-10-30 Sing-box alpha.13 本地验收
 
-- 当前工作树已从官方 `v1.15.0-alpha.13` 模块归档导入 `third_party/sing-box`，保留经过审查的 3 个本地源码补丁及固定回归测试。来源、校验和、ZIP 摘要、补丁重放和每个文件指纹由 `scripts/verify-sing-box.go` 锁定；细节见 `SING_BOX_MASQUE_INTEGRATION.md`。
+- 当前工作树已从官方 `v1.15.0-alpha.13` 模块归档导入 `third_party/sing-box`，保留两份经过审查、覆盖 7 个 vendor 源文件的独立补丁及固定回归测试。来源、校验和、ZIP 摘要、补丁重放和每个文件指纹由 `scripts/verify-sing-box.go` 锁定；细节见 `SING_BOX_MASQUE_INTEGRATION.md`。
 - 配置兼容层已适配 alpha.13 移除的 `route.action: direct`：生成独立 direct outbound 并保留旧 UDP 分片默认行为。发布工作流的 Cronet Go commit 与官方源码锁定值一致。
 - 本地通过：Go 全包测试脚本、全项目 vet/staticcheck/build、Sing-box 特性和 race 验收、真实 Mihomo 1.19.31 TCP/UDP 互通验收；前端 npm audit、61 个单测、lint、typecheck、生产构建和 57 个 Playwright E2E 全通过。macOS 构建仅出现重复 `-lobjc` 警告。
 - `govulncheck` 未发现项目可达漏洞；另报告一个项目代码未调用的模块级漏洞，不能据此声称所有依赖均无公告。

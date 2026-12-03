@@ -66,7 +66,8 @@ export default defineConfig({
     proxy: {
       '/app/api': {
         target: 'http://localhost:2095',
-        changeOrigin: true,
+        // Keep the browser's host so the backend's same-origin check still applies.
+        changeOrigin: false,
       },
     },
   }

@@ -45,6 +45,9 @@ func checkRuntimeDatabase(path string) error {
 	if result != "ok" {
 		return fmt.Errorf("database integrity check failed: %s", result)
 	}
+	if err := database.CheckForeignKeyIntegrity(ctx, db); err != nil {
+		return err
+	}
 	// An unrelated SQLite file must not be accepted as an existing panel DB.
 	for _, query := range []string{"SELECT key, value FROM settings LIMIT 0", "SELECT username, password FROM users LIMIT 0"} {
 		rows, err := db.QueryContext(ctx, query)

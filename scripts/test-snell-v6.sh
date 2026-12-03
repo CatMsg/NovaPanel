@@ -49,9 +49,9 @@ fi
 mkdir -p "$temporary/home"
 export NOVAPANEL_MIHOMO_SNELL_CONFIG="$temporary/generated-snell-subscription.yaml"
 GOTOOLCHAIN="${GOTOOLCHAIN:-go1.27.4}" bash ./scripts/go-test-sing-box.sh -mod=readonly ./sub \
-  -run '^(TestSnellV6SharedPSKSubscriptions|TestSnellV6SubscriptionsPreserveAllModes)$' -count=1
+  -run '^(TestSnellV6SharedPSKSubscriptions|TestSnellV6SubscriptionsPreserveAllModes|TestMihomoVLESSIPv6GeneratedNodeAcceptedByBinary)$' -count=1
 "$NOVAPANEL_MIHOMO_TEST_BINARY" -d "$temporary/home" -t -f "$NOVAPANEL_MIHOMO_SNELL_CONFIG"
 
 GOTOOLCHAIN="${GOTOOLCHAIN:-go1.27.4}" \
-  bash ./scripts/go-test-sing-box.sh -mod=readonly ./core -run '^(TestSnellV6LoopbackIntegration|TestMihomoSnellV6SharedPSKLoopback)$' \
+  bash ./scripts/go-test-sing-box.sh -mod=readonly ./core -run '^(TestSnellV6LoopbackIntegration|TestMihomoSnellV6SharedPSKLoopback|TestVLESSIPv6SubscriptionLoopback)$' \
   -count=1 -timeout=90s -v
