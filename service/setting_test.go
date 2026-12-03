@@ -268,27 +268,6 @@ func TestSettingSaveDefersManagedPanelForwardingToPostCommit(t *testing.T) {
 		t.Fatalf("init db: %v", err)
 	}
 
-	scriptsDir := filepath.Join(workDir, "scripts")
-	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
-		t.Fatalf("mkdir scripts dir: %v", err)
-	}
-
-	logFile := filepath.Join(workDir, "panel-forward.log")
-	script := `#!/usr/bin/env bash
-set -euo pipefail
-printf '%s\n' "$*" >> "${HY2_MOCK_LOG:?}"
-`
-	if err := os.WriteFile(filepath.Join(scriptsDir, "hy2-forward.sh"), []byte(script), 0o755); err != nil {
-		t.Fatalf("write script: %v", err)
-	}
-	guardScript := `#!/usr/bin/env bash
-set -euo pipefail
-printf 'login-guard %s\n' "$*" >> "${HY2_MOCK_LOG:?}"
-`
-	if err := os.WriteFile(filepath.Join(scriptsDir, "login-guard.sh"), []byte(guardScript), 0o755); err != nil {
-		t.Fatalf("write login guard script: %v", err)
-	}
-
 	oldWd, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("get wd: %v", err)
@@ -297,8 +276,6 @@ printf 'login-guard %s\n' "$*" >> "${HY2_MOCK_LOG:?}"
 	if err := os.Chdir(workDir); err != nil {
 		t.Fatalf("chdir workdir: %v", err)
 	}
-
-	t.Setenv("HY2_MOCK_LOG", logFile)
 
 	svc := &SettingService{}
 	if _, err := svc.GetAllSetting(); err != nil {
@@ -322,32 +299,13 @@ printf 'login-guard %s\n' "$*" >> "${HY2_MOCK_LOG:?}"
 		tx.Rollback()
 		t.Fatal("expected post-commit action for panel port change")
 	}
-
-	if data, readErr := os.ReadFile(logFile); readErr == nil && len(strings.TrimSpace(string(data))) > 0 {
-		tx.Rollback()
-		t.Fatalf("forwarding script should not run before commit:\n%s", string(data))
-	}
+	hostCommands.AssertCalls(t, nil)
 
 	if err := tx.Commit().Error; err != nil {
 		t.Fatalf("commit tx: %v", err)
 	}
 	if err := postCommit(); err != nil {
 		t.Fatalf("run post-commit: %v", err)
-	}
-
-	data, err := os.ReadFile(logFile)
-	if err != nil {
-		t.Fatalf("read log file: %v", err)
-	}
-	log := string(data)
-	if !strings.Contains(log, "apply panel-web-port 3000 3000 tcp") {
-		t.Fatalf("web port forwarding was not applied post-commit:\n%s", log)
-	}
-	if !strings.Contains(log, "apply panel-sub-port 3001 3001 tcp") {
-		t.Fatalf("sub port forwarding was not applied post-commit:\n%s", log)
-	}
-	if loginProtectionSupported() && !strings.Contains(log, "login-guard sync 3000 ") {
-		t.Fatalf("login protection was not synced with the new port post-commit:\n%s", log)
 	}
 	wantHostCalls := [][]string{{"ufw", "status"}}
 	for _, call := range forwardCalls {
