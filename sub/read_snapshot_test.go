@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -14,10 +15,12 @@ import (
 
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
+	"github.com/CatMsg/NovaPanel/internal/testutil"
 	"github.com/CatMsg/NovaPanel/service"
 )
 
 func TestUserSubscriptionWaitsForFailedSaveCompensation(t *testing.T) {
+	hostCommands := testutil.NewManagedPortSandbox(t)
 	if err := database.InitDB(filepath.Join(t.TempDir(), "subscription-save-snapshot.db")); err != nil {
 		t.Fatalf("initialize temporary database: %v", err)
 	}
@@ -190,9 +193,11 @@ func TestUserSubscriptionWaitsForFailedSaveCompensation(t *testing.T) {
 			t.Fatalf("cached %s subscription did not reflect compensated settings: body=%v err=%v", test.name, second, err)
 		}
 	}
+	assertSubscriptionCompensationCommands(t, hostCommands)
 }
 
 func TestAggregateSubscriptionWaitsForFailedSaveCompensation(t *testing.T) {
+	hostCommands := testutil.NewManagedPortSandbox(t)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path == "/temporary" {
 			_, _ = writer.Write([]byte("vless://temporary-id@temporary.example:443#temporary-node\n"))
@@ -292,4 +297,17 @@ func TestAggregateSubscriptionWaitsForFailedSaveCompensation(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("aggregate read did not resume after save compensation")
 	}
+	assertSubscriptionCompensationCommands(t, hostCommands)
+}
+
+func assertSubscriptionCompensationCommands(t *testing.T, hostCommands *testutil.HostCommandSandbox) {
+	t.Helper()
+	var wantCalls [][]string
+	if runtime.GOOS == "linux" {
+		wantCalls = testutil.ManagedPortRebuildCalls()
+		if testutil.SystemdPresent() {
+			wantCalls = append(wantCalls, []string{"bash", "scripts/login-guard.sh", "sync", "2095", ""})
+		}
+	}
+	hostCommands.AssertCalls(t, wantCalls)
 }

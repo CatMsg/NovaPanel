@@ -19,6 +19,7 @@ import (
 
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
+	"github.com/CatMsg/NovaPanel/internal/testutil"
 )
 
 func TestSettingServiceFileExistsStrict(t *testing.T) {
@@ -243,6 +244,7 @@ func TestSettingSaveDefersManagedPanelForwardingToPostCommit(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("panel port forwarding is only exercised on linux")
 	}
+	hostCommands := testutil.NewManagedPortSandbox(t)
 
 	originalPorts := getSSHListenPorts()
 	t.Cleanup(func() {
@@ -338,6 +340,11 @@ printf 'login-guard %s\n' "$*" >> "${HY2_MOCK_LOG:?}"
 	if loginProtectionSupported() && !strings.Contains(log, "login-guard sync 3000 ") {
 		t.Fatalf("login protection was not synced with the new port post-commit:\n%s", log)
 	}
+	wantHostCalls := testutil.ManagedPortRebuildCalls()
+	if testutil.SystemdPresent() {
+		wantHostCalls = append(wantHostCalls, []string{"bash", "scripts/login-guard.sh", "sync", "2095", ""})
+	}
+	hostCommands.AssertCalls(t, wantHostCalls)
 }
 
 func TestGetAllSettingInitializesAnEmptySettingsTable(t *testing.T) {

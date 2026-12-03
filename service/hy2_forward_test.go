@@ -536,6 +536,7 @@ func TestRunHy2ForwardScriptUFW(t *testing.T) {
 	if err := os.MkdirAll(etcDir, 0o755); err != nil {
 		t.Fatalf("mkdir ufw dir: %v", err)
 	}
+	installFirewallTestTools(t, binDir)
 
 	mockUfw := mockUfwScript(t)
 	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte(mockUfw), 0o755); err != nil {
@@ -839,6 +840,7 @@ func TestRunHy2ForwardScriptPurgeRemovesUfwLiveRedirects(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatalf("mkdir state dir: %v", err)
 	}
+	installFirewallTestTools(t, binDir)
 
 	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte(mockUfwScript(t)), 0o755); err != nil {
 		t.Fatalf("write mock ufw: %v", err)
