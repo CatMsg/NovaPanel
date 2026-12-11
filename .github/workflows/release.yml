@@ -469,7 +469,7 @@ jobs:
 
       - name: 保存离线验证 bundle
         env:
-          ATTESTATION_BUNDLE_PATH: ${{ steps.attestation.outputs.bundle-path || steps.attestation-retry.outputs.bundle-path || steps.attestation-final.outputs.bundle-path }}
+          ATTESTATION_BUNDLE_PATH: ${{ (steps.attestation.outcome == 'success' && steps.attestation.outputs.bundle-path) || (steps.attestation-retry.outcome == 'success' && steps.attestation-retry.outputs.bundle-path) || steps.attestation-final.outputs.bundle-path }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
@@ -522,8 +522,8 @@ jobs:
 
       - name: 保存脚本来源证明 bundles
         env:
-          INSTALL_BUNDLE_PATH: ${{ steps.install-script-attestation.outputs.bundle-path || steps.install-script-retry.outputs.bundle-path || steps.install-script-final.outputs.bundle-path }}
-          MANAGER_BUNDLE_PATH: ${{ steps.manager-script-attestation.outputs.bundle-path || steps.manager-script-retry.outputs.bundle-path || steps.manager-script-final.outputs.bundle-path }}
+          INSTALL_BUNDLE_PATH: ${{ (steps.install-script-attestation.outcome == 'success' && steps.install-script-attestation.outputs.bundle-path) || (steps.install-script-retry.outcome == 'success' && steps.install-script-retry.outputs.bundle-path) || steps.install-script-final.outputs.bundle-path }}
+          MANAGER_BUNDLE_PATH: ${{ (steps.manager-script-attestation.outcome == 'success' && steps.manager-script-attestation.outputs.bundle-path) || (steps.manager-script-retry.outcome == 'success' && steps.manager-script-retry.outputs.bundle-path) || steps.manager-script-final.outputs.bundle-path }}
         run: |
           set -euo pipefail
           test -s "$INSTALL_BUNDLE_PATH"
