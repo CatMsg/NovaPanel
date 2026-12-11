@@ -1,6 +1,6 @@
 module github.com/CatMsg/NovaPanel
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/gin-contrib/gzip v1.2.10
@@ -14,8 +14,8 @@ require (
 	github.com/sagernet/sing-box v1.15.0-alpha.13
 	github.com/sagernet/sing-tun v0.9.7-0.20261023115453-611d83b7a57b
 	github.com/shirou/gopsutil/v4 v4.26.11
-	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.63.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
 	golang.org/x/term v0.48.0
 	golang.org/x/time v0.16.0
 	golang.zx2c4.com/wireguard/wgctrl v0.0.0-20241231184526-a9ab2273dd10
