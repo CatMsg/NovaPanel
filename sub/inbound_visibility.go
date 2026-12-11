@@ -127,7 +127,7 @@ func filterExcludedInboundLinks(client *model.Client) error {
 				if parseErr == nil && (parsed.Scheme == "http2" || parsed.Scheme == "http3") {
 					options, err := inbound.MarshalFull()
 					if err != nil {
-						return fmt.Errorf("Naive inbound %q: %w", inbound.Tag, err)
+						return fmt.Errorf("naive inbound %q: %w", inbound.Tag, err)
 					}
 					parsed.Scheme = util.NaiveLinkScheme(*options, clientConfig["naive"])
 					link.Uri = parsed.String()
