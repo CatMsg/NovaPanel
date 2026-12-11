@@ -428,6 +428,8 @@ export default {
     naive: {
       insecureConcurrency: "همزمانی ناامن",
       httpVersion: "نسخه HTTP",
+      subscriptionVersion: "نسخه HTTP اشتراک",
+      subscriptionVersionHint: "فقط یک گره ساخته می‌شود؛ گزینه‌ها به شبکه شنود بستگی دارند.",
       quic: "QUIC",
       quicCongestion: "کنترل تراکم QUIC",
       udpOverTcp: "UDP روی TCP",

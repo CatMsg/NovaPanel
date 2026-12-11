@@ -169,6 +169,42 @@ func TestCustomMihomoNaiveInUserClashSubscription(t *testing.T) {
 	}
 }
 
+func TestNaiveSingleClashNodeUsesSelectedVersion(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		quic    bool
+	}{
+		{"http2", false},
+		{"http3", true},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			inbound := &model.Inbound{
+				Type: "naive", Tag: "kr-naive", Options: json.RawMessage(`{"http_version":"` + tc.version + `"}`),
+				OutJson: json.RawMessage(`{"type":"naive","tag":"kr-naive","server":"edge.example","server_port":8855,"quic":true,"tls":{"enabled":true,"server_name":"edge.example"}}`),
+				Addrs:   json.RawMessage(`[]`),
+			}
+			client := json.RawMessage(`{"naive":{"username":"alice","password":"secret","quic":false}}`)
+			outbounds, _, err := (&JsonService{}).getOutbounds(client, []*model.Inbound{inbound}, "clash")
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile, err := (&ClashService{}).ConvertToClashMeta(outbounds, basicClashConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var config struct {
+				Proxies []map[string]interface{} `yaml:"proxies"`
+			}
+			if err := yaml.Unmarshal([]byte(profile), &config); err != nil || len(config.Proxies) != 1 {
+				t.Fatalf("expected exactly one Naive node: %#v, %v", config.Proxies, err)
+			}
+			if config.Proxies[0]["quic"] != tc.quic {
+				t.Fatalf("quic = %v, want %t", config.Proxies[0]["quic"], tc.quic)
+			}
+		})
+	}
+}
+
 func TestManagedNaiveLinksFollowCurrentSettings(t *testing.T) {
 	if err := database.InitDB(filepath.Join(t.TempDir(), "naive-links.db")); err != nil {
 		t.Fatal(err)

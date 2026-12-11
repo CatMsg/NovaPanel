@@ -457,6 +457,8 @@ export default {
     naive: {
       insecureConcurrency: "Insecure Concurrency",
       httpVersion: "HTTP Version",
+      subscriptionVersion: "Subscription HTTP Version",
+      subscriptionVersionHint: "Exports one node; available versions depend on the listening network.",
       quic: "QUIC",
       quicCongestion: "QUIC Congestion Control",
       udpOverTcp: "UDP over TCP",

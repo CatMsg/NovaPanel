@@ -98,6 +98,7 @@ export interface Trojan extends InboundBasics {
 }
 export interface Naive extends InboundBasics {
   tls: iTls,
+  http_version?: "http2" | "http3"
   quic_congestion_control?: "" | "bbr" | "bbr2" | "cubic" | "reno"
 }
 export interface Hysteria extends InboundBasics {
@@ -260,7 +261,7 @@ const defaultValues: Record<InType, Inbound> = {
   shadowsocks: <Shadowsocks>{ type: InTypes.Shadowsocks, method: 'aes-128-gcm' },
   vmess: <VMess>{ type: InTypes.VMess, tls_id: 0, transport: {} },
   trojan: <Trojan>{ type: InTypes.Trojan, tls_id: 0, transport: {} },
-  naive: <Naive>{ type: InTypes.Naive, tls_id: 0 },
+  naive: <Naive>{ type: InTypes.Naive, tls_id: 0, http_version: 'http2' },
   hysteria: <Hysteria>{ type: InTypes.Hysteria, up_mbps: 100, down_mbps: 100, tls_id: 0 },
   shadowtls: <ShadowTLS>{ type: InTypes.ShadowTLS, version: 3, handshake: {}, handshake_for_server_name: {} },
   tuic: <TUIC>{ type: InTypes.TUIC, congestion_control: "cubic", tls_id: 0 },

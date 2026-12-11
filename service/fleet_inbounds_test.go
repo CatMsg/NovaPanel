@@ -502,6 +502,17 @@ func TestFleetInboundPayloadIsBuiltFromFreshDraftOnly(t *testing.T) {
 			t.Fatalf("VLESS target payload lost %s: %s", key, vlessRequest.InboundDraft)
 		}
 	}
+	naiveRequest, err := buildFleetInboundRemotePayload(
+		json.RawMessage(`{"type":"naive","network":"tcp","http_version":"http2"}`),
+		"la.example", "la-naive", 443, 8,
+	)
+	if err != nil {
+		t.Fatalf("build Naive target payload: %v", err)
+	}
+	var naivePayload map[string]interface{}
+	if err := json.Unmarshal(naiveRequest.InboundDraft, &naivePayload); err != nil || naivePayload["http_version"] != "http2" {
+		t.Fatalf("target Naive subscription version missing: %#v, %v", naivePayload, err)
+	}
 }
 
 func TestFleetInboundTargetSecretsAreGeneratedIndependently(t *testing.T) {

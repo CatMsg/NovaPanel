@@ -15,6 +15,11 @@ describe('inbound subscription visibility', () => {
     expect((createInbound('vless', { flow: 'xtls-rprx-vision' } as any) as any).flow).toBe('xtls-rprx-vision')
   })
 
+  it('defaults new Naive subscriptions to HTTP/2', () => {
+    expect((createInbound('naive') as any).http_version).toBe('http2')
+    expect((createInbound('naive', { http_version: 'http3' } as any) as any).http_version).toBe('http3')
+  })
+
   it('defaults new MASQUE inbounds to sing-box and Mihomo compatibility', () => {
     expect((createInbound('masque') as Masque).mihomo_compatible).toBe(true)
   })

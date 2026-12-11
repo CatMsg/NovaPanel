@@ -714,7 +714,7 @@ func fleetInboundDraftOptionKeys(inboundType string) []string {
 		"shadowsocks": {"method", "network", "multiplex", "managed", "server_ports", "hop_interval", "hop_interval_max", "disable_chrome_parrot"},
 		"vmess":       {"transport", "multiplex"},
 		"trojan":      {"transport", "multiplex", "fallback"},
-		"naive":       {"quic_congestion_control", "insecure_concurrency", "udp_over_tcp", "extra_headers"},
+		"naive":       {"http_version", "quic_congestion_control", "insecure_concurrency", "udp_over_tcp", "extra_headers"},
 		"hysteria":    {"up_mbps", "down_mbps", "obfs", "idle_timeout", "keep_alive_period", "stream_receive_window", "connection_receive_window", "max_concurrent_streams", "initial_packet_size", "disable_path_mtu_discovery"},
 		"shadowtls":   {"version", "handshake", "handshake_for_server_name", "strict_mode", "wildcard_sni"},
 		"tuic":        {"congestion_control", "auth_timeout", "zero_rtt_handshake", "heartbeat"},

@@ -9,6 +9,15 @@
         </v-col>
         <v-col cols="12" sm="6" md="4">
           <v-select
+            v-model="subscriptionVersion"
+            :label="$t('types.naive.subscriptionVersion')"
+            :items="subscriptionVersions"
+            :hint="$t('types.naive.subscriptionVersionHint')"
+            persistent-hint>
+          </v-select>
+        </v-col>
+        <v-col cols="12" sm="6" md="4">
+          <v-select
             hide-details
             :label="$t('types.naive.quicCongestion')"
             :items="inbCngs"
@@ -75,6 +84,7 @@
 <script lang="ts">
 import Network from '@/components/Network.vue'
 import Headers from '@/components/Headers.vue'
+import { effectiveNaiveVersion, type NaiveHTTPVersion } from '@/utils/naiveVersion'
 
 export default {
   props: ['data', 'direction'],
@@ -97,6 +107,17 @@ export default {
     }
   },
   computed: {
+    subscriptionVersions() {
+      const network = this.$props.data?.network
+      return [
+        { title: 'HTTP/2 (TCP)', value: 'http2', props: { disabled: network === 'udp', 'aria-disabled': network === 'udp' } },
+        { title: 'HTTP/3 (QUIC/UDP)', value: 'http3', props: { disabled: network === 'tcp', 'aria-disabled': network === 'tcp' } },
+      ]
+    },
+    subscriptionVersion: {
+      get(): NaiveHTTPVersion { return effectiveNaiveVersion(this.$props.data ?? {}) },
+      set(value: NaiveHTTPVersion) { this.$props.data.http_version = value },
+    },
     udpOverTcp: {
       get(): boolean {
         const d = this.$props.data

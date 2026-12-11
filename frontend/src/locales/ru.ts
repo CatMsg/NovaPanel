@@ -429,6 +429,8 @@ export default {
     naive: {
       insecureConcurrency: "Небезопасная параллельность",
       httpVersion: "Версия HTTP",
+      subscriptionVersion: "Версия HTTP в подписке",
+      subscriptionVersionHint: "Создается один узел; версии зависят от сети прослушивания.",
       quic: "QUIC",
       quicCongestion: "Управление перегрузкой QUIC",
       udpOverTcp: "UDP через TCP",

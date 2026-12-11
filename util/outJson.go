@@ -217,11 +217,14 @@ func NaiveUsesQUIC(inbound, outbound map[string]interface{}) bool {
 	if tcp && !udp {
 		return false
 	}
+	version, _ := inbound["http_version"].(string)
+	if version == "http2" || version == "http3" {
+		return version == "http3"
+	}
 	if quic, ok := outbound["quic"].(bool); ok {
 		return quic
 	}
-	version, _ := inbound["http_version"].(string)
-	return version == "http3"
+	return false
 }
 
 func SyncNaiveOutboundNetwork(outbound, inbound map[string]interface{}) {

@@ -139,6 +139,8 @@ func TestNaiveShareLinkMatchesInboundNetworkAndQUICPreference(t *testing.T) {
 		{"dual inbound QUIC", `{}`, `"quic":true`, ``, "http3"},
 		{"dual client QUIC override", `{}`, `"quic":true`, `,"quic":false`, "http2"},
 		{"dual client enables QUIC", `{}`, ``, `,"quic":true`, "http3"},
+		{"selected HTTP2 overrides QUIC", `{"http_version":"http2"}`, `"quic":true`, `,"quic":true`, "http2"},
+		{"selected HTTP3 overrides HTTP2", `{"http_version":"http3"}`, ``, `,"quic":false`, "http3"},
 		{"TCP-only ignores QUIC override", `{"network":"tcp"}`, ``, `,"quic":true`, "http2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

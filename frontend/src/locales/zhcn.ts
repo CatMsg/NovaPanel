@@ -452,6 +452,8 @@ export default {
     naive: {
       insecureConcurrency: "不安全并发数",
       httpVersion: "HTTP 版本",
+      subscriptionVersion: "订阅使用的 HTTP 版本",
+      subscriptionVersionHint: "只生成一个节点；可选版本受监听网络限制。",
       quic: "QUIC",
       quicCongestion: "QUIC 拥塞控制",
       udpOverTcp: "UDP over TCP",

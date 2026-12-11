@@ -428,6 +428,8 @@ export default {
     naive: {
       insecureConcurrency: "Đồng thời không an toàn",
       httpVersion: "Phiên bản HTTP",
+      subscriptionVersion: "Phiên bản HTTP của đăng ký",
+      subscriptionVersionHint: "Chỉ tạo một nút; phiên bản phụ thuộc vào mạng lắng nghe.",
       quic: "QUIC",
       quicCongestion: "Điều khiển tắc nghẽn QUIC",
       udpOverTcp: "UDP qua TCP",
