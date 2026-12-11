@@ -447,13 +447,29 @@ jobs:
 
       - name: 生成构建来源证明
         id: attestation
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: NovaPanel-linux-${{ matrix.platform }}.tar.gz
+
+      - name: 重试构建来源证明
+        if: ${{ steps.attestation.outcome == 'failure' }}
+        id: attestation-retry
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: NovaPanel-linux-${{ matrix.platform }}.tar.gz
+
+      - name: 最后重试构建来源证明
+        if: ${{ steps.attestation.outcome == 'failure' && steps.attestation-retry.outcome == 'failure' }}
+        id: attestation-final
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: NovaPanel-linux-${{ matrix.platform }}.tar.gz
 
       - name: 保存离线验证 bundle
         env:
-          ATTESTATION_BUNDLE_PATH: ${{ steps.attestation.outputs.bundle-path }}
+          ATTESTATION_BUNDLE_PATH: ${{ steps.attestation.outputs.bundle-path || steps.attestation-retry.outputs.bundle-path || steps.attestation-final.outputs.bundle-path }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
@@ -462,20 +478,52 @@ jobs:
 
       - name: 生成安装脚本来源证明
         id: install-script-attestation
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: install.sh
+
+      - name: 重试安装脚本来源证明
+        if: ${{ steps.install-script-attestation.outcome == 'failure' }}
+        id: install-script-retry
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: install.sh
+
+      - name: 最后重试安装脚本来源证明
+        if: ${{ steps.install-script-attestation.outcome == 'failure' && steps.install-script-retry.outcome == 'failure' }}
+        id: install-script-final
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: install.sh
 
       - name: 生成管理脚本来源证明
         id: manager-script-attestation
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: novas.sh
+
+      - name: 重试管理脚本来源证明
+        if: ${{ steps.manager-script-attestation.outcome == 'failure' }}
+        id: manager-script-retry
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: novas.sh
+
+      - name: 最后重试管理脚本来源证明
+        if: ${{ steps.manager-script-attestation.outcome == 'failure' && steps.manager-script-retry.outcome == 'failure' }}
+        id: manager-script-final
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: novas.sh
 
       - name: 保存脚本来源证明 bundles
         env:
-          INSTALL_BUNDLE_PATH: ${{ steps.install-script-attestation.outputs.bundle-path }}
-          MANAGER_BUNDLE_PATH: ${{ steps.manager-script-attestation.outputs.bundle-path }}
+          INSTALL_BUNDLE_PATH: ${{ steps.install-script-attestation.outputs.bundle-path || steps.install-script-retry.outputs.bundle-path || steps.install-script-final.outputs.bundle-path }}
+          MANAGER_BUNDLE_PATH: ${{ steps.manager-script-attestation.outputs.bundle-path || steps.manager-script-retry.outputs.bundle-path || steps.manager-script-final.outputs.bundle-path }}
         run: |
           set -euo pipefail
           test -s "$INSTALL_BUNDLE_PATH"
