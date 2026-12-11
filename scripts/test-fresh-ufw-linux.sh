@@ -648,6 +648,44 @@ verify_owned_ssh_listeners || die "host or owned SSH listeners changed during UF
 ufw_status=$(LC_ALL=C ufw status) || die "cannot read UFW status after the installer hook"
 [[ "$ufw_status" == *$'Status: active'* ]] || die "UFW is not active after the installer hook"
 grep -Eq '^IPV6=yes$' /etc/default/ufw || die "UFW IPv6 is not enabled"
+
+# Exercise the production missing-chain check against the real dual-stack NAT
+# tables. The wrapper permits only reads, even if the fixture unexpectedly exists.
+(
+    real_iptables=$(command -v iptables)
+    real_ip6tables=$(command -v ip6tables)
+    export REAL_IPTABLES="$real_iptables" REAL_IP6TABLES="$real_ip6tables"
+    mkdir -p "$WORK_DIR/readonly-firewall-bin"
+    cat >"$WORK_DIR/readonly-firewall-bin/iptables" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${1:-}" == -t && "${2:-}" == nat ]] || exit 97
+case "${3:-}" in -C|-S) ;; *) exit 97 ;; esac
+case "$(basename "$0")" in
+    iptables) exec "$REAL_IPTABLES" "$@" ;;
+    ip6tables) exec "$REAL_IP6TABLES" "$@" ;;
+    *) exit 97 ;;
+esac
+EOF
+    chmod 0755 "$WORK_DIR/readonly-firewall-bin/iptables"
+    ln -s iptables "$WORK_DIR/readonly-firewall-bin/ip6tables"
+    export PATH="$WORK_DIR/readonly-firewall-bin:$PATH"
+    # Source only the three function definitions, not the firewall script body.
+    source <(sed -n '/^has_cmd() {/,/^}/p' "$NOVAS_WORKSPACE/scripts/hy2-forward.sh")
+    source <(sed -n '/^is_managed_chain() {/,/^}/p' "$NOVAS_WORKSPACE/scripts/hy2-forward.sh")
+    source <(sed -n '/^delete_iptables_matches() {/,/^}/p' "$NOVAS_WORKSPACE/scripts/hy2-forward.sh")
+    for bin in iptables ip6tables; do
+        rules=$("$bin" -t nat -S) || die "cannot inspect $bin NAT table"
+        if grep -Fq 'NPHY2_deadc0decafe' <<<"$rules"; then
+            die "read-only missing-chain fixture unexpectedly exists"
+        fi
+        for proto in tcp udp; do
+            delete_iptables_matches "$bin" PREROUTING -p "$proto" -j NPHY2_deadc0decafe || die "$bin rejected an absent managed chain"
+        done
+    done
+)
+printf 'PASS: real dual-stack iptables accepted idempotent missing-chain cleanup without changing firewall rules\n'
+
 for port in "${EXPECTED_ALLOW_PORTS[@]}"; do
     awk -v rule="$port/tcp" '
         $1 == rule && $2 == "ALLOW" && $3 == "Anywhere" { ipv4 = 1 }

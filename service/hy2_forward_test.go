@@ -301,6 +301,53 @@ func TestRunHy2ForwardScriptIptablesSurfacesChainSetupFailures(t *testing.T) {
 	}
 }
 
+func TestHy2ForwardRemoveHandlesIptablesNFTMissingTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, check, listFailure string
+		chainExists              bool
+		wantError                string
+	}{
+		{name: "missing managed chain", check: "missing"},
+		{name: "table inspection fails", check: "missing", listFailure: "1", wantError: "failed to inspect firewall table"},
+		{name: "chain still exists", check: "missing", chainExists: true, wantError: "failed to inspect firewall rule"},
+		{name: "different check error", check: "permission", wantError: "failed to inspect firewall rule"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			binDir, stateDir := filepath.Join(workDir, "bin"), filepath.Join(workDir, "state")
+			for _, dir := range []string{binDir, stateDir} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			installFirewallTestTools(t, binDir)
+			for _, bin := range []string{"iptables", "ip6tables"} {
+				if err := os.WriteFile(filepath.Join(binDir, bin), []byte(mockIptablesScript(t)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if tc.chainExists {
+					if err := os.WriteFile(filepath.Join(stateDir, bin+".chain_name"), []byte(hy2ChainName("kr-naive")), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte("#!/usr/bin/env bash\nprintf 'Status: inactive\\n'\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			env := append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "HY2_FORWARD_BACKEND=iptables",
+				"HY2_MOCK_LOG="+filepath.Join(workDir, "iptables.log"), "HY2_MOCK_STATE_DIR="+stateDir,
+				"HY2_MOCK_NFT_CHECK="+tc.check, "HY2_MOCK_FAIL_LIST="+tc.listFailure)
+			err := runHy2ForwardScriptWithEnv(mustRepoRoot(t), env, "remove", "kr-naive", 8855, []int{8855})
+			if tc.wantError == "" && err != nil {
+				t.Fatalf("missing chain should be an idempotent removal: %v", err)
+			}
+			if tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("expected error %q, got %v", tc.wantError, err)
+			}
+		})
+	}
+}
+
 func TestHy2ForwardPurgeFailsPromptlyWhenIptablesDeleteFails(t *testing.T) {
 	repoRoot := mustRepoRoot(t)
 	workDir := t.TempDir()
@@ -1107,6 +1154,12 @@ case "${1:-}" in
     rm -f "$chain_name_file" "$jump_file" "$rules_file"
     ;;
   -C)
+    if [[ "${2:-}" == "PREROUTING" && "${5:-}" == "-j" && "${6:-}" == NPHY2_* ]]; then
+      case "${HY2_MOCK_NFT_CHECK:-}" in
+        missing) echo "iptables v1.8.11 (nf_tables): Chain '${6}' does not exist" >&2; exit 2 ;;
+        permission) echo "iptables: Permission denied" >&2; exit 2 ;;
+      esac
+    fi
     [[ -f "$jump_file" ]]
     ;;
   -A)
@@ -1124,6 +1177,10 @@ case "${1:-}" in
     rm -f "$jump_file"
     ;;
   -S)
+    if [[ -z "${2:-}" && "${HY2_MOCK_FAIL_LIST:-0}" == "1" ]]; then
+      echo "iptables: Permission denied" >&2
+      exit 4
+    fi
     if [[ -n "${2:-}" && ( ! -f "$chain_name_file" || "$(cat "$chain_name_file")" != "${2}" ) ]]; then
       echo "chain does not exist" >&2
       exit 1

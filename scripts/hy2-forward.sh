@@ -269,14 +269,14 @@ delete_iptables_matches() {
   local bin="$1"
   shift
   local attempts=0
-  local status output
+  local status output list_output
 
   if ! has_cmd "${bin}"; then
     return 0
   fi
 
   while :; do
-    if output="$("${bin}" -t nat -C "$@" 2>&1)"; then
+    if output="$(LC_ALL=C "${bin}" -t nat -C "$@" 2>&1)"; then
       attempts=$((attempts + 1))
       if [[ "${attempts}" -gt 256 ]]; then
         echo "too many matching firewall rules while removing: ${bin} $*" >&2
@@ -293,6 +293,23 @@ delete_iptables_matches() {
       status=$?
       if [[ "${status}" -eq 1 ]]; then
         return 0
+      fi
+      # iptables-nft returns 2 when a jump's target chain is already absent.
+      # Only treat this as a no-op after a successful, complete NAT table read.
+      if [[ "${status}" -eq 2 && "$#" -eq 5 && "${1}" == PREROUTING && "${2}" == -p && \
+            ( "${3}" == tcp || "${3}" == udp ) && "${4}" == -j ]] && \
+         is_managed_chain "${5}" && [[ "${output}" == *"Chain '${5}' does not exist"* ]]; then
+        if ! list_output="$(LC_ALL=C "${bin}" -t nat -S 2>&1)"; then
+          echo "failed to inspect firewall table while checking absent chain: ${bin} ${list_output}" >&2
+          return 1
+        fi
+        if ! printf '%s\n' "${list_output}" | awk -v chain="${5}" '
+          ($1 == "-N" && $2 == chain) || $1 == ":" chain { found = 1 }
+          $1 == "-A" { for (i = 3; i < NF; i++) if ($i == "-j" && $(i+1) == chain) found = 1 }
+          END { exit !found }
+        '; then
+          return 0
+        fi
       fi
       echo "failed to inspect firewall rule (exit ${status}): ${bin} $* ${output}" >&2
       return 1
