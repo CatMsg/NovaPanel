@@ -76,22 +76,31 @@ func filterExcludedInboundLinks(client *model.Client) error {
 	}
 	var assigned []model.Inbound
 	if err := database.GetDB().Model(model.Inbound{}).
-		Select("tag", "type", "tls_id", "options", "exclude_from_sub").Where("id in ?", ids).Find(&assigned).Error; err != nil {
+		Select("tag", "type", "tls_id", "options", "out_json", "exclude_from_sub").Where("id in ?", ids).Find(&assigned).Error; err != nil {
 		return err
 	}
 	hiddenTags := make(map[string]struct{})
 	assignedTags := make(map[string]struct{}, len(assigned))
 	vlessInbounds := make(map[string]model.Inbound)
+	naiveInbounds := make(map[string]model.Inbound)
 	for _, inbound := range assigned {
 		assignedTags[inbound.Tag] = struct{}{}
 		if inbound.ExcludeFromSub {
 			hiddenTags[inbound.Tag] = struct{}{}
 		} else if inbound.Type == "vless" {
 			vlessInbounds[inbound.Tag] = inbound
+		} else if inbound.Type == "naive" {
+			naiveInbounds[inbound.Tag] = inbound
 		}
 	}
-	if len(hiddenTags) == 0 && len(vlessInbounds) == 0 {
+	if len(hiddenTags) == 0 && len(vlessInbounds) == 0 && len(naiveInbounds) == 0 {
 		return nil
+	}
+	var clientConfig map[string]map[string]interface{}
+	if len(naiveInbounds) > 0 && len(client.Config) > 0 {
+		if err := json.Unmarshal(client.Config, &clientConfig); err != nil {
+			return fmt.Errorf("decode subscription client config: %w", err)
+		}
 	}
 
 	var links []Link
@@ -111,6 +120,17 @@ func filterExcludedInboundLinks(client *model.Client) error {
 				link.Uri, err = syncManagedVLESSLink(link.Uri, inbound)
 				if err != nil {
 					return err
+				}
+			}
+			if inbound, ok := naiveInbounds[link.Remark]; ok {
+				parsed, parseErr := url.Parse(link.Uri)
+				if parseErr == nil && (parsed.Scheme == "http2" || parsed.Scheme == "http3") {
+					options, err := inbound.MarshalFull()
+					if err != nil {
+						return fmt.Errorf("Naive inbound %q: %w", inbound.Tag, err)
+					}
+					parsed.Scheme = util.NaiveLinkScheme(*options, clientConfig["naive"])
+					link.Uri = parsed.String()
 				}
 			}
 		}

@@ -77,7 +77,7 @@ func (s *LinkService) GetLinksContext(ctx context.Context, linkJson *json.RawMes
 }
 
 func normalizeLegacyIPv6Link(uri string) string {
-	if strings.HasPrefix(uri, "http2://") {
+	if strings.HasPrefix(uri, "http2://") || strings.HasPrefix(uri, "http3://") {
 		return normalizeLegacyNaiveIPv6(uri)
 	}
 	link, err := url.Parse(uri)
@@ -107,7 +107,10 @@ func normalizeLegacyIPv6Link(uri string) string {
 }
 
 func normalizeLegacyNaiveIPv6(uri string) string {
-	const prefix = "http2://"
+	prefix := "http2://"
+	if strings.HasPrefix(uri, "http3://") {
+		prefix = "http3://"
+	}
 	rest := strings.TrimPrefix(uri, prefix)
 	encoded, suffix := rest, ""
 	if i := strings.IndexAny(rest, "?#"); i >= 0 {

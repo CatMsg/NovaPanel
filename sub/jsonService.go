@@ -269,6 +269,13 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 				}
 			}
 		}
+		if protocol == "naive" {
+			options, err := inData.MarshalFull()
+			if err != nil {
+				return nil, nil, fmt.Errorf("Naive inbound %q: %w", inData.Tag, err)
+			}
+			util.SyncNaiveOutboundNetwork(outbound, *options)
+		}
 		if protocol == "vless" {
 			delete(outbound, "flow")
 			options, err := inData.MarshalFull()

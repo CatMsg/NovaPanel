@@ -1,6 +1,6 @@
 {
   "name": "novapanel-frontend",
-  "version": "1.6.163",
+  "version": "1.6.164",
   "private": true,
   "scripts": {
     "dev": "vite --host",

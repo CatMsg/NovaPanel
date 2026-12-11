@@ -189,7 +189,49 @@ func naiveOut(out *map[string]interface{}, inbound map[string]interface{}) {
 			(*out)["quic_congestion_control"] = quic_congestion_control
 		}
 	}
+	SyncNaiveOutboundNetwork(*out, inbound)
+}
 
+// NaiveUsesQUIC resolves the effective client transport without advertising a
+// transport disabled on the server. A missing network means both are enabled.
+func NaiveUsesQUIC(inbound, outbound map[string]interface{}) bool {
+	tcp, udp := false, false
+	switch network := inbound["network"].(type) {
+	case string:
+		tcp, udp = network == "tcp", network == "udp"
+	case []interface{}:
+		for _, value := range network {
+			name, _ := value.(string)
+			tcp = tcp || name == "tcp"
+			udp = udp || name == "udp"
+		}
+	case []string:
+		for _, value := range network {
+			tcp = tcp || value == "tcp"
+			udp = udp || value == "udp"
+		}
+	}
+	if udp && !tcp {
+		return true
+	}
+	if tcp && !udp {
+		return false
+	}
+	if quic, ok := outbound["quic"].(bool); ok {
+		return quic
+	}
+	version, _ := inbound["http_version"].(string)
+	return version == "http3"
+}
+
+func SyncNaiveOutboundNetwork(outbound, inbound map[string]interface{}) {
+	quic := NaiveUsesQUIC(inbound, outbound)
+	if quic {
+		outbound["quic"] = true
+	} else {
+		delete(outbound, "quic")
+		delete(outbound, "quic_congestion_control")
+	}
 }
 
 func shadowsocksOut(out *map[string]interface{}, inbound map[string]interface{}) {

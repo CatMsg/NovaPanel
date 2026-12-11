@@ -551,8 +551,11 @@ func parseNaiveLink(u *url.URL, i int) (*map[string]interface{}, string, error) 
 			tls["alpn"] = strings.Split(alpn, ",")
 		}
 	}
-	if u.Scheme == "naive+quic" {
+	switch u.Scheme {
+	case "http3", "naive+quic":
 		naive["quic"] = true
+	case "http1", "http2", "naive+https":
+		naive["quic"] = false
 	}
 
 	return &naive, tag, nil

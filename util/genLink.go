@@ -342,7 +342,7 @@ func naiveLink(
 	password, _ := userConfig["password"].(string)
 	username, _ := userConfig["username"].(string)
 
-	baseUri := naiveBaseUri(inbound)
+	baseUri := naiveBaseUri(userConfig, inbound)
 	var links []string
 
 	for _, addr := range addrs {
@@ -375,8 +375,26 @@ func naiveLink(
 	return links
 }
 
-func naiveBaseUri(inbound map[string]interface{}) string {
+func naiveBaseUri(userConfig, inbound map[string]interface{}) string {
+	var outbound map[string]interface{}
+	if raw, ok := inbound["out_json"].(json.RawMessage); ok {
+		_ = json.Unmarshal(raw, &outbound)
+	}
+	if outbound == nil {
+		outbound, _ = inbound["out_json"].(map[string]interface{})
+	}
+	if quic, ok := userConfig["quic"].(bool); ok {
+		outbound = map[string]interface{}{"quic": quic}
+	}
+	if NaiveUsesQUIC(inbound, outbound) {
+		return "http3://"
+	}
 	return "http2://"
+}
+
+// NaiveLinkScheme returns the protocol for an existing managed share link.
+func NaiveLinkScheme(inbound, userConfig map[string]interface{}) string {
+	return strings.TrimSuffix(naiveBaseUri(userConfig, inbound), "://")
 }
 
 func hysteriaLink(

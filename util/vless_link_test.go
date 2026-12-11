@@ -129,6 +129,64 @@ func TestNaiveAndVLESSIPv6RoundTrip(t *testing.T) {
 	}
 }
 
+func TestNaiveShareLinkMatchesInboundNetworkAndQUICPreference(t *testing.T) {
+	for _, tc := range []struct {
+		name, options, outExtra, clientExtra, wantScheme string
+	}{
+		{"TCP-only", `{"network":"tcp"}`, ``, ``, "http2"},
+		{"UDP-only", `{"network":"udp"}`, ``, `,"quic":false`, "http3"},
+		{"dual default", `{}`, ``, ``, "http2"},
+		{"dual inbound QUIC", `{}`, `"quic":true`, ``, "http3"},
+		{"dual client QUIC override", `{}`, `"quic":true`, `,"quic":false`, "http2"},
+		{"dual client enables QUIC", `{}`, ``, `,"quic":true`, "http3"},
+		{"TCP-only ignores QUIC override", `{"network":"tcp"}`, ``, `,"quic":true`, "http2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inbound := &model.Inbound{
+				Type:    "naive",
+				Tag:     "naive-edge",
+				Options: json.RawMessage(tc.options),
+				OutJson: json.RawMessage(`{"type":"naive","tag":"naive-edge","server":"edge.example","server_port":443` + func() string {
+					if tc.outExtra != "" {
+						return `,` + tc.outExtra + `}`
+					}
+					return `}`
+				}()),
+				Addrs: json.RawMessage(`[{"server":"edge.example","server_port":443,"remark":"edge"}]`),
+			}
+			client := json.RawMessage(`{"naive":{"username":"alice","password":"secret"` + tc.clientExtra + `}}`)
+			links := LinkGenerator(client, inbound, "edge.example")
+			if len(links) != 1 {
+				t.Fatalf("expected one link, got %#v", links)
+			}
+			parsed, err := url.Parse(links[0])
+			if err != nil || parsed.Scheme != tc.wantScheme {
+				t.Fatalf("share link = %q, parse error = %v; want scheme %q", links[0], err, tc.wantScheme)
+			}
+		})
+	}
+}
+
+func TestNaiveHTTP3LinkRestoresQUICSetting(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("alice:secret@edge.example:443"))
+	for _, tc := range []struct {
+		scheme string
+		want   bool
+	}{
+		{"http2", false},
+		{"http3", true},
+		{"naive+https", false},
+		{"naive+quic", true},
+	} {
+		t.Run(tc.scheme, func(t *testing.T) {
+			outbound, _, err := GetOutbound(tc.scheme+"://"+encoded+"#edge", 0)
+			if err != nil || (*outbound)["quic"] != tc.want {
+				t.Fatalf("parsed outbound = %#v, err = %v; want quic=%t", outbound, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestVLESSLinkIPv6Address(t *testing.T) {
 	for _, host := range []string{"2001:db8::1", "[2001:db8::1]"} {
 		t.Run(host, func(t *testing.T) {

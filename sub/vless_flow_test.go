@@ -49,6 +49,9 @@ func TestLegacyNaiveIPv6Normalization(t *testing.T) {
 	if got := normalizeLegacyIPv6Link(legacy); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
+	if got := normalizeLegacyIPv6Link("http3://" + encode("user:pass@2001:db8::1:8443")); got != "http3://"+encode("user:pass@[2001:db8::1]:8443") {
+		t.Fatalf("HTTP/3 legacy IPv6 normalization = %q", got)
+	}
 	legacyWithAt := "http2://" + encode("user:pa@ss@2001:db8::1:8443") + "?peer=edge.example#node"
 	wantWithAt := "http2://" + encode("user:pa@ss@[2001:db8::1]:8443") + "?peer=edge.example#node"
 	if got := normalizeLegacyIPv6Link(legacyWithAt); got != wantWithAt {
