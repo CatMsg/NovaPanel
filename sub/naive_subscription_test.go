@@ -9,6 +9,7 @@ import (
 
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
+	"gopkg.in/yaml.v3"
 )
 
 func TestNaiveSubscriptionMatchesInboundNetwork(t *testing.T) {
@@ -56,20 +57,115 @@ func TestNaiveSubscriptionMatchesInboundNetwork(t *testing.T) {
 	}
 }
 
-func TestMihomoSubscriptionOmitsNaiveOutbound(t *testing.T) {
-	outbounds := []map[string]interface{}{
-		{"type": "naive", "tag": "naive-edge", "server": "edge.example", "server_port": 443, "quic": true},
-		{"type": "socks", "tag": "socks-edge", "server": "edge.example", "server_port": 1080},
+func TestCustomMihomoNaiveSubscription(t *testing.T) {
+	for _, tc := range []struct {
+		name, network, udp string
+		quic, wantUDP      bool
+	}{
+		{"HTTP2", "tcp", `false`, false, false},
+		{"HTTP3 with UOT", "udp", `{"enabled":true,"version":2}`, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inbound := &model.Inbound{
+				Type: "naive", Tag: "naive-edge", Options: json.RawMessage(`{"network":"` + tc.network + `"}`),
+				OutJson: json.RawMessage(`{"type":"naive","tag":"naive-edge","server":"edge.example","server_port":443,"tls":{"enabled":true,"server_name":"sni.example","utls":{"enabled":true,"fingerprint":"safari"}},"udp_over_tcp":` + tc.udp + `}`),
+				Addrs:   json.RawMessage(`[]`),
+			}
+			client := json.RawMessage(`{"naive":{"username":"alice","password":"test-password"}}`)
+			outbounds, _, err := (&JsonService{}).getOutbounds(client, []*model.Inbound{inbound}, "clash")
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile, err := (&ClashService{}).ConvertToClashMeta(outbounds, basicClashConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var config struct {
+				Proxies []map[string]interface{} `yaml:"proxies"`
+				Groups  []map[string]interface{} `yaml:"proxy-groups"`
+			}
+			if err := yaml.Unmarshal([]byte(profile), &config); err != nil || len(config.Proxies) != 1 {
+				t.Fatalf("parse generated profile: %v", err)
+			}
+			node := config.Proxies[0]
+			for key, want := range map[string]interface{}{"name": "naive-edge", "type": "naive", "server": "edge.example", "port": 443, "username": "alice", "password": "test-password", "sni": "sni.example", "quic": tc.quic, "udp": tc.wantUDP} {
+				if node[key] != want {
+					t.Errorf("field %s = %v, want %v", key, node[key], want)
+				}
+			}
+			if _, ok := node["client-fingerprint"]; ok {
+				t.Error("Cronet Naive must not export a uTLS fingerprint")
+			}
+			if !strings.Contains(profile, "naive-edge") || len(config.Groups) < 2 {
+				t.Fatal("Naive node or proxy groups missing")
+			}
+		})
 	}
-	profile, err := (&ClashService{}).ConvertToClashMeta(&outbounds, basicClashConfig)
+}
+
+func TestCustomMihomoNaiveRejectsUnrepresentableSecurity(t *testing.T) {
+	for _, tls := range []map[string]interface{}{
+		{"enabled": false},
+		{"enabled": true, "insecure": true},
+		{"enabled": true, "certificate": []interface{}{"certificate"}},
+		{"enabled": true, "certificate_path": "/server/ca.pem"},
+	} {
+		outbounds := []map[string]interface{}{{"type": "naive", "tag": "edge", "server": "example.com", "server_port": 443, "tls": tls}}
+		if _, err := (&ClashService{}).ConvertToClashMeta(&outbounds, basicClashConfig); err == nil {
+			t.Errorf("expected unsupported TLS configuration to fail: %#v", tls)
+		}
+	}
+}
+
+func TestCustomMihomoNaiveInUserClashSubscription(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "naive-subscription.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	inbound := model.Inbound{
+		Type: "naive", Tag: "kr-naive", Options: json.RawMessage(`{"network":"udp"}`), Addrs: json.RawMessage(`[]`),
+		OutJson: json.RawMessage(`{"type":"naive","tag":"kr-naive","server":"edge.example","server_port":8855,"quic":true,"tls":{"enabled":true,"server_name":"edge.example","utls":{"enabled":true,"fingerprint":"safari"}}}`),
+	}
+	if err := db.Create(&inbound).Error; err != nil {
+		t.Fatal(err)
+	}
+	ids, err := json.Marshal([]uint{inbound.Id})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(profile, "naive-edge") || strings.Contains(profile, "type: naive") {
-		t.Fatalf("unsupported Naive outbound leaked into Mihomo profile: %s", profile)
+	client := model.Client{Enable: true, Name: "naive-user", Config: json.RawMessage(`{"naive":{"username":"alice","password":"secret"}}`), Inbounds: ids}
+	if err := db.Create(&client).Error; err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(profile, "socks-edge") {
-		t.Fatalf("supported proxy missing from Mihomo profile: %s", profile)
+	profile, _, err := (&ClashService{}).GetClash(client.Name, "panel.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		Proxies []map[string]interface{} `yaml:"proxies"`
+		Groups  []struct {
+			Proxies []string `yaml:"proxies"`
+		} `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal([]byte(*profile), &config); err != nil {
+		t.Fatal(err)
+	}
+	if len(config.Proxies) != 1 || config.Proxies[0]["type"] != "naive" || config.Proxies[0]["quic"] != true {
+		t.Fatalf("expected HTTP/3 Naive proxy, got %#v", config.Proxies)
+	}
+	for _, group := range config.Groups {
+		found := false
+		for _, tag := range group.Proxies {
+			if strings.HasPrefix(tag, "kr-naive") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("Naive proxy missing from group: %#v", group.Proxies)
+		}
 	}
 }
 

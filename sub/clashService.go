@@ -259,6 +259,17 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 		} else if port, ok := obMap["port"]; ok && port != nil {
 			proxy["port"] = port
 		}
+		if t == "naive" {
+			if err := fillCustomMihomoNaive(proxy, obMap); err != nil {
+				return "", fmt.Errorf("naive proxy %q: %w", asString(obMap["tag"]), err)
+			}
+			tag := asString(obMap["tag"])
+			if tag != "" {
+				proxies = append(proxies, proxy)
+				proxyTags = append(proxyTags, tag)
+			}
+			continue
+		}
 
 		switch t {
 		case "snell":
@@ -563,6 +574,44 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 		return "", err
 	}
 	return result, nil
+}
+
+// fix32's Cronet Naive outbound uses its own TLS implementation and YAML schema.
+func fillCustomMihomoNaive(proxy, outbound map[string]interface{}) error {
+	tls, ok := outbound["tls"].(map[string]interface{})
+	if !ok || tls["enabled"] != true {
+		return fmt.Errorf("custom Mihomo requires TLS")
+	}
+	if tls["insecure"] == true {
+		return fmt.Errorf("custom Mihomo does not support insecure certificate verification")
+	}
+	if certificate, ok := tls["certificate"]; ok && certificate != nil && fmt.Sprint(certificate) != "" && fmt.Sprint(certificate) != "[]" {
+		return fmt.Errorf("embedded CA certificates cannot be represented in the custom Mihomo subscription")
+	}
+	if asString(tls["certificate_path"]) != "" {
+		return fmt.Errorf("server-side CA certificate paths cannot be used on the client")
+	}
+	if headers, ok := outbound["extra_headers"].(map[string]interface{}); ok && len(headers) > 0 {
+		return fmt.Errorf("custom Mihomo does not support Naive extra headers")
+	}
+	for _, key := range []string{"username", "password"} {
+		if value, ok := outbound[key].(string); ok && value != "" {
+			proxy[key] = value
+		}
+	}
+	if sni, ok := tls["server_name"].(string); ok && strings.TrimSpace(sni) != "" {
+		proxy["sni"] = sni
+	}
+	proxy["quic"] = outbound["quic"] == true
+	udp, _ := outbound["udp_over_tcp"].(bool)
+	if options, ok := outbound["udp_over_tcp"].(map[string]interface{}); ok {
+		udp, _ = options["enabled"].(bool)
+		if version, ok := options["version"].(float64); udp && ok && version != 0 && version != 2 {
+			return fmt.Errorf("custom Mihomo does not support this UDP over TCP version")
+		}
+	}
+	proxy["udp"] = udp
+	return nil
 }
 
 func (s *ClashService) ConvertRawClashProxies(rawProxies []map[string]interface{}, basicConfig string) (string, error) {
