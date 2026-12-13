@@ -1763,6 +1763,14 @@ func runInstallerFixture(t *testing.T, root, bin, installer, script string, env 
 	return command.CombinedOutput()
 }
 
+func TestUFWStatusParsingUnderPipefailWithLargeOutput(t *testing.T) {
+	root, bin, installer := installerFixture(t)
+	output, err := runInstallerFixture(t, root, bin, installer, `printf -v pad '%*s' 262144 ''; status=$'Status: active\n'"$pad"; result=$(installer_ufw_state_from_output "$status"); [[ "$result" == active ]]`)
+	if err != nil {
+		t.Fatalf("parse large UFW status: %v\n%s", err, output)
+	}
+}
+
 func TestFreshInstallUFW(t *testing.T) {
 	for _, scenario := range []string{"default", "custom-ports", "already-active", "without-session", "arch", "opensuse", "preinstalled-unsupported", "socket", "socket-default-config",
 		"fedora", "centos", "almalinux", "rocky", "oracle", "centos-yum", "ss-missing", "fedora-ss-missing", "ss-package-failure", "ss-package-missing",

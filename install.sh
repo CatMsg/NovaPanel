@@ -190,7 +190,7 @@ install_base() {
 }
 
 installer_ufw_state_from_output() {
-    printf '%s\n' "$1" | awk '
+    awk '
         {
             line = tolower($0)
             sub(/^[[:space:]]+/, "", line)
@@ -198,7 +198,7 @@ installer_ufw_state_from_output() {
             if (line == "status: active") { print "active"; exit }
             if (line == "status: inactive") { print "inactive"; exit }
         }
-    '
+    ' <<< "$1"
 }
 
 install_firewall_backend() {
