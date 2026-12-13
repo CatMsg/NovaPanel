@@ -287,6 +287,10 @@ func newLifecycleTestManagers() (*outboundManager, *endpointManager, *adapter.Sc
 	return o, e, adapter.NewScope(context.Background(), logger)
 }
 
+type lifecycleTestEndpoint struct{ *lifecycleTestComponent }
+
+func (*lifecycleTestEndpoint) IsEndpoint() {}
+
 func TestOutboundScopeRegistrationOwnershipAndDependencies(t *testing.T) {
 	outbounds, endpoints, scope := newLifecycleTestManagers()
 	t.Cleanup(func() {
@@ -297,13 +301,13 @@ func TestOutboundScopeRegistrationOwnershipAndDependencies(t *testing.T) {
 	var trace []string
 	regular := &lifecycleTestComponent{tag: "regular", trace: &trace}
 	endpoint := &lifecycleTestComponent{tag: "endpoint", deps: []string{"regular"}, trace: &trace}
-	if _, structurallyEndpoint := any(regular).(adapter.Endpoint); !structurallyEndpoint {
-		t.Fatal("fixture must reproduce alpha12 structural interface overlap")
+	if _, structurallyEndpoint := any(regular).(adapter.Endpoint); structurallyEndpoint {
+		t.Fatal("regular outbound must not implement endpoint marker")
 	}
 	if err := outbounds.create(scope.Context(), func(context.Context) (adapter.Outbound, error) { return regular, nil }, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := endpoints.create(scope.Context(), func(context.Context) (adapter.Endpoint, error) { return endpoint, nil }, nil); err != nil {
+	if err := endpoints.create(scope.Context(), func(context.Context) (adapter.Endpoint, error) { return &lifecycleTestEndpoint{endpoint}, nil }, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, stage := range adapter.ListStartStages {

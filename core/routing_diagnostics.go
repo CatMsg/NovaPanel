@@ -84,7 +84,7 @@ func RuleSetHealth(tags []string) []RuleSetRuntimeHealth {
 			if ruleSet, loaded := runtime.router.RuleSet(tag); loaded {
 				metadata := ruleSet.Metadata()
 				item.Loaded = true
-				item.ContainsProcessRule = metadata.ContainsProcessRule
+				item.ContainsProcessRule = metadata.ContainsProcessOwnerRule || metadata.ContainsProcessPathRule
 				item.ContainsWIFIRule = metadata.ContainsWIFIRule
 				item.ContainsIPCIDRRule = metadata.ContainsIPCIDRRule
 			}
@@ -384,7 +384,7 @@ func dnsRuleMissingContext(rule option.DNSRule, input RouteExplainInput, runtime
 }
 
 func dnsRuleSetNeedsContext(metadata adapter.RuleSetMetadata) bool {
-	return metadata.ContainsDiagnosticContextRule || metadata.ContainsProcessRule || metadata.ContainsWIFIRule || metadata.ContainsIPCIDRRule
+	return metadata.ContainsDiagnosticContextRule || metadata.ContainsProcessOwnerRule || metadata.ContainsProcessPathRule || metadata.ContainsWIFIRule || metadata.ContainsIPCIDRRule
 }
 
 type dnsServerDescription struct {

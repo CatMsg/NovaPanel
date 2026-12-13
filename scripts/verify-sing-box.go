@@ -27,34 +27,33 @@ import (
 
 const (
 	singBoxModule   = "github.com/sagernet/sing-box"
-	singBoxVersion  = "v1.15.0-alpha.13"
-	singBoxSum      = "h1:O6728RBadOUoC186Lsky8Mt0f6Ulca0XcM2EQFVOtEQ="
-	singBoxModSum   = "h1:ZammbTArdjjUecHmXdXatOHMWI4lZNgKh/i+yvY+rng="
-	singBoxZipSHA   = "8a037ba62bde6b1fd70bde56fee523e90ca36aa9d36d62fb6f0d3fa4740d0b7e"
+	singBoxVersion  = "v1.15.0-beta.1"
+	singBoxSum      = "h1:kBRYNCY4aPsi150mlONmqf0p2orfcmz3t/RGQRJcDmc="
+	singBoxModSum   = "h1:weTD5lhAF/DgdW+jkNkFUX0U1DMMBaZoELT95AAOK9E="
+	singBoxZipSHA   = "ce6e213410995e7f4b8db0363c1d515e81a91bbf5d7707ec908729a17cbad20a"
 	singBoxTest     = "route/network_started_test.go"
 	singBoxTestSHA  = "2f7b8eb0aa76ccc1348dca086e1ee8bd4eb68d360041a030fc8592b58898c0c2"
-	masquePatch     = "docs/patches/sing-box-v1.15.0-alpha.13-masque-integration.patch"
-	masquePatchSHA  = "790ea3fb2fe68faa77ff84b32037c63fb9e55f214afb6af01cd33fc45a8db6fa"
-	ruleSetPatch    = "docs/patches/sing-box-v1.15.0-alpha.13-rule-set-diagnostics.patch"
-	ruleSetPatchSHA = "8a53e5db8b150159210bd052577e662fd42b3387046bd2d0342a1d977bc79327"
+	masquePatch     = "docs/patches/sing-box-v1.15.0-beta.1-masque-integration.patch"
+	masquePatchSHA  = "5d3f522abdb7d7fbdb94ff2109359147bb12db8d6f251ad02c2c4ff6ba7537e8"
+	ruleSetPatch    = "docs/patches/sing-box-v1.15.0-beta.1-rule-set-diagnostics.patch"
+	ruleSetPatchSHA = "6bcaa4e51a0681a46d86a67be3787d62e16ad606755beed238940be45d29c459"
 )
 
 type sourcePatchPin struct {
 	path, baselineSHA, patchedSHA string
 }
 
-// Only these reviewed hooks and the URLTest selection race fix may differ.
-var masquePatchPins = [3]sourcePatchPin{
-	{"protocol/masque/server.go", "9403cf920cf5c6cfa7b35aaa77924298037125b3ad8c1bacba12210ddb9cd15a", "3269efd045bedc4cc7f800abda8f3b78d001c519cb1d7870441647956c231163"},
+// URLTest selection uses upstream atomic values; only the MASQUE hooks differ.
+var masquePatchPins = [2]sourcePatchPin{
+	{"protocol/masque/server.go", "e4cd6b95256bfeaae61b8be911e0e69ccdabf6f8f1273dcf6a552fecb25966e7", "1036a96e46b56975cad66cb9a4b434dac5fd27ba0793ccb9fade59c669f4237a"},
 	{"transport/masque/server.go", "eedbba857ea834f38ca5873b039c7ae7a8d7034c37ea70525fbcfb0da197ddbc", "9d293dc4e545292e6995a858f5185453b6f8cda2870f66987e49540b02cc2c04"},
-	{"protocol/group/urltest.go", "88ecf28c540d9eeebec0ea6463306d23cdb16231f45d91dd1cd5d57b8073bf98", "bad4a29061ed4505b44aa91444ddc1837c1ac3a2d1f06f28d38b3f8c22f0c8de"},
 }
 
 var ruleSetDiagnosticsPins = [4]sourcePatchPin{
-	{"adapter/router.go", "a7695580482ceb2b48be2096240c1a4d59fcdf7b33c392bbaf244b30d39e1e65", "3b8cf947c9249ecf9b8859bf7dcf203bc5f2eb9857c825f08fcbdbcc40777b29"},
-	{"route/rule/rule_set.go", "1b636c5117c38f922055a0e55ba0cb2a6e7a21fb49c8107502852a90711f9086", "ee3e3a32894530a24251c10916cf33f170ad1461e0fb7f3eab2d3f2c352f2d04"},
-	{"route/rule/rule_set_local.go", "41e913b1d2e006985054b0b3d348c8c23dff74a1dc1d58c317e7fe94620b631a", "e258aea8a80812f8c55f3a8ef0080244cd24da6acf1ca4cf53dea43e67a6ee4b"},
-	{"route/rule/rule_set_remote.go", "17356cedbd5d731e6a5665769ade0e38c39a18df0dd7691f6834b99b23b28b92", "0e990c040b0644366b2f3c66daf1d55563c6b11002e58de61b8fc8e9c878a5c6"},
+	{"adapter/router.go", "87e3cca829387b5d9848757b9d1f5982e92e44f394448e9d3da2a775499d1ce1", "ce48fe03af53f1c9abe9a7afca69012f923e1c36c0efb53b35281cc5decda675"},
+	{"route/rule/rule_set.go", "6d089241ee645c8161b374d7f54677cc071212cb35869f8a2304381f653dc25d", "872e91b7315d02d126607d57ea76b57394c3adda4c0d6795d45d3eb4fe6232f8"},
+	{"route/rule/rule_set_local.go", "c0fd717705262162ab9f9dcc3e343c54e6a2ce3a4b3c05647bf877e224085334", "062b287c815016a2161d045abc2679cd26a87c0a2ae6823006f00bf164e03fcd"},
+	{"route/rule/rule_set_remote.go", "c1d064c0c53ad32ea8ac5975cb5b2c08363b2071bda5c1c25074e637a59558dd", "b1db7312af6ff14e60d607b6369ebfe41e93d79f6603dfcbd7ae6c52e78ad7f6"},
 }
 
 type moduleInfo struct {
@@ -172,7 +171,7 @@ func verifySingBox(archiveSource string) error {
 			return fmt.Errorf("Git archive: %w", err)
 		}
 	}
-	fmt.Printf("Verified %s %s: official module sums and ZIP SHA-256 intact; %d official files, audited MASQUE and rule-set diagnostics patches plus 1 URLTest race fix, %d byte-identical official files, one hash-pinned regression test; patch SHA-256 and exact replay verified; Git-visible source complete; release Cronet pin matches official source and module requirements\n", singBoxModule, singBoxVersion, officialCount, officialCount-len(masquePatchPins)-len(ruleSetDiagnosticsPins))
+	fmt.Printf("Verified %s %s: official module sums and ZIP SHA-256 intact; %d official files, audited MASQUE and rule-set diagnostics patches, %d byte-identical official files, one hash-pinned regression test; patch SHA-256 and exact replay verified; Git-visible source complete; release Cronet pin matches official source and module requirements\n", singBoxModule, singBoxVersion, officialCount, officialCount-len(masquePatchPins)-len(ruleSetDiagnosticsPins))
 	return nil
 }
 

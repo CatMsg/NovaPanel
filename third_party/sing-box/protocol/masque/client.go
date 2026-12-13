@@ -107,7 +107,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			}
 		}
 	}
-	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, common.PtrValueOrDefault(options.TLS), http.ClientOptions{
+	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, common.PtrValueOrDefault(options.TLS), options.DomainResolver, http.ClientOptions{
 		Authority:              authority,
 		Username:               options.Username,
 		Password:               options.Password,
@@ -125,6 +125,8 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			Adapter: endpoint.NewAdapterWithDialerOptions(C.TypeMASQUEClient, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
 			router:  router,
 			logger:  logger,
+			system:  options.System,
+			network: service.FromContext[adapter.NetworkManager](ctx),
 		},
 		ctx:       ctx,
 		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
@@ -134,12 +136,16 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	clientEndpoint.state.Store(&clientState{})
 	clientEndpoint.deviceOptions = newDeviceOptions(ctx, logger, clientEndpoint, options.MASQUEEndpointOptions, time.Duration(options.UDPTimeout), nil)
 	clientEndpoint.client, err = masque.NewClient(masque.ClientOptions{
-		Context:         ctx,
-		Logger:          logger,
-		HTTPClient:      httpClient,
-		Path:            options.Path,
-		AdvertiseRoutes: options.AdvertiseRoutes,
-		Handler:         clientEndpoint,
+		Context:              ctx,
+		Logger:               logger,
+		HTTPClient:           httpClient,
+		Protocol:             options.Protocol,
+		Path:                 options.Path,
+		HTTP2ConnectMode:     options.HTTP2ConnectMode,
+		OmitCapsuleContextID: options.CapsuleIncludeContextID != nil && !*options.CapsuleIncludeContextID,
+		Address:              options.Address,
+		AdvertiseRoutes:      options.AdvertiseRoutes,
+		Handler:              clientEndpoint,
 	})
 	if err != nil {
 		httpClient.Close()
@@ -273,7 +279,7 @@ func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (c *ClientEndpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	return c.judgeFlow(c, c.state.Load().localAddresses, network, source, destination, firstPacket)
+	return c.judgeFlow(c.ctx, c, c.state.Load().localAddresses, network, source, destination, firstPacket)
 }
 
 func (c *ClientEndpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {

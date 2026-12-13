@@ -38,6 +38,7 @@ func ValidateSingBoxConfig(raw []byte) ([]byte, error) {
 	if err := migrateSingBox116Config(config); err != nil {
 		return nil, err
 	}
+	migrateImplicitLocalResolver(config)
 	if err := migrateLegacyDirectRouteActions(config); err != nil {
 		return nil, err
 	}
@@ -58,6 +59,33 @@ func ValidateSingBoxConfig(raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("format sing-box config: %w", err)
 	}
 	return formatted, nil
+}
+
+// Newer sing-box constructs direct outbounds before its implicit DNS fallback.
+func migrateImplicitLocalResolver(config map[string]interface{}) {
+	route := objectValue(config["route"])
+	if domainResolverReference(route["default_domain_resolver"], "route.default_domain_resolver").tag != "local" {
+		return
+	}
+	dnsValue, exists := config["dns"]
+	if exists && dnsValue != nil && objectValue(dnsValue) == nil {
+		return
+	}
+	dns := objectValue(dnsValue)
+	if dns == nil {
+		dns = make(map[string]interface{})
+	}
+	if final, exists := dns["final"]; exists && final != nil && final != "" {
+		return
+	}
+	if servers, exists := dns["servers"]; exists && servers != nil {
+		list, ok := servers.([]interface{})
+		if !ok || len(list) > 0 {
+			return
+		}
+	}
+	dns["servers"] = []interface{}{map[string]interface{}{"type": "local", "tag": "local"}}
+	config["dns"] = dns
 }
 
 func migrateLegacyTLSACME(value interface{}, path string) error {

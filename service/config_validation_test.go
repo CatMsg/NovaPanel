@@ -358,12 +358,13 @@ func TestValidateRuntimeConfigDNSFallbackLifecycle(t *testing.T) {
 		{name: "DNS route uses fallback", config: `{"dns":{"rules":[{"domain":"example.invalid","server":"local"}]}}`, fallback: true},
 		{name: "logical DNS evaluate uses fallback", config: `{"dns":{"rules":[{"type":"logical","mode":"and","rules":[{"domain":"example.invalid"}],"action":"evaluate","server":"local","tag":"result"}]}}`, fallback: true},
 		{name: "route resolve uses fallback", config: `{"route":{"rules":[{"domain":"example.invalid","action":"resolve","server":"local"}]}}`, fallback: true},
-		{name: "explicit final prevents fallback", config: `{"dns":{"final":"local"}}`, wantPath: "dns.final", startError: "default DNS server not found: local"},
+		{name: "explicit final prevents fallback", config: `{"dns":{"final":"local"}}`, wantPath: "dns.final", newError: "default DNS server not found: local"},
 		{name: "direct resolver is eager", config: `{"outbounds":[{"type":"direct","tag":"direct","domain_resolver":"local"}]}`, wantPath: "outbounds[0].domain_resolver", newError: "domain resolver not found: local"},
 		{name: "domain proxy resolver is eager", config: `{"outbounds":[{"type":"socks","tag":"proxy","server":"proxy.invalid","domain_resolver":{"server":"local"}}]}`, wantPath: "outbounds[0].domain_resolver.server", newError: "domain resolver not found: local"},
 		{name: "default resolver uses implicit local fallback after initialization", config: `{"route":{"default_domain_resolver":"local"}}`, fallback: true},
-		{name: "default resolver cannot use fallback when explicit servers exist", config: `{"dns":{"servers":[{"type":"local","tag":"bootstrap"}]},"route":{"default_domain_resolver":"local"}}`, wantPath: "route.default_domain_resolver", startError: "default domain resolver not found: local"},
-		{name: "existing servers prevent fallback", config: `{"dns":{"servers":[{"type":"local","tag":"bootstrap"}]},"route":{"rules":[{"domain":"example.invalid","action":"resolve","server":"local"}]}}`, wantPath: "route.rules[0].server"},
+		{name: "object default resolver uses local fallback", config: `{"route":{"default_domain_resolver":{"server":"local"}}}`, fallback: true},
+		{name: "default resolver cannot use fallback when explicit servers exist", config: `{"dns":{"servers":[{"type":"local","tag":"bootstrap"}]},"route":{"default_domain_resolver":"local"}}`, wantPath: "route.default_domain_resolver", newError: "default domain resolver not found: local"},
+		{name: "existing servers prevent fallback", config: `{"dns":{"servers":[{"type":"local","tag":"bootstrap"}]},"route":{"rules":[{"domain":"example.invalid","action":"resolve","server":"local"}]}}`, wantPath: "route.rules[0].server", newError: "DNS server not found: local"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -409,8 +410,8 @@ func TestValidateRuntimeConfigDNSFallbackLifecycle(t *testing.T) {
 				}
 			}()
 			manager := singservice.FromContext[adapter.DNSTransportManager](ctx)
-			if _, exists := manager.Transport("local"); exists {
-				t.Fatal("fallback unexpectedly available before Start")
+			if _, exists := manager.Transport("local"); exists != test.fallback {
+				t.Fatalf("local transport before start exists=%t, want %t", exists, test.fallback)
 			}
 			err = instance.Start()
 			if test.startError != "" {

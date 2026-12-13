@@ -193,6 +193,9 @@ func (s *HealthService) checkTrafficBudget(diagnostics map[string]interface{}) H
 	case "warning":
 		return HealthCheck{ID: "traffic-budget", Title: "VPS 总流量", Status: "warning", Summary: "已达到预警阈值；" + summary, Action: "settings"}
 	default:
+		if status.AccountingUncertain {
+			return HealthCheck{ID: "traffic-budget", Title: "VPS 总流量", Status: "warning", Summary: "网卡变化后已自动恢复计量；" + summary, Detail: "本周期可能存在未采样或重复统计的流量，请以服务商账单为准。", Action: "settings"}
+		}
 		return HealthCheck{ID: "traffic-budget", Title: "VPS 总流量", Status: "ok", Summary: summary, Action: "settings"}
 	}
 }

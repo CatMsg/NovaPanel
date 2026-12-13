@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +28,96 @@ func TestTrafficBudgetUsageModesAndCounterReset(t *testing.T) {
 	}
 	if _, err := counterDelta(1000, 75); err == nil {
 		t.Fatal("decreased counter should be treated as unaccountable, not as a reset delta")
+	}
+}
+
+func TestTrafficBudgetCounterRecoveryIsPerDirection(t *testing.T) {
+	state := trafficBudgetState{AccumulatedRx: 50, AccumulatedTx: 60, LastRx: 1000, LastTx: 200}
+	accountTrafficBudgetCounters(&state, 30, 250)
+	if state.AccumulatedRx != 80 || state.AccumulatedTx != 110 || !state.Uncertain {
+		t.Fatalf("unexpected mixed-direction recovery: %+v", state)
+	}
+	if trafficBudgetUsage(TrafficBudgetModeBoth, state.AccumulatedRx, state.AccumulatedTx) != 190 || trafficBudgetUsage(TrafficBudgetModeMax, state.AccumulatedRx, state.AccumulatedTx) != 110 {
+		t.Fatalf("recovered usage mode mismatch: %+v", state)
+	}
+}
+
+func TestTrafficBudgetSerializesAccountingAndEnforcement(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "serialized.db")); err != nil {
+		t.Fatal(err)
+	}
+	settings := &SettingService{}
+	if _, err := settings.GetAllSetting(); err != nil {
+		t.Fatal(err)
+	}
+	oldSupported, oldReader, oldIdentity := trafficBudgetRuntimeSupported, trafficBudgetCounterReader, trafficBudgetIdentityReader
+	oldStop, oldRestore := trafficBudgetStopDataPlane, trafficBudgetRestoreDataPlane
+	oldBlocked, oldRuntime := trafficBudgetBlocked.Load(), trafficBudgetRuntimeState.Load()
+	trafficBudgetStatusMu.RLock()
+	oldStatus := trafficBudgetLastStatus
+	trafficBudgetStatusMu.RUnlock()
+	t.Cleanup(func() {
+		trafficBudgetRuntimeSupported, trafficBudgetCounterReader, trafficBudgetIdentityReader = oldSupported, oldReader, oldIdentity
+		trafficBudgetStopDataPlane, trafficBudgetRestoreDataPlane = oldStop, oldRestore
+		trafficBudgetBlocked.Store(oldBlocked)
+		trafficBudgetRuntimeState.Store(oldRuntime)
+		trafficBudgetStatusMu.Lock()
+		trafficBudgetLastStatus = oldStatus
+		trafficBudgetStatusMu.Unlock()
+	})
+	trafficBudgetRuntimeSupported = func() bool { return true }
+	trafficBudgetIdentityReader = func(string, time.Time) (string, string, int64) { return "boot", "2", 0 }
+	var tx atomic.Uint64
+	var reads atomic.Int32
+	trafficBudgetCounterReader = func(string) (string, uint64, uint64, error) { reads.Add(1); return "eth0", 0, tx.Load(), nil }
+	entered, release := make(chan struct{}), make(chan struct{})
+	var stops atomic.Int32
+	trafficBudgetStopDataPlane = func() error {
+		if stops.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return nil
+	}
+	trafficBudgetRestoreDataPlane = func() error { return nil }
+	trafficBudgetBlocked.Store(false)
+	trafficBudgetRuntimeState.Store(0)
+	for key, value := range map[string]string{
+		"trafficBudgetEnabled": "true", "trafficBudgetLimitBytes": "100", "trafficBudgetReserveBytes": "0", "trafficBudgetOffsetBytes": "0",
+		"trafficBudgetAccountingMode": TrafficBudgetModeTX, "trafficBudgetInterface": "eth0", "trafficBudgetCycleDay": "1", "trafficBudgetCycleHour": "0", "trafficBudgetWarningPercent": "80", "trafficBudgetCriticalPercent": "90",
+	} {
+		if err := settings.saveSetting(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	budget := GetTrafficBudgetService()
+	if err := budget.CheckAndEnforce(); err != nil {
+		t.Fatal(err)
+	}
+	tx.Store(120)
+	first := make(chan error, 1)
+	go func() { first <- budget.CheckAndEnforce() }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("stop did not begin")
+	}
+	secondStarted := make(chan struct{})
+	second := make(chan error, 1)
+	go func() { close(secondStarted); second <- budget.CheckAndEnforce() }()
+	<-secondStarted
+	time.Sleep(100 * time.Millisecond)
+	readDuringStop := reads.Load()
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	if readDuringStop != 2 || stops.Load() != 1 {
+		t.Fatalf("overlapping transitions: reads=%d stops=%d", readDuringStop, stops.Load())
 	}
 }
 
@@ -138,7 +229,7 @@ func TestTrafficBudgetPeriodClampsMonthEnd(t *testing.T) {
 	}
 }
 
-func TestTrafficBudgetAccountsAutoInterfaceSwitchAndFailsClosedIfOldCounterIsLost(t *testing.T) {
+func TestTrafficBudgetAccountsAutoInterfaceSwitchAndRecoversIfOldCounterIsLost(t *testing.T) {
 	if err := database.InitDB(filepath.Join(t.TempDir(), "traffic-budget-interface-switch.db")); err != nil {
 		t.Fatal(err)
 	}
@@ -238,12 +329,12 @@ func TestTrafficBudgetAccountsAutoInterfaceSwitchAndFailsClosedIfOldCounterIsLos
 
 	delete(interfaces, "eth1")
 	active = counters{name: "eth2", rx: 500, tx: 900}
-	if err := budget.CheckAndEnforce(); err == nil {
-		t.Fatal("lost previous-interface counters did not fail closed")
+	if err := budget.CheckAndEnforce(); err != nil {
+		t.Fatal(err)
 	}
 	status = budget.GetStatusSnapshot()
-	if !status.Blocked || status.Level != "error" || !IsTrafficBudgetBlocked() || stopCalls != 1 {
-		t.Fatalf("unaccountable interface switch did not stop proxy data plane: status=%+v blocked=%v stops=%d", status, IsTrafficBudgetBlocked(), stopCalls)
+	if status.Blocked || !status.AccountingUncertain || status.UsedBytes != 265 || stopCalls != 0 {
+		t.Fatalf("missing previous interface did not preserve usage and resume accounting: status=%+v stops=%d", status, stopCalls)
 	}
 }
 
@@ -324,11 +415,11 @@ func TestTrafficBudgetAccountsFinalUsageWhenExplicitInterfaceChanges(t *testing.
 	if err := settings.saveSetting("trafficBudgetInterface", "eth2"); err != nil {
 		t.Fatal(err)
 	}
-	if err := budget.CheckAndEnforce(); err == nil {
-		t.Fatal("missing previous-interface counters should fail closed")
+	if err := budget.CheckAndEnforce(); err != nil {
+		t.Fatal(err)
 	}
 	status = budget.GetStatusSnapshot()
-	if status.Level != "error" || !status.Blocked || restoreCalls != 0 {
+	if status.Level != "blocked" || !status.Blocked || !status.AccountingUncertain || restoreCalls != 0 {
 		t.Fatalf("missing previous-interface counters cleared protection: status=%+v restores=%d", status, restoreCalls)
 	}
 }
@@ -574,7 +665,7 @@ func TestTrafficBudgetFailsClosedWhenBillingPeriodMovesBackward(t *testing.T) {
 	}
 }
 
-func TestTrafficBudgetFailsClosedWhenInterfaceCountersDecrease(t *testing.T) {
+func TestTrafficBudgetRecoversWhenInterfaceCountersDecrease(t *testing.T) {
 	if err := database.InitDB(filepath.Join(t.TempDir(), "traffic-budget-counter-decrease.db")); err != nil {
 		t.Fatal(err)
 	}
@@ -631,12 +722,12 @@ func TestTrafficBudgetFailsClosedWhenInterfaceCountersDecrease(t *testing.T) {
 		}
 	}
 
-	if err := GetTrafficBudgetService().CheckAndEnforce(); err == nil {
-		t.Fatal("decreased counters must fail closed instead of undercounting usage")
+	if err := GetTrafficBudgetService().CheckAndEnforce(); err != nil {
+		t.Fatal(err)
 	}
 	status := GetTrafficBudgetService().GetStatusSnapshot()
-	if status.Level != "error" || !status.Blocked || !IsTrafficBudgetBlocked() || stopCalls != 1 || restoreCalls != 0 {
-		t.Fatalf("counter decrease did not keep the proxy stopped: status=%+v stop=%d restore=%d", status, stopCalls, restoreCalls)
+	if status.Blocked || !status.AccountingUncertain || status.UsedBytes != 60 || stopCalls != 0 || restoreCalls != 0 {
+		t.Fatalf("counter decrease did not preserve accumulated usage: status=%+v stop=%d restore=%d", status, stopCalls, restoreCalls)
 	}
 	var storedLastTx, storedUsage string
 	if err := database.GetDB().Raw("SELECT value FROM settings WHERE key = ?", "trafficBudgetLastTx").Scan(&storedLastTx).Error; err != nil {
@@ -645,8 +736,96 @@ func TestTrafficBudgetFailsClosedWhenInterfaceCountersDecrease(t *testing.T) {
 	if err := database.GetDB().Raw("SELECT value FROM settings WHERE key = ?", "trafficBudgetAccumulatedTx").Scan(&storedUsage).Error; err != nil {
 		t.Fatal(err)
 	}
-	if storedLastTx != "200" || storedUsage != "50" {
+	if storedLastTx != "10" || storedUsage != "60" {
 		t.Fatalf("counter rollback rewrote the last known usage baseline: lastTx=%s usage=%s", storedLastTx, storedUsage)
+	}
+}
+
+func TestTrafficBudgetAutoRebasesNewBoot(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		bootID         string
+		ifIndex        string
+		bootAge        int64
+		rx, tx         uint64
+		wantRx, wantTx uint64
+	}{
+		{"reboot after previous sample", "new-boot", "2", 30, 1200, 400, 1220, 450},
+		{"replacement machine already running", "new-boot", "2", 120, 1200, 400, 20, 50},
+		{"new boot smaller counters", "new-boot", "2", 30, 5, 10, 25, 60},
+		{"interface recreated during same boot", "old-boot", "9", 120, 1200, 400, 20, 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := database.InitDB(filepath.Join(t.TempDir(), "boot.db")); err != nil {
+				t.Fatal(err)
+			}
+			settings := &SettingService{}
+			if _, err := settings.GetAllSetting(); err != nil {
+				t.Fatal(err)
+			}
+			loc, err := time.LoadLocation("Asia/Shanghai")
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			period, _ := trafficBudgetPeriod(now, 1, 0, loc)
+			oldSupported, oldReader, oldIdentity := trafficBudgetRuntimeSupported, trafficBudgetCounterReader, trafficBudgetIdentityReader
+			oldStop, oldRestore := trafficBudgetStopDataPlane, trafficBudgetRestoreDataPlane
+			oldBlocked, oldRuntime := trafficBudgetBlocked.Load(), trafficBudgetRuntimeState.Load()
+			trafficBudgetStatusMu.RLock()
+			oldStatus := trafficBudgetLastStatus
+			trafficBudgetStatusMu.RUnlock()
+			trafficBudgetRuntimeSupported = func() bool { return true }
+			rx, tx := tc.rx, tc.tx
+			trafficBudgetCounterReader = func(string) (string, uint64, uint64, error) { return "eth0", rx, tx, nil }
+			trafficBudgetIdentityReader = func(string, time.Time) (string, string, int64) { return tc.bootID, tc.ifIndex, now.Unix() - tc.bootAge }
+			stopCalls, restoreCalls := 0, 0
+			trafficBudgetStopDataPlane = func() error { stopCalls++; return nil }
+			trafficBudgetRestoreDataPlane = func() error { restoreCalls++; return nil }
+			trafficBudgetBlocked.Store(true)
+			trafficBudgetRuntimeState.Store(1)
+			t.Cleanup(func() {
+				trafficBudgetRuntimeSupported, trafficBudgetCounterReader, trafficBudgetIdentityReader = oldSupported, oldReader, oldIdentity
+				trafficBudgetStopDataPlane, trafficBudgetRestoreDataPlane = oldStop, oldRestore
+				trafficBudgetBlocked.Store(oldBlocked)
+				trafficBudgetRuntimeState.Store(oldRuntime)
+				trafficBudgetStatusMu.Lock()
+				trafficBudgetLastStatus = oldStatus
+				trafficBudgetStatusMu.Unlock()
+			})
+			for key, value := range map[string]string{
+				"trafficBudgetEnabled": "true", "trafficBudgetLimitBytes": "100000", "trafficBudgetReserveBytes": "0", "trafficBudgetOffsetBytes": "74",
+				"trafficBudgetAccountingMode": TrafficBudgetModeTX, "trafficBudgetInterface": "eth0", "trafficBudgetCycleDay": "1", "trafficBudgetCycleHour": "0", "trafficBudgetWarningPercent": "80", "trafficBudgetCriticalPercent": "90",
+				"trafficBudgetPeriodStart": strconv.FormatInt(period.Unix(), 10), "trafficBudgetAccumulatedRx": "20", "trafficBudgetAccumulatedTx": "50", "trafficBudgetLastRx": "1000", "trafficBudgetLastTx": "200", "trafficBudgetLastInterface": "eth0",
+				trafficBudgetCycleIdentityKey: trafficBudgetCycleIdentity(trafficBudgetConfig{CycleDay: 1, CycleHour: 0, Location: loc}), trafficBudgetBootIDKey: "old-boot", trafficBudgetIfIndexKey: "2", trafficBudgetSampleTimeKey: strconv.FormatInt(now.Unix()-60, 10),
+			} {
+				if err := settings.saveSetting(key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			budget := GetTrafficBudgetService()
+			if err := budget.CheckAndEnforce(); err != nil {
+				t.Fatal(err)
+			}
+			status := budget.GetStatusSnapshot()
+			if status.Blocked || !status.AccountingUncertain || status.MeteredRxBytes != tc.wantRx || status.MeteredTxBytes != tc.wantTx || status.UsedBytes != 74+tc.wantTx || restoreCalls != 1 || stopCalls != 0 {
+				t.Fatalf("new boot accounting: status=%+v stop=%d restore=%d", status, stopCalls, restoreCalls)
+			}
+			if err := budget.CheckAndEnforce(); err != nil {
+				t.Fatal(err)
+			}
+			if got := budget.GetStatusSnapshot(); got.MeteredTxBytes != tc.wantTx || restoreCalls != 1 {
+				t.Fatalf("repeat double counted: %+v", got)
+			}
+			rx += 3
+			tx += 7
+			if err := budget.CheckAndEnforce(); err != nil {
+				t.Fatal(err)
+			}
+			if got := budget.GetStatusSnapshot(); got.MeteredRxBytes != tc.wantRx+3 || got.MeteredTxBytes != tc.wantTx+7 || !got.AccountingUncertain {
+				t.Fatalf("subsequent counters: %+v", got)
+			}
+		})
 	}
 }
 

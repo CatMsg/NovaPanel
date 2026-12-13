@@ -1,5 +1,8 @@
 # Audited native MASQUE integration source
 
+> Historical alpha.13 record. For the current beta.1 source, pins, and
+> migration contract see [SING_BOX_BETA1_INTEGRATION.md](SING_BOX_BETA1_INTEGRATION.md).
+
 This is the current source-verification contract for the native MASQUE
 integration. It supersedes the historical "no local production source patches"
 and nonempty-test-only verification descriptions in

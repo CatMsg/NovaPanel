@@ -21,21 +21,19 @@ import (
 	"golang.org/x/net/http2"
 )
 
-const http2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-
 func (r *Reader) isHTTP2Preface() (bool, error) {
 	head, err := r.Peek(3)
 	if err != nil {
 		return false, err
 	}
-	if string(head) != http2Preface[:3] {
+	if string(head) != http2.ClientPreface[:3] {
 		return false, nil
 	}
-	preface, err := r.Peek(len(http2Preface))
+	preface, err := r.Peek(len(http2.ClientPreface))
 	if err != nil {
 		return false, err
 	}
-	return string(preface) == http2Preface, nil
+	return string(preface) == http2.ClientPreface, nil
 }
 
 type connectionStater interface {
@@ -54,6 +52,9 @@ func (c *statedConn) ConnectionState() tls.ConnectionState {
 func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, handler Handler, source M.Socksaddr, onClose N.CloseHandlerFunc) {
 	serveConn := reader.cachedConn(conn)
 	stater, isStater := conn.(connectionStater)
+	if isStater && handler != nil {
+		serveConn = newHTTP2ProxyConn(serveConn)
+	}
 	if isStater && serveConn != conn {
 		serveConn = &statedConn{Conn: serveConn, stater: stater}
 	}
@@ -145,8 +146,8 @@ func (h *httpHandler) serveConnect(ctx context.Context, writer http.ResponseWrit
 	writer.WriteHeader(http.StatusOK)
 	writer.(http.Flusher).Flush()
 	conn := v2rayhttp.NewHTTP2Wrapper(&v2rayhttp.ServerHTTPConn{
-		HTTP2Conn: v2rayhttp.NewHTTPConn(request.Body, writer),
-		Flusher:   writer.(http.Flusher),
+		HTTP2Conn:  v2rayhttp.NewHTTPConn(request.Body, writer),
+		Controller: http.NewResponseController(writer),
 	})
 	done := make(chan struct{})
 	h.handler.NewConnectionEx(ctx, conn, source, destination, N.OnceClose(func(it error) {
@@ -157,15 +158,15 @@ func (h *httpHandler) serveConnect(ctx context.Context, writer http.ResponseWrit
 }
 
 func (h *httpHandler) serveForward(ctx context.Context, writer http.ResponseWriter, request *http.Request, source M.Socksaddr) {
-	// golang.org/x/net/http2 builds the request URL from :path only (internal/httpcommon.NewServerRequest);
-	// :scheme survives only as request.TLS, which it sets when :scheme is https and the served conn
-	// exposes ConnectionState, so on a plaintext conn the scheme is unknowable. quic-go/http3 sets URL.Scheme.
-	if request.URL.Scheme == "" {
+	if request.ProtoMajor == 2 {
 		if h.plaintext {
 			h.server.logger.ErrorContext(ctx, "process connection from ", source, ": forward request over cleartext HTTP/2")
 			writer.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		request.URL.Scheme = takeHTTP2Scheme(request.Header)
+	} else if request.URL.Scheme == "" {
+		// quic-go/http3 clears Request.TLS for :scheme=http.
 		if request.TLS != nil {
 			request.URL.Scheme = "https"
 		} else {

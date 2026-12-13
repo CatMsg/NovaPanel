@@ -5,99 +5,67 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
+	"time"
 
-	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/transport/http2client"
+	"github.com/sagernet/sing/common/bufio/deadline"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
-	"github.com/sagernet/sing/common/pipe"
-
-	"golang.org/x/net/http2"
+	N "github.com/sagernet/sing/common/network"
 )
 
-func (c *Client) acquireHTTP2(ctx context.Context) (*http2ClientConn, net.Conn, error) {
-	c.http2Access.Lock()
-	defer c.http2Access.Unlock()
-	c.http2Conns = slices.DeleteFunc(c.http2Conns, func(it *http2ClientConn) bool { return it.isClosed() })
-	for _, clientConn := range c.http2Conns {
-		if clientConn.reserveNewRequest() {
-			return clientConn, nil, nil
-		}
-	}
-	conn, err := c.tlsDialer.DialTLSContext(adapter.ContextForMultiplexSession(ctx), c.server)
+func (c *Client) dialHTTP2(ctx context.Context, dialer tlsDialer) (net.Conn, bool, error) {
+	conn, err := dialer.DialTLSContext(ctx, c.server)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, err
 	}
-	if conn.ConnectionState().NegotiatedProtocol != http2.NextProtoTLS {
+	if conn.ConnectionState().NegotiatedProtocol != "h2" {
 		if !c.disableVersionFallback {
 			c.http2Unsupported.Store(true)
 		}
-		return nil, conn, nil
+		return conn, false, nil
 	}
-	clientConn, err := newHTTP2ClientConn(c.http2Transport, conn)
-	if err != nil {
-		conn.Close()
-		return nil, nil, E.Cause(err, "create HTTP/2 connection")
-	}
-	clientConn.reserveNewRequest()
-	c.http2Conns = append(c.http2Conns, clientConn)
-	return clientConn, nil, nil
+	return conn, true, nil
 }
 
-func (c *Client) connectHTTP2(ctx context.Context, clientConn *http2ClientConn, destination M.Socksaddr) (net.Conn, error) {
+func (c *Client) connectHTTP2(ctx context.Context, session *http2client.Session, destination M.Socksaddr) (net.Conn, error) {
 	request := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: destination.String()},
 		Host:   destination.String(),
 		Header: buildRequestHeader(c.headers, c.authorization, false),
 	}
-	streamConn, err := c.roundTripHTTP2(ctx, clientConn, request, destination)
+	streamConn, err := roundTripHTTP2(ctx, session, request)
 	if err != nil {
 		return nil, err
 	}
-	return newClientTunnelConn(streamConn), nil
+	return newClientTunnelConn(streamConn, destination), nil
 }
 
-func (c *Client) roundTripHTTP2(ctx context.Context, clientConn *http2ClientConn, request *http.Request, destination M.Socksaddr) (*clientStreamConn, error) {
-	pipeReader, pipeWriter := pipe.Pipe()
-	streamCtx, cancel := context.WithCancel(context.Background())
-	request.Body = pipeReader
-	request = request.WithContext(streamCtx)
-	stop := context.AfterFunc(ctx, cancel)
-	response, err := clientConn.roundTrip(request)
-	stopped := stop()
-	if err == nil && !stopped {
-		response.Body.Close()
-		err = ctx.Err()
-	}
+func roundTripHTTP2(ctx context.Context, session *http2client.Session, request *http.Request) (*http2client.StreamConn, error) {
+	streamConn, response, err := session.RoundTrip(ctx, request)
 	if err != nil {
-		cancel()
-		pipeWriter.Close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// golang.org/x/net/http2 has no exported sentinel for a peer that lacks
-		// SETTINGS_ENABLE_CONNECT_PROTOCOL; it returns errExtendedConnectNotSupported
-		// ("net/http: extended connect not supported by peer") from RoundTrip.
-		if strings.Contains(err.Error(), "extended connect not supported") {
+		if isExtendedConnectNotSupported(err) {
 			return nil, E.Cause1(errExtendedConnectUnsupported, err)
 		}
 		return nil, E.Cause(err, "HTTP/2 CONNECT")
 	}
 	if response.StatusCode != http.StatusOK {
-		response.Body.Close()
-		cancel()
-		pipeWriter.Close()
+		streamConn.Close()
 		return nil, statusError(response)
 	}
-	return &clientStreamConn{
-		reader:     response.Body,
-		writer:     pipeWriter,
-		cancel:     cancel,
-		localAddr:  M.Socksaddr{},
-		remoteAddr: destination,
-	}, nil
+	return streamConn, nil
+}
+
+// golang.org/x/net/http2 and net/http/internal/http2 have no exported sentinel for a peer
+// that lacks SETTINGS_ENABLE_CONNECT_PROTOCOL; RoundTrip returns errExtendedConnectNotSupported
+// ("net/http: extended connect not supported by peer").
+func isExtendedConnectNotSupported(err error) bool {
+	return strings.Contains(err.Error(), "extended connect not supported")
 }
 
 func (c *Client) connectAndClose(ctx context.Context, conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
@@ -111,3 +79,31 @@ func (c *Client) connectAndClose(ctx context.Context, conn net.Conn, destination
 	}
 	return result, nil
 }
+
+type clientTunnelConn struct {
+	N.ExtendedConn
+	streamConn *http2client.StreamConn
+	remoteAddr net.Addr
+}
+
+func newClientTunnelConn(streamConn *http2client.StreamConn, remoteAddr net.Addr) *clientTunnelConn {
+	return &clientTunnelConn{ExtendedConn: deadline.NewConn(streamConn), streamConn: streamConn, remoteAddr: remoteAddr}
+}
+
+func (c *clientTunnelConn) RemoteAddr() net.Addr {
+	return c.remoteAddr
+}
+
+func (c *clientTunnelConn) CloseWrite() error {
+	return c.streamConn.CloseWrite()
+}
+
+func (c *clientTunnelConn) SetDeadline(t time.Time) error {
+	return E.Errors(c.SetReadDeadline(t), c.SetWriteDeadline(t))
+}
+
+func (c *clientTunnelConn) Upstream() any {
+	return c.ExtendedConn
+}
+
+var _ N.WriteCloser = (*clientTunnelConn)(nil)

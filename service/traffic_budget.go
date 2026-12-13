@@ -27,6 +27,10 @@ const (
 	TrafficBudgetModeBoth         = "rx_tx"
 	TrafficBudgetModeMax          = "max"
 	trafficBudgetCycleIdentityKey = "trafficBudgetCycleIdentity"
+	trafficBudgetBootIDKey        = "trafficBudgetBootID"
+	trafficBudgetIfIndexKey       = "trafficBudgetIfIndex"
+	trafficBudgetSampleTimeKey    = "trafficBudgetLastSampleUnix"
+	trafficBudgetUncertainKey     = "trafficBudgetAccountingUncertain"
 )
 
 var (
@@ -36,6 +40,7 @@ var (
 	trafficBudgetLastStatus       TrafficBudgetStatus
 	trafficBudgetRuntimeSupported = func() bool { return runtime.GOOS == "linux" }
 	trafficBudgetCounterReader    = readLinuxInterfaceCounters
+	trafficBudgetIdentityReader   = readLinuxTrafficIdentity
 	trafficBudgetStopDataPlane    = stopProxyDataPlaneForTrafficBudget
 	trafficBudgetRestoreDataPlane = restoreProxyDataPlaneAfterTrafficBudget
 	trafficBudgetRuntimeState     atomic.Int32
@@ -65,6 +70,10 @@ type trafficBudgetState struct {
 	LastTx        uint64
 	LastInterface string
 	CycleIdentity string
+	BootID        string
+	IfIndex       string
+	SampleUnix    int64
+	Uncertain     bool
 }
 
 type TrafficBudgetStatus struct {
@@ -90,6 +99,7 @@ type TrafficBudgetStatus struct {
 	PeriodEnd              string  `json:"periodEnd,omitempty"`
 	SampledAt              string  `json:"sampledAt,omitempty"`
 	Error                  string  `json:"error,omitempty"`
+	AccountingUncertain    bool    `json:"accountingUncertain"`
 }
 
 func GetTrafficBudgetService() *TrafficBudgetService { return &TrafficBudgetService{} }
@@ -142,9 +152,9 @@ func (s *TrafficBudgetService) checkAndEnforce() error {
 		return nil
 	}
 	trafficBudgetMu.Lock()
+	defer trafficBudgetMu.Unlock()
 	cfg, err := s.loadTrafficBudgetConfig(database.GetDB())
 	if err != nil {
-		trafficBudgetMu.Unlock()
 		if trafficBudgetRuntimeSupported() {
 			status := TrafficBudgetStatus{Enabled: true, Supported: true, Level: "error", SampledAt: time.Now().Format(time.RFC3339)}
 			return s.failTrafficBudgetClosed(status, err)
@@ -156,20 +166,17 @@ func (s *TrafficBudgetService) checkAndEnforce() error {
 	if !cfg.Enabled {
 		status.Level = "disabled"
 		status.Supported = trafficBudgetRuntimeSupported()
-		trafficBudgetMu.Unlock()
 		return s.finishTrafficBudgetStatus(status, false)
 	}
 	if !trafficBudgetRuntimeSupported() {
 		status.Level = "unsupported"
 		status.Supported = false
 		status.Error = "服务器总流量保护仅在 Linux 上执行；配置会保留"
-		trafficBudgetMu.Unlock()
 		return s.finishTrafficBudgetStatus(status, false)
 	}
 
 	iface, rx, tx, err := trafficBudgetCounterReader(cfg.Interface)
 	if err != nil {
-		trafficBudgetMu.Unlock()
 		return s.failTrafficBudgetClosed(status, err)
 	}
 	status.Supported = true
@@ -178,7 +185,6 @@ func (s *TrafficBudgetService) checkAndEnforce() error {
 	status.PeriodStart, status.PeriodEnd = periodStart.Format(time.RFC3339), periodEnd.Format(time.RFC3339)
 	state, err := s.loadTrafficBudgetState(database.GetDB())
 	if err != nil {
-		trafficBudgetMu.Unlock()
 		return s.failTrafficBudgetClosed(status, err)
 	}
 
@@ -186,7 +192,6 @@ func (s *TrafficBudgetService) checkAndEnforce() error {
 	cycleIdentity := trafficBudgetCycleIdentity(cfg)
 	resetCounters := false
 	if state.CycleIdentity == cycleIdentity && state.PeriodStart > periodStart.Unix() {
-		trafficBudgetMu.Unlock()
 		return s.failTrafficBudgetClosed(status, fmt.Errorf(
 			"billing period moved backwards from %d to %d; check the server clock",
 			state.PeriodStart, periodStart.Unix(),
@@ -209,38 +214,52 @@ func (s *TrafficBudgetService) checkAndEnforce() error {
 	} else {
 		state.CycleIdentity = cycleIdentity
 	}
-	if !resetCounters && state.LastInterface != iface {
+	bootID, ifIndex, bootUnix := trafficBudgetIdentityReader(iface, now)
+	bootChanged := !resetCounters && state.BootID != "" && bootID != "" && state.BootID != bootID
+	interfaceRecreated := !resetCounters && !bootChanged && state.LastInterface == iface && state.IfIndex != "" && ifIndex != "" && state.IfIndex != ifIndex
+	if bootChanged {
+		// Count the new boot's counters only when it began after the last saved
+		// sample. A migrated machine may have been running for days already.
+		if state.SampleUnix > 0 && bootUnix >= state.SampleUnix && bootUnix >= periodStart.Unix() {
+			state.AccumulatedRx = saturatingAdd(state.AccumulatedRx, rx)
+			state.AccumulatedTx = saturatingAdd(state.AccumulatedTx, tx)
+		}
+		state.Uncertain = true
+		state.LastRx, state.LastTx, state.LastInterface = rx, tx, iface
+	} else if interfaceRecreated {
+		// An interface can have existed and carried traffic before selection;
+		// starting at its current counters avoids silently double-counting.
+		state.Uncertain = true
+		state.LastRx, state.LastTx, state.LastInterface = rx, tx, iface
+	} else if !resetCounters && state.LastInterface != iface {
+		// The new interface may have carried billable traffic before this sample.
+		state.Uncertain = true
 		if state.LastInterface != "" {
 			previousInterface, previousRx, previousTx, previousErr := trafficBudgetCounterReader(state.LastInterface)
 			if previousErr != nil || previousInterface != state.LastInterface {
-				trafficBudgetMu.Unlock()
-				cause := fmt.Errorf("network interface changed from %q to %q; previous interface counters are unavailable", state.LastInterface, iface)
-				if previousErr != nil {
-					cause = errors.Join(cause, previousErr)
-				}
-				return s.failTrafficBudgetClosed(status, cause)
-			}
-			if err := addTrafficBudgetCounterDeltas(&state, previousRx, previousTx); err != nil {
-				trafficBudgetMu.Unlock()
-				return s.failTrafficBudgetClosed(status, fmt.Errorf("cannot reconcile previous interface %q counters: %w", state.LastInterface, err))
+				state.Uncertain = true
+			} else {
+				accountTrafficBudgetCounters(&state, previousRx, previousTx)
 			}
 		}
 		state.LastRx, state.LastTx, state.LastInterface = rx, tx, iface
 	} else if !resetCounters {
-		if err := addTrafficBudgetCounterDeltas(&state, rx, tx); err != nil {
-			trafficBudgetMu.Unlock()
-			return s.failTrafficBudgetClosed(status, fmt.Errorf("cannot reconcile interface %q counters: %w", iface, err))
-		}
+		accountTrafficBudgetCounters(&state, rx, tx)
 		state.LastRx, state.LastTx = rx, tx
 	}
+	if bootID != "" {
+		state.BootID = bootID
+	}
+	state.IfIndex = ifIndex
+	state.SampleUnix = now.Unix()
 	if err := s.persistTrafficBudgetState(state, offset, offset != cfg.OffsetBytes); err != nil {
-		trafficBudgetMu.Unlock()
 		return s.failTrafficBudgetClosed(status, err)
 	}
 
 	status.OffsetBytes = offset
 	status.MeteredRxBytes = state.AccumulatedRx
 	status.MeteredTxBytes = state.AccumulatedTx
+	status.AccountingUncertain = state.Uncertain
 	metered := trafficBudgetUsage(cfg.AccountingMode, state.AccumulatedRx, state.AccumulatedTx)
 	status.UsedBytes = saturatingAdd(offset, metered)
 	status.ProviderRemainingBytes = saturatingSub(cfg.LimitBytes, status.UsedBytes)
@@ -260,7 +279,6 @@ func (s *TrafficBudgetService) checkAndEnforce() error {
 		status.Level = "normal"
 	}
 	status.SampledAt = now.Format(time.RFC3339)
-	trafficBudgetMu.Unlock()
 	if err := s.recordTrafficBudgetSample(status, periodStart, now); err != nil {
 		logger.Warning("persist VPS traffic budget history failed: ", err)
 	}
@@ -290,7 +308,11 @@ func (s *TrafficBudgetService) finishTrafficBudgetStatus(status TrafficBudgetSta
 		if applied == 1 {
 			return nil
 		}
-		logger.Warning("VPS traffic budget reached; stopping proxy data plane")
+		if status.Level == "error" {
+			logger.Warning("VPS traffic metering failed; stopping proxy data plane: ", status.Error)
+		} else {
+			logger.Warning("VPS traffic budget reached; stopping proxy data plane")
+		}
 		if err := trafficBudgetStopDataPlane(); err != nil {
 			trafficBudgetRuntimeState.Store(-1)
 			return err
@@ -460,11 +482,46 @@ func (s *TrafficBudgetService) loadTrafficBudgetState(db *gorm.DB) (trafficBudge
 	if err != nil {
 		return trafficBudgetState{}, err
 	}
-	var cycleIdentity string
-	if err := db.Raw("SELECT value FROM settings WHERE key = ?", trafficBudgetCycleIdentityKey).Scan(&cycleIdentity).Error; err != nil {
+	optional := func(key string) (string, error) {
+		var value string
+		err := db.Raw("SELECT value FROM settings WHERE key = ?", key).Scan(&value).Error
+		return value, err
+	}
+	cycleIdentity, err := optional(trafficBudgetCycleIdentityKey)
+	if err != nil {
 		return trafficBudgetState{}, err
 	}
-	return trafficBudgetState{PeriodStart: period, AccumulatedRx: rx, AccumulatedTx: tx, LastRx: lastRx, LastTx: lastTx, LastInterface: iface, CycleIdentity: cycleIdentity}, nil
+	bootID, err := optional(trafficBudgetBootIDKey)
+	if err != nil {
+		return trafficBudgetState{}, err
+	}
+	ifIndex, err := optional(trafficBudgetIfIndexKey)
+	if err != nil {
+		return trafficBudgetState{}, err
+	}
+	sampleRaw, err := optional(trafficBudgetSampleTimeKey)
+	if err != nil {
+		return trafficBudgetState{}, err
+	}
+	var sampleUnix int64
+	if sampleRaw != "" {
+		sampleUnix, err = strconv.ParseInt(sampleRaw, 10, 64)
+		if err != nil {
+			return trafficBudgetState{}, fmt.Errorf("invalid last traffic sample: %w", err)
+		}
+	}
+	uncertainRaw, err := optional(trafficBudgetUncertainKey)
+	if err != nil {
+		return trafficBudgetState{}, err
+	}
+	var uncertain bool
+	if uncertainRaw != "" {
+		uncertain, err = strconv.ParseBool(uncertainRaw)
+		if err != nil {
+			return trafficBudgetState{}, fmt.Errorf("invalid traffic uncertainty: %w", err)
+		}
+	}
+	return trafficBudgetState{PeriodStart: period, AccumulatedRx: rx, AccumulatedTx: tx, LastRx: lastRx, LastTx: lastTx, LastInterface: iface, CycleIdentity: cycleIdentity, BootID: bootID, IfIndex: ifIndex, SampleUnix: sampleUnix, Uncertain: uncertain}, nil
 }
 
 func (s *TrafficBudgetService) persistTrafficBudgetState(state trafficBudgetState, offset uint64, persistOffset bool) error {
@@ -477,6 +534,10 @@ func (s *TrafficBudgetService) persistTrafficBudgetState(state trafficBudgetStat
 			"trafficBudgetLastTx":         strconv.FormatUint(state.LastTx, 10),
 			"trafficBudgetLastInterface":  state.LastInterface,
 			trafficBudgetCycleIdentityKey: state.CycleIdentity,
+			trafficBudgetBootIDKey:        state.BootID,
+			trafficBudgetIfIndexKey:       state.IfIndex,
+			trafficBudgetSampleTimeKey:    strconv.FormatInt(state.SampleUnix, 10),
+			trafficBudgetUncertainKey:     strconv.FormatBool(state.Uncertain),
 		}
 		if persistOffset {
 			values["trafficBudgetOffsetBytes"] = strconv.FormatUint(offset, 10)
@@ -532,6 +593,27 @@ func trafficBudgetUsage(mode string, rx, tx uint64) uint64 {
 	}
 }
 
+// Identity is advisory: missing procfs/sysfs data must not stop accounting.
+func readLinuxTrafficIdentity(iface string, now time.Time) (bootID, ifIndex string, bootUnix int64) {
+	if data, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
+		bootID = strings.TrimSpace(string(data))
+	}
+	if !strings.ContainsAny(iface, "/\\") && iface != "" && iface != "." && iface != ".." {
+		if data, err := os.ReadFile(filepath.Join("/sys/class/net", iface, "ifindex")); err == nil {
+			ifIndex = strings.TrimSpace(string(data))
+		}
+	}
+	if data, err := os.ReadFile("/proc/uptime"); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) > 0 {
+			if seconds, err := strconv.ParseFloat(fields[0], 64); err == nil && seconds >= 0 && seconds < float64(now.Unix()) {
+				bootUnix = now.Unix() - int64(seconds)
+			}
+		}
+	}
+	return
+}
+
 func counterDelta(previous, current uint64) (uint64, error) {
 	if current < previous {
 		return 0, fmt.Errorf("byte counter decreased from %d to %d", previous, current)
@@ -539,18 +621,19 @@ func counterDelta(previous, current uint64) (uint64, error) {
 	return current - previous, nil
 }
 
-func addTrafficBudgetCounterDeltas(state *trafficBudgetState, rx, tx uint64) error {
-	rxDelta, err := counterDelta(state.LastRx, rx)
-	if err != nil {
-		return err
+func accountTrafficBudgetCounters(state *trafficBudgetState, rx, tx uint64) {
+	rxDelta, rxErr := counterDelta(state.LastRx, rx)
+	txDelta, txErr := counterDelta(state.LastTx, tx)
+	if rxErr != nil {
+		rxDelta = rx
+		state.Uncertain = true
 	}
-	txDelta, err := counterDelta(state.LastTx, tx)
-	if err != nil {
-		return err
+	if txErr != nil {
+		txDelta = tx
+		state.Uncertain = true
 	}
 	state.AccumulatedRx = saturatingAdd(state.AccumulatedRx, rxDelta)
 	state.AccumulatedTx = saturatingAdd(state.AccumulatedTx, txDelta)
-	return nil
 }
 func saturatingAdd(a, b uint64) uint64 {
 	if math.MaxUint64-a < b {

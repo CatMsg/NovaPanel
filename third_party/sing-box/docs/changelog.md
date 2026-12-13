@@ -2,6 +2,93 @@
 icon: material/alert-decagram
 ---
 
+#### 1.15.0-beta.1
+
+* Add IKEv2 client and server support **1**
+* Improve MASQUE client interoperability **2**
+* Fixes and improvements
+
+**1**:
+
+The new [IKEv2 Client](/configuration/endpoint/ikev2-client/) and
+[IKEv2 Server](/configuration/endpoint/ikev2-server/) endpoints provide IKEv2/IPsec VPN support.
+The new [IKEv2 DNS server](/configuration/dns/server/ikev2/) uses DNS settings provided by the VPN server.
+
+**2**:
+
+The [MASQUE Client](/configuration/endpoint/masque-client/) now supports static tunnel addresses
+and new protocol options for compatibility with more servers.
+
+#### 1.15.0-alpha.18
+
+* Add reauthentication support for Tailscale endpoint **1**
+* Fixes and improvements
+
+**1**:
+
+You can now reauthenticate a [Tailscale](/configuration/endpoint/tailscale/) endpoint without logging out
+through the graphical clients, the Dashboard, or `sing-box api tailscale reauthenticate`.
+
+#### 1.14.9
+
+* iOS/tvOS: Reject `tun.loopback_address` in App Store builds
+* Fixes and improvements
+
+#### 1.15.0-alpha.17
+
+* Update tailscale to v1.106.3
+* Fixes and improvements
+
+#### 1.14.8
+
+* Fixes and improvements
+
+#### 1.15.0-alpha.16
+
+* Fixes and improvements
+
+#### 1.14.7
+
+* Fixes and improvements
+
+#### 1.15.0-alpha.15
+
+* Fixes and improvements
+
+#### 1.14.6
+
+* Fixes and improvements
+
+#### 1.15.0-alpha.14
+
+* Drop support for go1.25 **1**
+* Fix Linux desktop client package conflicting with the CLI package **2**
+* Update quic-go to v0.66.0
+* Update tailscale to v1.106.1
+* Fixes and improvements
+
+**1**:
+
+Due to maintenance difficulties, sing-box 1.15.0 requires at least Go 1.26.11 to compile.
+
+**2**:
+
+The Linux [desktop client](/clients/desktop/) (`SFL`) package has been renamed from `sing-box` to `sfl` and no longer
+installs `/usr/bin/sing-box`. Existing SFL users must remove the old `sing-box` package once before installing the new
+package (daemon data in `/var/lib/sing-box-daemon` is preserved).
+
+#### 1.14.5
+
+* Update NaiveProxy to 154.0.8037.49-2
+* Fix Linux desktop client package conflicting with the CLI package **1**
+* Fixes and improvements
+
+**1**:
+
+The Linux [desktop client](/clients/desktop/) (`SFL`) package has been renamed from `sing-box` to `sfl` and no longer
+installs `/usr/bin/sing-box`. Existing SFL users must remove the old `sing-box` package once before installing the new
+package (daemon data in `/var/lib/sing-box-daemon` is preserved).
+
 #### 1.15.0-alpha.13
 
 * Fixes and improvements

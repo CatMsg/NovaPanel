@@ -203,9 +203,9 @@ func validateConfigReferences(rawConfig []byte) error {
 		collectDomainResolverReferences(config[key], key, &refs)
 	}
 	dns, _ := config["dns"].(map[string]interface{})
-	// Start inserts "local" only with no transports and no explicit final.
-	// DNS rules and route.default_domain_resolver use it after initialization;
-	// per-dialer resolvers are resolved eagerly during construction.
+	// The core inserts "local" only with no transports and no explicit final.
+	// DNS rules can use that fallback; an explicit default_domain_resolver is
+	// materialized by migrateImplicitLocalResolver before core construction.
 	implicitLocalFallback := len(dnsTags) == 0 && stringValue(dns["final"]) == ""
 	if experimental, ok := config["experimental"].(map[string]interface{}); ok {
 		if clashAPI, ok := experimental["clash_api"].(map[string]interface{}); ok {

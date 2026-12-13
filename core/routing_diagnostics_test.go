@@ -27,7 +27,8 @@ func TestDNSRuleSetNeedsContext(t *testing.T) {
 		want     bool
 	}{
 		{adapter.RuleSetMetadata{ContainsNonIPCIDRRule: true}, false},
-		{adapter.RuleSetMetadata{ContainsProcessRule: true}, true},
+		{adapter.RuleSetMetadata{ContainsProcessOwnerRule: true}, true},
+		{adapter.RuleSetMetadata{ContainsProcessPathRule: true}, true},
 		{adapter.RuleSetMetadata{ContainsWIFIRule: true}, true},
 		{adapter.RuleSetMetadata{ContainsIPCIDRRule: true}, true},
 		{adapter.RuleSetMetadata{ContainsDiagnosticContextRule: true}, true},

@@ -19,7 +19,6 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
@@ -44,13 +43,12 @@ type RemoteRuleSet struct {
 	options        option.RuleSet
 	updateInterval time.Duration
 	httpClient     *http.Client
-	access         sync.RWMutex
-	rules          []adapter.HeadlessRule
-	metadata       adapter.RuleSetMetadata
+	content        atomic.Pointer[ruleSetContent]
 	lastUpdated    time.Time
 	lastEtag       string
 	cacheFile      adapter.CacheFile
 	pauseManager   pause.Manager
+	access         sync.Mutex
 	callbacks      list.List[adapter.RuleSetUpdateCallback]
 	refs           atomic.Int32
 }
@@ -69,7 +67,7 @@ func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag stri
 		initialPath, _ = filepath.Abs(initialPath)
 	}
 	url := strings.ReplaceAll(options.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag)
-	return &RemoteRuleSet{
+	ruleSet := &RemoteRuleSet{
 		ctx:            ctx,
 		cancel:         cancel,
 		outbound:       service.FromContext[adapter.OutboundManager](ctx),
@@ -81,7 +79,9 @@ func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag stri
 		options:        options,
 		updateInterval: updateInterval,
 		pauseManager:   service.FromContext[pause.Manager](ctx),
-	}, nil
+	}
+	ruleSet.content.Store(&ruleSetContent{})
+	return ruleSet, nil
 }
 
 func (s *RemoteRuleSet) Name() string {
@@ -89,13 +89,7 @@ func (s *RemoteRuleSet) Name() string {
 }
 
 func (s *RemoteRuleSet) String() string {
-	return strings.Join(F.MapToString(s.rulesSnapshot()), " ")
-}
-
-func (s *RemoteRuleSet) rulesSnapshot() []adapter.HeadlessRule {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return s.rules
+	return s.content.Load().String()
 }
 
 func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
@@ -145,15 +139,11 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 }
 
 func (s *RemoteRuleSet) Metadata() adapter.RuleSetMetadata {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return s.metadata
+	return s.content.Load().metadata
 }
 
 func (s *RemoteRuleSet) ExtractIPSet() []*netipx.IPSet {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return common.FlatMap(s.rules, extractIPSetFromRule)
+	return common.FlatMap(s.content.Load().rules, extractIPSetFromRule)
 }
 
 func (s *RemoteRuleSet) IncRef() {
@@ -169,8 +159,8 @@ func (s *RemoteRuleSet) DecRef() {
 func (s *RemoteRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
 		s.access.Lock()
-		s.rules = nil
-		s.metadata.Revision++
+		revision := s.content.Load().metadata.Revision + 1
+		s.content.Store(&ruleSetContent{metadata: adapter.RuleSetMetadata{Revision: revision}})
 		s.access.Unlock()
 	}
 }
@@ -206,7 +196,11 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 	default:
 		return E.New("unknown rule-set format: ", s.options.Format)
 	}
-	plainRuleSet, err := mmapRuleSet(s.ctx, s.logger, s.tag, ruleSet).Upgrade()
+	ruleSet, err = mmapRuleSet(s.ctx, s.logger, s.tag, ruleSet)
+	if err != nil {
+		return err
+	}
+	plainRuleSet, err := ruleSet.Upgrade()
 	if err != nil {
 		return err
 	}
@@ -223,9 +217,8 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 		return err
 	}
 	s.access.Lock()
-	metadata.Revision = s.metadata.Revision + 1
-	s.metadata = metadata
-	s.rules = rules
+	metadata.Revision = s.content.Load().metadata.Revision + 1
+	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
 	for _, callback := range callbacks {
@@ -238,11 +231,8 @@ func (s *RemoteRuleSet) updateOnce() {
 	err := s.fetch(s.ctx, false)
 	if err != nil {
 		s.logger.Error("fetch rule-set ", s.tag, ": ", err)
-	} else if s.refs.Load() == 0 {
-		s.access.Lock()
-		s.rules = nil
-		s.metadata.Revision++
-		s.access.Unlock()
+	} else {
+		s.Cleanup()
 	}
 }
 
@@ -337,18 +327,18 @@ func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {
 }
 
 func (s *RemoteRuleSet) Close() error {
-	s.cancel()
 	s.access.Lock()
-	s.rules = nil
-	s.metadata.Revision++
+	revision := s.content.Load().metadata.Revision + 1
+	s.content.Store(&ruleSetContent{metadata: adapter.RuleSetMetadata{Revision: revision}})
 	s.access.Unlock()
+	s.cancel()
 	return nil
 }
 
 func (s *RemoteRuleSet) Match(metadata *adapter.InboundContext) bool {
-	return matchAnyHeadlessRule(s.rulesSnapshot(), metadata)
+	return s.content.Load().Match(metadata)
 }
 
-func (s *RemoteRuleSet) mergeableRule() *DefaultHeadlessRule {
-	return mergeableRuleIn(s.rulesSnapshot())
+func (s *RemoteRuleSet) loadContent() *ruleSetContent {
+	return s.content.Load()
 }

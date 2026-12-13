@@ -9,6 +9,38 @@ import (
 	"github.com/CatMsg/NovaPanel/core"
 )
 
+func TestMigrateImplicitLocalResolver(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw  string
+		wantServer bool
+	}{
+		{"string resolver", `{"route":{"default_domain_resolver":"local"}}`, true},
+		{"object resolver", `{"dns":{"servers":[]},"route":{"default_domain_resolver":{"server":"local"}}}`, true},
+		{"no resolver", `{}`, false},
+		{"other resolver", `{"route":{"default_domain_resolver":"other"}}`, false},
+		{"explicit server", `{"dns":{"servers":[{"type":"local","tag":"other"}]},"route":{"default_domain_resolver":"local"}}`, false},
+		{"explicit final", `{"dns":{"final":"other"},"route":{"default_domain_resolver":"local"}}`, false},
+		{"invalid server value", `{"dns":{"servers":"invalid"},"route":{"default_domain_resolver":"local"}}`, false},
+		{"invalid dns value", `{"dns":"invalid","route":{"default_domain_resolver":"local"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var config map[string]interface{}
+			if err := json.Unmarshal([]byte(tc.raw), &config); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := json.Marshal(config)
+			migrateImplicitLocalResolver(config)
+			after, _ := json.Marshal(config)
+			if !tc.wantServer && string(before) != string(after) {
+				t.Fatalf("unexpected configuration change: %s", after)
+			}
+			if tc.wantServer && !strings.Contains(string(after), `"tag":"local"`) {
+				t.Fatalf("missing local resolver: %s", after)
+			}
+		})
+	}
+}
+
 func TestValidateSingBoxConfigMigratesLosslessSingBox116Fields(t *testing.T) {
 	raw := []byte(`{
 		"dns":{"independent_cache":true,"strategy":"ipv4_only","rules":[{"rule_set_ip_cidr_accept_empty":false}]},

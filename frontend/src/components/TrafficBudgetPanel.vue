@@ -24,9 +24,11 @@
         <span v-if="status.periodEnd">{{ $t('ui.trafficBudget.nextReset', { time: formatTime(status.periodEnd) }) }}</span>
       </div>
       <v-alert v-if="status.blocked" type="error" variant="tonal" density="compact" class="mt-4">
-        {{ $t('ui.trafficBudget.blocked') }}
+        {{ status.level === 'error' ? $t('ui.trafficBudget.blockedMetering') : $t('ui.trafficBudget.blocked') }}
+        <div v-if="status.level === 'error' && status.error">{{ status.error }}</div>
       </v-alert>
       <v-alert v-else-if="status.error" type="warning" variant="tonal" density="compact" class="mt-4">{{ status.error }}</v-alert>
+      <v-alert v-if="status.accountingUncertain" type="warning" variant="tonal" density="compact" class="mt-4">{{ $t('ui.trafficBudget.accountingUncertain') }}</v-alert>
     </div>
 
     <v-divider class="my-5" />
@@ -61,7 +63,7 @@ const { t } = useI18n()
 const GB = 1_000_000_000
 
 type BudgetStatus = {
-  enabled: boolean; supported: boolean; interface: string; level: string; blocked: boolean; error?: string
+  enabled: boolean; supported: boolean; interface: string; level: string; blocked: boolean; error?: string; accountingUncertain?: boolean
   usedBytes: number; poolRemainingBytes: number; providerRemainingBytes: number; clientPoolBytes: number
   meteredRxBytes: number; meteredTxBytes: number; usedPercent: number; periodEnd?: string
 }
@@ -85,7 +87,7 @@ const accountingModes = computed(() => [
   { title: t('ui.trafficBudget.mode.max'), value: 'max' },
 ])
 const statusColor = computed(() => status.value.blocked || status.value.level === 'critical' || status.value.level === 'error' ? 'error' : status.value.level === 'warning' ? 'warning' : status.value.enabled ? 'success' : 'default')
-const statusLabel = computed(() => status.value.blocked ? t('ui.trafficBudget.statusBlocked') : status.value.level === 'critical' ? t('ui.trafficBudget.statusCritical') : status.value.level === 'warning' ? t('ui.trafficBudget.statusWarning') : status.value.level === 'error' ? t('ui.trafficBudget.statusError') : status.value.enabled ? (status.value.supported ? t('ui.trafficBudget.statusNormal') : t('ui.trafficBudget.statusUnsupported')) : t('ui.trafficBudget.statusDisabled'))
+const statusLabel = computed(() => status.value.level === 'error' ? t('ui.trafficBudget.statusError') : status.value.blocked ? t('ui.trafficBudget.statusBlocked') : status.value.level === 'critical' ? t('ui.trafficBudget.statusCritical') : status.value.level === 'warning' ? t('ui.trafficBudget.statusWarning') : status.value.enabled ? (status.value.supported ? t('ui.trafficBudget.statusNormal') : t('ui.trafficBudget.statusUnsupported')) : t('ui.trafficBudget.statusDisabled'))
 const formatGB = (value = 0) => (Number(value || 0) / GB).toFixed(value >= 100 * GB ? 1 : 2)
 const formatTime = (value: string) => {
   const date = new Date(value)
