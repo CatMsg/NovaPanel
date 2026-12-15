@@ -30,6 +30,7 @@ func TestLoginActionGateExemptsOnlyExactActions(t *testing.T) {
 		{http.MethodGet, "/api/otherlogout", http.StatusUnauthorized},
 		{http.MethodGet, "/api/load", http.StatusUnauthorized},
 		{http.MethodGet, "/api/getdb", http.StatusUnauthorized},
+		{http.MethodGet, "/api/aggregate-source-status", http.StatusUnauthorized},
 		{http.MethodPost, "/api/importdb", http.StatusUnauthorized},
 		{http.MethodPost, "/api/validateBackup", http.StatusUnauthorized},
 	} {

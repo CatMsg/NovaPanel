@@ -13,10 +13,13 @@ export default defineConfig({
     trace: 'retain-on-failure',
   },
   webServer: {
-    command: 'npm run dev -- --host 127.0.0.1 --port 4173',
+    // Exercise the production bundle so on-demand dev dependency optimization
+    // cannot reload a page while an interaction is in progress. The dedicated
+    // output directory avoids overwriting the developer's existing dist.
+    command: 'npm run build:assets -- --outDir node_modules/.cache/novapanel-e2e-dist --base /app/ --emptyOutDir && npm run preview -- --outDir node_modules/.cache/novapanel-e2e-dist --base /app/ --host 127.0.0.1 --port 4173 --strictPort',
     url: 'http://127.0.0.1:4173/app/',
-    reuseExistingServer: !process.env.CI,
-    timeout: 60_000,
+    reuseExistingServer: false,
+    timeout: 120_000,
   },
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },

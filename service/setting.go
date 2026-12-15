@@ -1,6 +1,7 @@
 package service
 
 import (
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -576,6 +577,17 @@ func parseSettingSources(rawSources string) []string {
 		sources = append(sources, source)
 	}
 	return sources
+}
+
+// AggregateSourceFingerprint identifies the ordered, normalized source list
+// without exposing source URLs or their credentials.
+func AggregateSourceFingerprint(sources []string) string {
+	sum := sha256.Sum256([]byte(strings.Join(sources, "\n")))
+	return fmt.Sprintf("%x", sum[:])
+}
+
+func AggregateSourceFingerprintFromSetting(raw string) string {
+	return AggregateSourceFingerprint(parseSettingSources(raw))
 }
 
 func (s *SettingService) GetFinalSubURI(host string) (string, error) {

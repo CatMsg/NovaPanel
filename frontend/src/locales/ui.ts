@@ -1,4 +1,5 @@
 const en = {
+  aggregateStatus: { skipped: 'The latest request skipped upstream sources {sources}.', noneSkipped: 'The latest request skipped no upstream sources.', observed: 'Last request: {time} ({format})', numbering: 'Numbers follow nonempty, non-comment source lines. Clients may remove missing nodes when updating.', unavailable: 'No recent request status is available for the current source configuration.', refresh: 'Refresh source status' },
   nav: {
     overview: 'Overview', proxy: 'Proxy', network: 'Network', system: 'System', search: 'Filter navigation',
     noResults: 'No matching pages', commandTitle: 'Go to', commandHint: 'Search pages and open with Enter',
@@ -160,7 +161,7 @@ const en = {
     clientPool: 'User pool {value} GB', nextReset: 'Next reset {time}',
     blocked: 'Hard protection is active: proxy data planes are stopped. Increase the plan, reduce the reserve, or wait for the next cycle to restore automatically.',
     blockedMetering: 'Proxy traffic is paused because traffic accounting failed, not necessarily because the quota was reached. The panel will retry automatically.',
-    accountingUncertain: 'Traffic accounting recovered automatically after a counter or interface change. The total may differ from the provider bill.',
+    accountingUncertain: 'Traffic around a billing reset or counter change may not be fully accounted for. Compare the total with your provider bill.',
     enable: 'Enable VPS traffic protection', providerLimit: 'Provider plan traffic', reserve: 'Safety reserve',
     offset: 'Usage before protection was enabled', offsetHint: 'On first use, enter the usage already shown by your provider. It resets automatically at the next billing cycle.',
     accountingMode: 'Provider accounting mode', publicInterface: 'Public interface', publicInterfaceHint: 'Auto detects IPv4 and IPv6 default routes. If they use different interfaces, auto stops metering; choose the interface that matches your provider billing.',
@@ -175,6 +176,7 @@ const en = {
 }
 
 const zhHans = {
+  aggregateStatus: { skipped: '最近一次请求跳过了上游来源 {sources}。', noneSkipped: '最近一次请求没有跳过上游来源。', observed: '最近请求：{time}（{format}）', numbering: '序号按非空且非注释的来源行计算；客户端更新时可能移除缺失节点。', unavailable: '当前来源配置暂无最近请求状态。', refresh: '刷新来源状态' },
   nav: {
     overview: '总览', proxy: '代理配置', network: '网络与规则', system: '系统设置', search: '筛选菜单',
     noResults: '没有匹配的页面', commandTitle: '快速跳转', commandHint: '搜索页面，按 Enter 打开',
@@ -327,7 +329,7 @@ const zhHans = {
     clientPool: '用户池 {value} GB', nextReset: '下次重置 {time}',
     blocked: '已触发硬保护：代理数据面已停止。提高套餐、减少预留或等待新周期后会自动恢复。',
     blockedMetering: '因流量计量失败已暂停代理，不一定是额度耗尽；面板会自动重试。',
-    accountingUncertain: '网卡或计数器变化后已自动恢复计量，统计值可能与服务商账单存在差异。',
+    accountingUncertain: '计费周期切换或网卡计数器变化时可能存在未计流量，请对照服务商账单。',
     enable: '启用 VPS 总流量保护', providerLimit: '服务商套餐总流量', reserve: '安全预留',
     offset: '本周期开启前已用', offsetHint: '首次启用时可填服务商后台当前已用量；新周期自动清零。',
     accountingMode: '服务商计费方式', publicInterface: '公网网卡', publicInterfaceHint: 'auto 会同时检查 IPv4/IPv6 默认路由；若出口网卡不同会停止计量，请按服务商计费口径手动选择网卡。',
@@ -343,6 +345,7 @@ const zhHans = {
 
 const zhHant = {
   ...zhHans,
+  aggregateStatus: { skipped: '最近一次請求跳過了上游來源 {sources}。', noneSkipped: '最近一次請求沒有跳過上游來源。', observed: '最近請求：{time}（{format}）', numbering: '序號依非空且非註解的來源行計算；用戶端更新時可能移除缺失節點。', unavailable: '目前來源設定沒有最近請求狀態。', refresh: '重新整理來源狀態' },
   common: { ...zhHans.common, online: '在線', offline: '離線', refresh: '重新整理', close: '關閉', update: '更新' },
   fleet: {
     ...zhHans.fleet, title: '伺服器集合', badge: '伺服器集合', manage: '管理伺服器', total: '伺服器總數',
@@ -388,6 +391,7 @@ const zhHant = {
 
 const ru = {
   ...en,
+  aggregateStatus: { skipped: 'Последний запрос пропустил источники {sources}.', noneSkipped: 'Последний запрос не пропустил источники.', observed: 'Последний запрос: {time} ({format})', numbering: 'Нумеруются непустые строки без комментариев. При обновлении клиент может удалить отсутствующие узлы.', unavailable: 'Для текущих источников нет недавнего результата.', refresh: 'Обновить состояние источников' },
   share: {
     ...en.share, title: 'Поделиться пользователем', active: 'Активен', paused: 'Приостановлен', pause: 'Приостановить доступ', resume: 'Возобновить доступ',
     revoke: 'Отозвать старые данные', revokeConfirm: 'Заменить все данные доступа? Ранее импортированные узлы перестанут работать.',
@@ -486,6 +490,7 @@ const ru = {
 
 const vi = {
   ...en,
+  aggregateStatus: { skipped: 'Yêu cầu gần nhất đã bỏ qua nguồn {sources}.', noneSkipped: 'Yêu cầu gần nhất không bỏ qua nguồn nào.', observed: 'Yêu cầu gần nhất: {time} ({format})', numbering: 'Số thứ tự tính theo các dòng nguồn không trống và không phải chú thích. Ứng dụng có thể xóa nút bị thiếu khi cập nhật.', unavailable: 'Chưa có trạng thái yêu cầu gần đây cho cấu hình nguồn hiện tại.', refresh: 'Làm mới trạng thái nguồn' },
   share: {
     ...en.share, title: 'Chia sẻ người dùng', active: 'Đang hoạt động', paused: 'Đã tạm dừng', pause: 'Tạm dừng truy cập', resume: 'Khôi phục truy cập',
     revoke: 'Thu hồi thông tin cũ', revokeConfirm: 'Đổi toàn bộ thông tin truy cập? Các nút đã nhập sẽ ngừng hoạt động.',
@@ -584,6 +589,7 @@ const vi = {
 
 const fa = {
   ...en,
+  aggregateStatus: { skipped: 'در آخرین درخواست، منابع {sources} نادیده گرفته شدند.', noneSkipped: 'در آخرین درخواست هیچ منبعی نادیده گرفته نشد.', observed: 'آخرین درخواست: {time} ({format})', numbering: 'شماره‌ها بر اساس خطوط غیرخالی و بدون توضیح هستند. ممکن است برنامه هنگام به‌روزرسانی گره‌های غایب را حذف کند.', unavailable: 'برای تنظیمات فعلی منابع، وضعیت درخواست اخیر موجود نیست.', refresh: 'به‌روزرسانی وضعیت منابع' },
   share: {
     ...en.share, title: 'اشتراک کاربر', active: 'فعال', paused: 'متوقف', pause: 'توقف دسترسی', resume: 'ادامه دسترسی',
     revoke: 'لغو اطلاعات قدیمی', revokeConfirm: 'همه اطلاعات دسترسی تغییر کنند؟ گره‌های قبلاً واردشده از کار می‌افتند.',

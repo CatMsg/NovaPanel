@@ -69,6 +69,24 @@ for workflow_file in "$workflow" "$ci_workflow" "$root/.github/workflows/native-
         exit 1
     }
 done
+release_build_tags="$(sed -n 's/^[[:space:]]*BUILD_TAGS="\([^"]*\)"$/\1/p' "$workflow")"
+ci_scan_tags="$(sed -n 's/^[[:space:]]*BUILD_TAGS="\([^"]*\)"$/\1/p' "$ci_workflow")"
+if [[ -z "$release_build_tags" || "$release_build_tags" != *,with_musl || "${release_build_tags%,with_musl}" != "$ci_scan_tags" ]]; then
+    echo "CI vulnerability scan tags must match the Linux release tags except for musl" >&2
+    exit 1
+fi
+grep -Fq 'go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 -tags "$BUILD_TAGS" ./...' "$ci_workflow" || {
+    echo "CI vulnerability checks must include the release feature tags" >&2
+    exit 1
+}
+grep -Fq 'GOBIN="$RUNNER_TEMP" CGO_ENABLED=0 go install golang.org/x/vuln/cmd/govulncheck@v1.7.0' "$workflow" || {
+    echo "The release vulnerability analyzer must be built for the host before enabling musl" >&2
+    exit 1
+}
+grep -Fq '"$RUNNER_TEMP/govulncheck" -tags "$BUILD_TAGS" ./...' "$workflow" || {
+    echo "Release vulnerability checks must include the exact build feature tags" >&2
+    exit 1
+}
 grep -Fq 'CGO_LDFLAGS_ALLOW="^-l:libcronet[.]a$"' "$root/Dockerfile"
 grep -Fq "CGO_LDFLAGS_ALLOW='^-l:libcronet[.]a$'" "$root/build.sh"
 for readme in "$root/README.md" "$root/README.en.md" "$root/README.ja.md" "$root/README.ko.md" "$root/README.ru.md" "$root/README.zh-TW.md"; do

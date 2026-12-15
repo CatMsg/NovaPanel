@@ -190,6 +190,7 @@ func (s *TrafficBudgetService) checkAndEnforce() error {
 
 	offset := cfg.OffsetBytes
 	cycleIdentity := trafficBudgetCycleIdentity(cfg)
+	bootID, ifIndex, bootUnix := trafficBudgetIdentityReader(iface, now)
 	resetCounters := false
 	if state.CycleIdentity == cycleIdentity && state.PeriodStart > periodStart.Unix() {
 		return s.failTrafficBudgetClosed(status, fmt.Errorf(
@@ -208,13 +209,26 @@ func (s *TrafficBudgetService) checkAndEnforce() error {
 		state.PeriodStart = periodStart.Unix()
 		state.CycleIdentity = cycleIdentity
 	} else if state.PeriodStart != periodStart.Unix() {
-		state = trafficBudgetState{PeriodStart: periodStart.Unix(), LastRx: rx, LastTx: tx, LastInterface: iface, CycleIdentity: cycleIdentity}
+		previousSample := state.SampleUnix
+		previousBoot := state.BootID
+		state = trafficBudgetState{
+			PeriodStart: periodStart.Unix(), LastRx: rx, LastTx: tx,
+			LastInterface: iface, CycleIdentity: cycleIdentity, Uncertain: true,
+		}
+		// The previous sample and this one straddle the boundary, so traffic
+		// between them cannot in general be assigned to a cycle. If the current
+		// machine booted strictly after both points, its interface counters can
+		// only contain traffic from the new cycle. Retain those known bytes while
+		// marking the unsampled interval before that boot as uncertain.
+		if previousBoot != "" && bootID != "" && previousBoot != bootID && previousSample > 0 && bootUnix > previousSample && bootUnix > periodStart.Unix() && bootUnix <= now.Unix() {
+			state.AccumulatedRx = rx
+			state.AccumulatedTx = tx
+		}
 		offset = 0
 		resetCounters = true
 	} else {
 		state.CycleIdentity = cycleIdentity
 	}
-	bootID, ifIndex, bootUnix := trafficBudgetIdentityReader(iface, now)
 	bootChanged := !resetCounters && state.BootID != "" && bootID != "" && state.BootID != bootID
 	interfaceRecreated := !resetCounters && !bootChanged && state.LastInterface == iface && state.IfIndex != "" && ifIndex != "" && state.IfIndex != ifIndex
 	if bootChanged {

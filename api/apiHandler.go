@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/CatMsg/NovaPanel/logger"
+	"github.com/CatMsg/NovaPanel/sub"
 	"github.com/CatMsg/NovaPanel/util/common"
 
 	"github.com/gin-gonic/gin"
@@ -203,6 +204,8 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.ApiService.GetUsers(c)
 	case "settings":
 		a.ApiService.GetSettings(c)
+	case "aggregate-source-status":
+		jsonObj(c, sub.GetAggregateSourceStatus(), nil)
 	case "remote-backup-status":
 		a.ApiService.GetRemoteBackupStatus(c)
 	case "maintenance-status":

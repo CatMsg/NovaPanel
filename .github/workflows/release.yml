@@ -154,6 +154,7 @@ jobs:
           go vet ./...
           go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
           go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
+          go test -mod=readonly -race github.com/pkg/sftp -run '^TestRequestServerPipelinedOpenRead$' -count=1
 
       - name: 运行 Go 测试
         run: bash ./scripts/go-test-packages.sh
@@ -325,6 +326,12 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
+      # Compile the analyzer for the host before switching CC to the musl
+      # toolchain. It then runs as a host binary while analyzing the release
+      # packages with the release GOOS/GOARCH/CGO environment below.
+      - name: 准备发布漏洞扫描器
+        run: GOBIN="$RUNNER_TEMP" CGO_ENABLED=0 go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+
       - name: 克隆 cronet-go
         run: |
           set -e
@@ -411,6 +418,9 @@ jobs:
         run: |
           set -e
           BUILD_TAGS="with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale,with_naive_outbound,with_musl"
+          # Scan the exact OS, architecture, compiler and feature tags used
+          # for this release; the default-tag backend scan misses Tailscale.
+          "$RUNNER_TEMP/govulncheck" -tags "$BUILD_TAGS" ./...
           go build -ldflags="-w -s -checklinkname=0 -linkmode external -extldflags '-static'" -tags "$BUILD_TAGS" -o novas .
           file novas
           ldd novas 2>/dev/null || echo "已确认静态二进制文件"

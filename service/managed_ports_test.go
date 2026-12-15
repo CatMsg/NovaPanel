@@ -40,7 +40,7 @@ func TestApplyManagedForwardPlanRetriesTransientFailure(t *testing.T) {
 	if err := applyManagedForwardPlanWithExecutor(plan, execute); err != nil {
 		t.Fatalf("transient failure should recover on retry: %v", err)
 	}
-	want := []string{"apply:retry-test", "remove:retry-test", "apply:retry-test"}
+	want := []string{"apply:retry-test", "apply:retry-test"}
 	if len(calls) != len(want) {
 		t.Fatalf("unexpected executor calls: got %v, want %v", calls, want)
 	}
@@ -60,26 +60,84 @@ func TestApplyManagedForwardPlanReportsPersistentFailure(t *testing.T) {
 		},
 	}}}
 	applyAttempts := 0
-	cleanupAttempts := 0
+	removeAttempts := 0
 	execute := func(action, tag string, listenPort int, ranges []managedPortRange, protocols []string) error {
 		switch action {
 		case "apply":
 			applyAttempts++
 			return errors.New("persistent apply failure")
 		case "remove":
-			cleanupAttempts++
-			return errors.New("cleanup failure")
+			removeAttempts++
+			return nil
 		default:
 			return errors.New("unexpected action")
 		}
 	}
 
 	err := applyManagedForwardPlanWithExecutor(plan, execute)
-	if err == nil || !strings.Contains(err.Error(), "重试应用入站 persistent-failure") || !strings.Contains(err.Error(), "清理重试失败的入站 persistent-failure") {
-		t.Fatalf("expected persistent apply and cleanup errors, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "重试应用入站 persistent-failure") || !strings.Contains(err.Error(), "已停止应用后续规则") {
+		t.Fatalf("expected persistent apply failure and stop warning, got %v", err)
 	}
-	if applyAttempts != 2 || cleanupAttempts != 2 {
-		t.Fatalf("unexpected recovery attempts: apply=%d cleanup=%d", applyAttempts, cleanupAttempts)
+	if applyAttempts != 2 || removeAttempts != 0 {
+		t.Fatalf("unexpected recovery attempts: apply=%d remove=%d", applyAttempts, removeAttempts)
+	}
+}
+
+func TestApplyManagedForwardPlanStopsBeforeLaterEntriesAfterPersistentFailure(t *testing.T) {
+	entry := func(tag string) managedForwardPlanEntry {
+		return managedForwardPlanEntry{scope: "入站", spec: managedForwardSpec{
+			tag: tag, listenPort: 4100, ports: []int{4100},
+			protocols: []string{"tcp"}, removeProtocols: []string{"tcp", "udp"}, active: true,
+		}}
+	}
+	plan := &managedForwardPlan{entries: []managedForwardPlanEntry{entry("first"), entry("failed"), entry("later")}}
+	var calls []string
+	applyErr := errors.New("firewall backend unavailable")
+	execute := func(action, tag string, _ int, _ []managedPortRange, _ []string) error {
+		calls = append(calls, action+":"+tag)
+		if tag == "failed" {
+			return applyErr
+		}
+		return nil
+	}
+	pruned := false
+	err := reconcileManagedForwardPlan(plan, func() error {
+		return applyManagedForwardPlanWithExecutor(plan, execute)
+	}, func(*managedForwardPlan) error {
+		pruned = true
+		return nil
+	})
+	if !errors.Is(err, applyErr) {
+		t.Fatalf("expected persistent backend failure, got %v", err)
+	}
+	if want := []string{"apply:first", "apply:failed", "apply:failed"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("failure must stop subsequent changes and avoid cross-backend removal: got %v, want %v", calls, want)
+	}
+	if pruned {
+		t.Fatal("failed plan must not prune other existing rules")
+	}
+}
+
+func TestApplyManagedForwardPlanContinuesAfterImmediateRecovery(t *testing.T) {
+	entry := func(tag string) managedForwardPlanEntry {
+		return managedForwardPlanEntry{scope: "入站", spec: managedForwardSpec{
+			tag: tag, listenPort: 4100, ports: []int{4100}, protocols: []string{"tcp"}, active: true,
+		}}
+	}
+	plan := &managedForwardPlan{entries: []managedForwardPlanEntry{entry("first"), entry("later")}}
+	var calls []string
+	execute := func(action, tag string, _ int, _ []managedPortRange, _ []string) error {
+		calls = append(calls, action+":"+tag)
+		if len(calls) == 1 {
+			return errors.New("temporary failure")
+		}
+		return nil
+	}
+	if err := applyManagedForwardPlanWithExecutor(plan, execute); err != nil {
+		t.Fatalf("recovered plan should apply remaining entries: %v", err)
+	}
+	if want := []string{"apply:first", "apply:first", "apply:later"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("retry must precede later entries: got %v, want %v", calls, want)
 	}
 }
 

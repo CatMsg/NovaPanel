@@ -1,6 +1,7 @@
 package sub
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,9 +12,13 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
+	"github.com/CatMsg/NovaPanel/logger"
+	"github.com/CatMsg/NovaPanel/service"
+	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
 )
 
@@ -28,6 +33,135 @@ func TestSubscriptionSourceWithFormatPreservesExistingQuery(t *testing.T) {
 	}
 	if parsed.Query().Get("token") != "secret" || parsed.Query().Get("format") != "clash" {
 		t.Fatalf("unexpected source query: %s", got)
+	}
+}
+
+func TestAggregateBudgetsTimeoutsAndHonorsCancellation(t *testing.T) {
+	started := make(chan struct{}, 8)
+	var goodRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			started <- struct{}{}
+			<-r.Context().Done()
+			return
+		}
+		goodRequests.Add(1)
+		switch r.URL.Query().Get("format") {
+		case "clash":
+			_, _ = w.Write([]byte("proxies:\n  - name: edge\n    type: socks5\n    server: edge.example\n    port: 1080\n"))
+		case "json":
+			_, _ = w.Write([]byte(`{"outbounds":[{"type":"socks","tag":"edge","server":"edge.example","server_port":1080}]}`))
+		default:
+			_, _ = w.Write([]byte("custom://edge.example\n"))
+		}
+	}))
+	defer server.Close()
+	if err := database.InitDB(filepath.Join(t.TempDir(), "aggregate-timeouts.db")); err != nil {
+		t.Fatal(err)
+	}
+	base := testInternalSourceURL(server.URL)
+	seedSubscriptionTestSettings(t, model.Setting{Key: "subMode", Value: "master"}, model.Setting{Key: "subEncode", Value: "false"},
+		model.Setting{Key: "subMasterSources", Value: base + "/slow\n" + base + "/good"})
+	for _, format := range []string{"", "clash", "json"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		result, _, err := (&AggregateService{}).GetAggregateContext(ctx, format, "panel.example")
+		cancel()
+		if err != nil || result == nil || !strings.Contains(*result, "edge.example") {
+			t.Fatalf("format %q: later healthy source lost: %v", format, err)
+		}
+		status := GetAggregateSourceStatus()
+		if status == nil || len(status.Skipped) != 1 || status.Skipped[0] != (AggregateSourceFailure{Index: 1, Reason: "unavailable"}) {
+			t.Fatalf("format %q timeout status: %+v", format, status)
+		}
+		<-started
+	}
+
+	before := goodRequests.Load()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, _, err := (&AggregateService{}).GetAggregateContext(ctx, "", "panel.example"); done <- err }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow source was not requested")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled aggregate did not return")
+	}
+	if goodRequests.Load() != before {
+		t.Fatal("request continued to later source after cancellation")
+	}
+}
+
+func TestAggregateSkipsInvalidSourcesButAcceptsDuplicateNodes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bad := r.URL.Path == "/bad"
+		switch r.URL.Query().Get("format") {
+		case "clash":
+			if bad {
+				_, _ = w.Write([]byte("proxies:\n  - type: socks5\n    server: bad.example\n    port: 1080\n"))
+				return
+			}
+			_, _ = w.Write([]byte("proxies:\n  - name: edge\n    type: socks5\n    server: edge.example\n    port: 1080\n"))
+		case "json":
+			if bad {
+				_, _ = w.Write([]byte(`{"outbounds":[{"type":"selector","tag":"proxy","outbounds":["direct"]}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"outbounds":[{"type":"socks","tag":"edge","server":"edge.example","server_port":1080}]}`))
+		default:
+			if bad {
+				_, _ = w.Write([]byte("<html>service unavailable</html>"))
+				return
+			}
+			_, _ = w.Write([]byte("custom-protocol://edge.example\n"))
+		}
+	}))
+	defer server.Close()
+	if err := database.InitDB(filepath.Join(t.TempDir(), "invalid-aggregate.db")); err != nil {
+		t.Fatal(err)
+	}
+	base := testInternalSourceURL(server.URL)
+	seedSubscriptionTestSettings(t,
+		model.Setting{Key: "subMode", Value: "master"}, model.Setting{Key: "subEncode", Value: "false"},
+		model.Setting{Key: "subMasterSources", Value: base + "/good\n" + base + "/duplicate\n" + base + "/bad?token=aggregate-synthetic-sensitive-token"},
+	)
+	router := gin.New()
+	NewSubHandler(router.Group("/sub"))
+	for _, format := range []string{"", "clash", "json"} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/sub/aggregate?format="+format, nil))
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "edge.example") || strings.Contains(response.Body.String(), "service unavailable") {
+			t.Fatalf("format %q partial response: status=%d body=%s", format, response.Code, response.Body.String())
+		}
+		status := GetAggregateSourceStatus()
+		if status == nil || len(status.Skipped) != 1 || status.Skipped[0] != (AggregateSourceFailure{Index: 3, Reason: "invalid"}) {
+			t.Fatalf("format %q wrong invalid/duplicate status: %+v", format, status)
+		}
+		encoded, _ := json.Marshal(status)
+		if strings.Contains(string(encoded), "secret") || strings.Contains(response.Body.String(), "secret") {
+			t.Fatal("aggregate leaked upstream credential")
+		}
+	}
+	seedSubscriptionTestSettings(t, model.Setting{Key: "subMasterSources", Value: base + "/bad?token=aggregate-synthetic-sensitive-token"})
+	for _, format := range []string{"", "clash", "json"} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/sub/aggregate?format="+format, nil))
+		if response.Code != http.StatusBadGateway || strings.Contains(response.Body.String(), "secret") {
+			t.Fatalf("format %q all-invalid response: status=%d body=%s", format, response.Code, response.Body.String())
+		}
+	}
+	for _, line := range logger.GetLogs(100, "warning") {
+		if strings.Contains(line, "aggregate-synthetic-sensitive-token") || strings.Contains(line, base) {
+			t.Fatalf("aggregate logs exposed an upstream URL: %s", line)
+		}
 	}
 }
 
@@ -385,7 +519,7 @@ func TestAggregateEmptyStructuredJSONDoesNotBecomePlainLinks(t *testing.T) {
 	}
 }
 
-func TestAggregateFailsInsteadOfReturningPartialSources(t *testing.T) {
+func TestAggregateSkipsFailedSourcesAndReportsStatus(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path == "/broken" {
 			http.Error(writer, "temporarily unavailable", http.StatusServiceUnavailable)
@@ -415,11 +549,36 @@ func TestAggregateFailsInsteadOfReturningPartialSources(t *testing.T) {
 
 	for _, format := range []string{"", "clash", "json"} {
 		result, _, err := (&AggregateService{}).GetAggregate(format, "panel.example")
-		if result != nil || !errors.Is(err, errUpstreamSubscription) {
-			t.Errorf("format %q returned partial result=%v, err=%v; want upstream failure", format, result != nil, err)
+		if err != nil || result == nil || !strings.Contains(*result, "first.example") {
+			t.Fatalf("format %q did not return the working source: result=%v, err=%v", format, result != nil, err)
 		}
-		if err != nil && strings.Contains(err.Error(), "private") {
-			t.Errorf("format %q leaked source credentials: %v", format, err)
+		status := GetAggregateSourceStatus()
+		wantFormat := format
+		if wantFormat == "" {
+			wantFormat = "raw"
+		}
+		if status == nil || status.Format != wantFormat || len(status.Skipped) != 1 || status.Skipped[0] != (AggregateSourceFailure{Index: 2, Reason: "unavailable"}) {
+			t.Fatalf("format %q has incorrect source status: %+v", format, status)
+		}
+		if status.SourceFingerprint != service.AggregateSourceFingerprint([]string{baseURL + "/good", baseURL + "/broken?token=private"}) {
+			t.Fatalf("format %q has incorrect source fingerprint", format)
+		}
+		encoded, err := json.Marshal(status)
+		if err != nil || strings.Contains(string(encoded), "private") || strings.Contains(string(encoded), baseURL) {
+			t.Fatalf("format %q leaked source credentials: %s, %v", format, encoded, err)
+		}
+	}
+
+	seedSubscriptionTestSettings(t,
+		model.Setting{Key: "subMasterSources", Value: baseURL + "/broken?token=private"},
+	)
+	for _, format := range []string{"", "clash", "json"} {
+		result, _, err := (&AggregateService{}).GetAggregate(format, "panel.example")
+		if result != nil || !errors.Is(err, errUpstreamSubscription) {
+			t.Fatalf("all sources failed for %q: result=%v err=%v", format, result != nil, err)
+		}
+		if strings.Contains(err.Error(), "private") {
+			t.Fatalf("format %q leaked source credentials: %v", format, err)
 		}
 	}
 }

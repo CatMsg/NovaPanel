@@ -44,3 +44,30 @@ test('VPS traffic settings explain accounting mode and billing timezone', async 
   await expect(page.getByText(/TX 只计本机发出的流量/)).toBeVisible()
   await expect(page.getByText(/月度周期使用 Asia\/Shanghai 时区/)).toBeVisible()
 })
+
+test('aggregate settings show skipped upstream sources without exposing addresses', async ({ page }) => {
+  await installBaseMocks(page, true)
+  const fingerprint = 'a'.repeat(64)
+  let statusFingerprint = fingerprint
+  await page.route('**/api/settings**', route => route.fulfill({
+    status: 200, contentType: 'application/json', headers: { 'X-Nova-Aggregate-Sources-Fingerprint': fingerprint },
+    body: json({ ...settings, subMode: 'master', subMasterSources: 'https://first.example/sub\nhttps://second.example/sub?token=secret' }),
+  }))
+  await page.route('**/api/aggregate-source-status**', route => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: json({ checkedAt: '2026-12-15T00:00:00Z', format: 'clash', skipped: [{ index: 2, reason: 'unavailable' }], sourceFingerprint: statusFingerprint }),
+  }))
+
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/app/settings')
+  await page.getByRole('tab', { name: '订阅', exact: true }).click()
+  await expect(page.getByText('最近一次请求跳过了上游来源 2。')).toBeVisible()
+  await expect(page.getByText(/客户端更新时可能移除缺失节点/)).toBeVisible()
+  const sources = page.getByLabel('主模式上游订阅地址')
+  statusFingerprint = 'b'.repeat(64)
+  await page.getByRole('button', { name: '刷新来源状态' }).click()
+  await expect(page.getByText('当前来源配置暂无最近请求状态。')).toBeVisible()
+  await expect(sources).toHaveValue(/first\.example/)
+  await sources.fill('https://changed.example/sub')
+  await expect(page.getByText('当前来源配置暂无最近请求状态。')).toBeVisible()
+})

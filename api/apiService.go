@@ -324,11 +324,15 @@ func (a *ApiService) GetUsers(c *gin.Context) {
 }
 
 func (a *ApiService) GetSettings(c *gin.Context) {
-	data, err := a.SettingService.GetAllSetting()
+	data, err := a.ConfigService.ReadDataSnapshot(func() (interface{}, error) {
+		return a.SettingService.GetAllSetting()
+	})
 	if err != nil {
 		jsonMsg(c, "", err)
 		return
 	}
+	settings := data.(*map[string]string)
+	c.Header("X-Nova-Aggregate-Sources-Fingerprint", service.AggregateSourceFingerprintFromSetting((*settings)["subMasterSources"]))
 	jsonObj(c, data, err)
 }
 

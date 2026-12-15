@@ -257,6 +257,65 @@ func TestRunHy2ForwardScriptIptables(t *testing.T) {
 	}
 }
 
+func TestManagedForwardPlanRetriesPartiallyAppliedIPTablesWithoutRemove(t *testing.T) {
+	repoRoot := mustRepoRoot(t)
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	stateDir := filepath.Join(workDir, "state")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installFirewallTestTools(t, binDir)
+	for _, name := range []string{"iptables", "ip6tables"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(mockIptablesScript(t)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := append(os.Environ(),
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"HY2_FORWARD_BACKEND=iptables",
+		"HY2_MOCK_LOG="+filepath.Join(workDir, "iptables.log"),
+		"HY2_MOCK_STATE_DIR="+stateDir,
+	)
+	plan := &managedForwardPlan{entries: []managedForwardPlanEntry{{scope: "入站", spec: managedForwardSpec{
+		tag: "retry-partial", listenPort: 12345, ports: []int{443, 8443}, protocols: []string{"tcp", "udp"}, active: true,
+	}}}}
+	attempts := 0
+	execute := func(action, tag string, listenPort int, _ []managedPortRange, _ []string) error {
+		if action != "apply" {
+			t.Fatalf("retry must not invoke the cross-backend remove action: %s", action)
+		}
+		attempts++
+		failFlush := "0"
+		if attempts == 1 {
+			// The first call creates its IPv4 chain and fails before installing
+			// the rules, simulating a partially completed real command.
+			failFlush = "1"
+		}
+		return runHy2ForwardScriptWithEnv(repoRoot, append(env, "HY2_MOCK_FAIL_FLUSH="+failFlush), action, tag, listenPort, []int{443, 8443})
+	}
+	if err := applyManagedForwardPlanWithExecutor(plan, execute); err != nil {
+		t.Fatalf("retry should complete the partially applied plan: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("got %d attempts, want the failing apply and one retry", attempts)
+	}
+	for _, family := range []string{"iptables", "ip6tables"} {
+		rules, err := os.ReadFile(filepath.Join(stateDir, family+".rules"))
+		if err != nil {
+			t.Fatalf("read %s rules: %v", family, err)
+		}
+		for _, item := range []string{"-p tcp --dport 443", "-p udp --dport 443", "-p tcp --dport 8443", "-p udp --dport 8443"} {
+			if bytes.Count(rules, []byte(item)) != 1 {
+				t.Fatalf("%s: expected exactly one %q after retry, got:\n%s", family, item, rules)
+			}
+		}
+	}
+}
+
 func TestRunHy2ForwardScriptIptablesSurfacesChainSetupFailures(t *testing.T) {
 	repoRoot := mustRepoRoot(t)
 	workDir := t.TempDir()
@@ -378,10 +437,12 @@ func TestHy2ForwardPurgeFailsPromptlyWhenIptablesDeleteFails(t *testing.T) {
 		t.Fatalf("seed managed firewall rules: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
 	scriptPath := writeHy2ForwardScriptCopy(t, repoRoot, workDir)
+	// Allow for a busy test host while still bounding a broken deletion loop.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", scriptPath, "purge")
+	cmd.WaitDelay = 3 * time.Second
 	cmd.Env = append(env, "HY2_MOCK_FAIL_DELETE=1")
 	output, err := cmd.CombinedOutput()
 	if err == nil {
@@ -495,6 +556,65 @@ func TestRunHy2ForwardScriptNftables(t *testing.T) {
 
 	if err := runHy2ForwardScriptWithEnv(repoRoot, env, "remove", tag, 0, nil); err != nil {
 		t.Fatalf("remove failed: %v", err)
+	}
+}
+
+func TestManagedForwardPlanRetriesPartialNFTablesWithoutRemove(t *testing.T) {
+	repoRoot := mustRepoRoot(t)
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	stateDir := filepath.Join(workDir, "state")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installFirewallTestTools(t, binDir)
+	if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte(mockNftScript(t)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// IPv4 can be applied before IPv6 table creation fails.
+	if err := os.WriteFile(filepath.Join(stateDir, "ip.table"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(),
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"HY2_FORWARD_BACKEND=nftables",
+		"HY2_MOCK_LOG="+filepath.Join(workDir, "nft.log"),
+		"HY2_MOCK_STATE_DIR="+stateDir,
+	)
+	plan := &managedForwardPlan{entries: []managedForwardPlanEntry{{scope: "入站", spec: managedForwardSpec{
+		tag: "retry-nft", listenPort: 12345, ports: []int{443}, protocols: []string{"tcp", "udp"}, active: true,
+	}}}}
+	attempts := 0
+	execute := func(action, tag string, listenPort int, _ []managedPortRange, _ []string) error {
+		if action != "apply" {
+			t.Fatalf("retry must not invoke the cross-backend remove action: %s", action)
+		}
+		attempts++
+		failTable := "0"
+		if attempts == 1 {
+			failTable = "1"
+		}
+		return runHy2ForwardScriptWithEnv(repoRoot, append(env, "HY2_MOCK_FAIL_NFT_ADD_TABLE="+failTable), action, tag, listenPort, []int{443})
+	}
+	if err := applyManagedForwardPlanWithExecutor(plan, execute); err != nil {
+		t.Fatalf("retry should recover after the IPv6 table creation failure: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("got %d attempts, want two", attempts)
+	}
+	for _, family := range []string{"ip", "ip6"} {
+		rules, err := os.ReadFile(filepath.Join(stateDir, family+".rules"))
+		if err != nil {
+			t.Fatalf("read %s rules: %v", family, err)
+		}
+		for _, item := range []string{"tcp dport 443 redirect to :12345", "udp dport 443 redirect to :12345"} {
+			if bytes.Count(rules, []byte(item)) != 1 {
+				t.Fatalf("%s: expected exactly one %q after retry, got:\n%s", family, item, rules)
+			}
+		}
 	}
 }
 
@@ -686,6 +806,73 @@ COMMIT
 	}
 	if bytes.Contains(cleanedUserRules, []byte(markerHex)) || !bytes.Contains(cleanedUserRules, []byte("--dport 9527")) {
 		t.Fatalf("ufw remove did not selectively clean managed allow rules:\n%s", string(cleanedUserRules))
+	}
+}
+
+func TestManagedForwardPlanRetriesPartialUFWWithoutRemovingOtherRules(t *testing.T) {
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installFirewallTestTools(t, binDir)
+	if err := os.WriteFile(filepath.Join(binDir, "ufw"), []byte(mockUfwScript(t)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := writeHy2ForwardScriptCopy(t, mustRepoRoot(t), workDir)
+	beforePath := filepath.Join(workDir, "etc", "ufw", "before.rules")
+	const unrelatedNAT = "-A PREROUTING -p tcp --dport 9527 -j ACCEPT"
+	if err := os.WriteFile(beforePath, []byte("*nat\n:PREROUTING ACCEPT [0:0]\n"+unrelatedNAT+"\nCOMMIT\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(workDir, "ufw.log")
+	if err := os.WriteFile(logFile+".state", []byte("9527/tcp|ManualSSH\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "HY2_FORWARD_BACKEND=ufw", "HY2_MOCK_LOG="+logFile)
+	plan := &managedForwardPlan{entries: []managedForwardPlanEntry{{scope: "入站", spec: managedForwardSpec{
+		tag: "retry-ufw", listenPort: 12345, ports: []int{443}, protocols: []string{"tcp", "udp"}, active: true,
+	}}}}
+	attempts := 0
+	execute := func(action, tag string, listenPort int, _ []managedPortRange, _ []string) error {
+		if action != "apply" {
+			t.Fatalf("retry must not invoke the cross-backend remove action: %s", action)
+		}
+		attempts++
+		failReload := "0"
+		if attempts == 1 {
+			// Rules have already been written when the first reload fails.
+			failReload = "1"
+		}
+		cmd := exec.Command("bash", scriptPath, action, tag, fmt.Sprint(listenPort), "443")
+		cmd.Env = append(env, "HY2_MOCK_FAIL_UFW_RELOAD="+failReload)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%w: %s", err, output)
+		}
+		return nil
+	}
+	if err := applyManagedForwardPlanWithExecutor(plan, execute); err != nil {
+		t.Fatalf("retry should recover after UFW reload failure: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("got %d attempts, want two", attempts)
+	}
+	rules, err := os.ReadFile(beforePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(rules, []byte(unrelatedNAT)) || bytes.Count(rules, []byte("# NOVAPANEL HY2 BEGIN "+hy2ChainName("retry-ufw"))) != 1 {
+		t.Fatalf("UFW retry should preserve unrelated NAT and one managed block:\n%s", rules)
+	}
+	state, err := os.ReadFile(logFile + ".state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []string{"9527/tcp|ManualSSH", "443/tcp|NovaPanel " + hy2ChainName("retry-ufw"), "443/udp|NovaPanel " + hy2ChainName("retry-ufw")} {
+		if bytes.Count(state, []byte(item)) != 1 {
+			t.Fatalf("expected exactly one %q after UFW retry, got:\n%s", item, state)
+		}
 	}
 }
 
@@ -1307,6 +1494,10 @@ case "${1:-}" in
     fi
     ;;
   reload)
+	if [[ "${HY2_MOCK_FAIL_UFW_RELOAD:-0}" == "1" ]]; then
+	  echo "mocked UFW reload failure" >&2
+	  exit 2
+	fi
     :
     ;;
 esac

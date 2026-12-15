@@ -139,6 +139,8 @@ func (s *SubHandler) aggregateHeaders(c *gin.Context) {
 	if negotiated {
 		c.Header("Vary", "User-Agent")
 	}
+	ctx, finish := beginAggregateObservation(ctx, snapshot.Version, format, snapshot.Data.sources)
+	defer finish()
 	var usage aggregateUsage
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "clash":

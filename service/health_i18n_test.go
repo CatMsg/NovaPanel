@@ -43,6 +43,19 @@ func TestLocalizeHealthReportKeepsChineseDefaultAndTranslatesTraditional(t *test
 	}
 }
 
+func TestLocalizeHealthReportExplainsUncertainTrafficAccounting(t *testing.T) {
+	status := TrafficBudgetStatus{Enabled: true, Supported: true, Level: "normal", AccountingUncertain: true}
+	report := &HealthReport{
+		Checks:      []HealthCheck{{ID: "traffic-budget", Status: "warning", Detail: "本周期可能存在未采样或重复统计的流量，请以服务商账单为准。"}},
+		Diagnostics: map[string]interface{}{"trafficBudget": status},
+	}
+	localized := LocalizeHealthReport(report, "en")
+	check := localized.Checks[0]
+	if !strings.Contains(check.Summary, "uncertain") || !strings.Contains(check.Detail, "provider bill") {
+		t.Fatalf("uncertain traffic was not explained in the requested language: %+v", check)
+	}
+}
+
 func TestLocalizeLoginProtectionPolicyFailure(t *testing.T) {
 	status := LoginProtectionStatus{Supported: true, Installed: true, Active: true, BanTimeSeconds: -1}
 	check := loginProtectionHealthCheck(status)

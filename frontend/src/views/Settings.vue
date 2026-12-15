@@ -200,6 +200,18 @@
         </v-row>
         <v-row v-if="settings.subMode == 'master'">
           <v-col cols="12" md="8">
+            <v-alert v-if="aggregateStatus && aggregateSourcesUnchanged" :type="aggregateStatus.skipped.length ? 'warning' : 'info'" variant="tonal" density="comfortable">
+              <div v-if="aggregateStatus.skipped.length">{{ $t('ui.aggregateStatus.skipped', { sources: aggregateStatus.skipped.map(item => item.index).join(', ') }) }}</div>
+              <div v-else>{{ $t('ui.aggregateStatus.noneSkipped') }}</div>
+              <div>{{ $t('ui.aggregateStatus.observed', { time: formatAggregateTime(aggregateStatus.checkedAt), format: aggregateStatus.format || 'raw' }) }}</div>
+              <div v-if="aggregateStatus.skipped.length">{{ $t('ui.aggregateStatus.numbering') }}</div>
+            </v-alert>
+            <v-alert v-else type="info" variant="tonal" density="comfortable">{{ $t('ui.aggregateStatus.unavailable') }}</v-alert>
+            <v-btn class="mt-2" variant="text" size="small" @click="loadAggregateStatus">{{ $t('ui.aggregateStatus.refresh') }}</v-btn>
+          </v-col>
+        </v-row>
+        <v-row v-if="settings.subMode == 'master'">
+          <v-col cols="12" md="8">
             <v-text-field
               :model-value="aggregateSubURI"
               :label="$t('setting.subAggregateUri')"
@@ -252,6 +264,22 @@ const tabLabel = computed(() => tabItems.value.find((item) => item.value === tab
 const loading:Ref = inject('loading')?? ref(false)
 const oldSettings = ref({})
 
+interface AggregateSourceStatus {
+  checkedAt: string
+  format: string
+  skipped: { index: number; reason: string }[]
+  sourceFingerprint: string
+}
+const aggregateStatus = ref<AggregateSourceStatus | null>(null)
+const aggregateSourcesAtLoad = ref('')
+const aggregateSettingsFingerprint = ref('')
+const aggregateSourcesUnchanged = computed(() => settings.value.subMasterSources === aggregateSourcesAtLoad.value && !!aggregateSettingsFingerprint.value && aggregateStatus.value?.sourceFingerprint === aggregateSettingsFingerprint.value)
+const formatAggregateTime = (value: string) => new Date(value).toLocaleString()
+const loadAggregateStatus = async () => {
+  const msg = await HttpUtils.get('api/aggregate-source-status')
+  aggregateStatus.value = msg.success && Array.isArray(msg.obj?.skipped) ? msg.obj : null
+}
+
 const settings = ref({
 	webListen: "",
 	webDomain: "",
@@ -302,6 +330,7 @@ const subModes = [
 onMounted(async () => {
   loading.value = true
   await loadData()
+  await loadAggregateStatus()
   loading.value = false
 })
 
@@ -311,6 +340,7 @@ const loadData = async () => {
   loading.value = false
   if (msg.success) {
     setData(msg.obj)
+    aggregateSettingsFingerprint.value = msg.aggregateSourceFingerprint ?? ''
     autoFillSubDomain()
   }
 }
@@ -318,6 +348,8 @@ const loadData = async () => {
 const setData = (data: any) => {
   settings.value = data
   oldSettings.value = { ...data }
+  aggregateSourcesAtLoad.value = data.subMasterSources ?? ''
+  aggregateSettingsFingerprint.value = ''
 }
 
 const save = async () => {
@@ -336,6 +368,13 @@ const save = async () => {
       message: i18n.global.t('actions.set') + " " + i18n.global.t('pages.settings')
     })
     setData(msg.obj.settings)
+    // Read only the fingerprint after saving. Never replace the editable
+    // settings with a later response from another tab.
+    const current = await HttpUtils.get('api/settings')
+    if (current.success && current.obj?.subMasterSources === aggregateSourcesAtLoad.value) {
+      aggregateSettingsFingerprint.value = current.aggregateSourceFingerprint ?? ''
+    }
+    await loadAggregateStatus()
   }
   loading.value = false
 }

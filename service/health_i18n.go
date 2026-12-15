@@ -31,6 +31,7 @@ var healthLocales = map[string]healthLocaleText{
 			"login_inactive": "NovaPanel 封鎖 jail 未運行", "login_policy_unreadable": "無法讀取 Fail2ban 目前封鎖時長",
 			"login_policy_mismatch": "封鎖時長異常：目前為 %d 秒，預期為 3600 秒",
 			"traffic_normal":        "%s", "traffic_warning": "已達預警門檻；%s", "traffic_critical": "已達嚴重門檻；%s",
+			"traffic_uncertain": "本週期流量統計存在不確定性；%s", "traffic_uncertain_detail": "本週期流量可能未完整計量或重複計算，請以服務商帳單為準。",
 			"traffic_blocked": "使用者池已耗盡，代理資料面已停止；%s", "traffic_error": "流量計量異常；%s",
 			"update_running": "更新正在執行", "update_failed": "上次更新失敗", "update_ok": "沒有失敗的更新任務",
 			"no_config": "尚未設定", "not_initialized": "服務未初始化",
@@ -56,6 +57,7 @@ var healthLocales = map[string]healthLocaleText{
 			"login_inactive": "The NovaPanel Fail2ban jail is not active", "login_policy_unreadable": "Could not read the active Fail2ban ban duration",
 			"login_policy_mismatch": "Fail2ban ban duration is %d seconds; expected 3600 seconds",
 			"traffic_normal":        "%s", "traffic_warning": "Warning threshold reached; %s", "traffic_critical": "Critical threshold reached; %s",
+			"traffic_uncertain": "Traffic accounting for this cycle is uncertain; %s", "traffic_uncertain_detail": "Some traffic may be missing or counted twice. Check your provider bill.",
 			"traffic_blocked": "User pool exhausted and proxy data planes stopped; %s", "traffic_error": "Traffic metering error; %s",
 			"update_running": "Update is running", "update_failed": "The last update failed", "update_ok": "No failed update tasks",
 			"no_config": "No configuration present", "not_initialized": "Service is not initialized",
@@ -81,6 +83,7 @@ var healthLocales = map[string]healthLocaleText{
 			"login_inactive": "Jail NovaPanel в Fail2ban не активен", "login_policy_unreadable": "Не удалось прочитать срок блокировки Fail2ban",
 			"login_policy_mismatch": "Срок блокировки Fail2ban: %d сек.; ожидается 3600 сек.",
 			"traffic_normal":        "%s", "traffic_warning": "Достигнут порог предупреждения; %s", "traffic_critical": "Достигнут критический порог; %s",
+			"traffic_uncertain": "Данные о трафике за этот период могут быть неточными; %s", "traffic_uncertain_detail": "Часть трафика могла быть пропущена или учтена дважды. Проверьте счёт провайдера.",
 			"traffic_blocked": "Пул пользователей исчерпан, прокси-данные остановлены; %s", "traffic_error": "Ошибка учёта трафика; %s",
 			"update_running": "Обновление выполняется", "update_failed": "Последнее обновление завершилось ошибкой", "update_ok": "Нет неудачных задач обновления",
 			"no_config": "Конфигурация отсутствует", "not_initialized": "Сервис не инициализирован",
@@ -106,6 +109,7 @@ var healthLocales = map[string]healthLocaleText{
 			"login_inactive": "Jail Fail2ban của NovaPanel chưa hoạt động", "login_policy_unreadable": "Không thể đọc thời hạn chặn Fail2ban hiện tại",
 			"login_policy_mismatch": "Thời hạn chặn Fail2ban là %d giây; cần là 3600 giây",
 			"traffic_normal":        "%s", "traffic_warning": "Đã đạt ngưỡng cảnh báo; %s", "traffic_critical": "Đã đạt ngưỡng nghiêm trọng; %s",
+			"traffic_uncertain": "Số liệu lưu lượng trong kỳ này có thể không chính xác; %s", "traffic_uncertain_detail": "Một phần lưu lượng có thể chưa được tính hoặc bị tính hai lần. Hãy kiểm tra hóa đơn nhà cung cấp.",
 			"traffic_blocked": "Dung lượng người dùng đã hết và mặt phẳng dữ liệu proxy đã dừng; %s", "traffic_error": "Lỗi đo lưu lượng; %s",
 			"update_running": "Đang cập nhật", "update_failed": "Lần cập nhật trước thất bại", "update_ok": "Không có tác vụ cập nhật thất bại",
 			"no_config": "Chưa có cấu hình", "not_initialized": "Dịch vụ chưa khởi tạo",
@@ -131,6 +135,7 @@ var healthLocales = map[string]healthLocaleText{
 			"login_inactive": "jail مربوط به NovaPanel در Fail2ban فعال نیست", "login_policy_unreadable": "خواندن مدت مسدودی فعال Fail2ban ممکن نیست",
 			"login_policy_mismatch": "مدت مسدودی Fail2ban برابر %d ثانیه است؛ مقدار لازم ۳۶۰۰ ثانیه است",
 			"traffic_normal":        "%s", "traffic_warning": "آستانه هشدار رسیده است؛ %s", "traffic_critical": "آستانه بحرانی رسیده است؛ %s",
+			"traffic_uncertain": "آمار ترافیک این دوره ممکن است دقیق نباشد؛ %s", "traffic_uncertain_detail": "ممکن است بخشی از ترافیک محاسبه نشده یا دوبار محاسبه شده باشد. صورتحساب ارائه\u200cدهنده را بررسی کنید.",
 			"traffic_blocked": "سهم کاربران تمام شده و دیتاپلین پروکسی متوقف است؛ %s", "traffic_error": "خطای اندازه\u200cگیری ترافیک؛ %s",
 			"update_running": "به\u200cروزرسانی در حال اجراست", "update_failed": "آخرین به\u200cروزرسانی ناموفق بود", "update_ok": "وظیفه به\u200cروزرسانی ناموفقی وجود ندارد",
 			"no_config": "پیکربندی وجود ندارد", "not_initialized": "سرویس مقداردهی نشده است",
@@ -162,6 +167,9 @@ func LocalizeHealthReport(report *HealthReport, language string) *HealthReport {
 		}
 		localized.Summary = localizeHealthSummary(language, check, report.Diagnostics)
 		localized.Detail = localizeHealthDetail(language, check.Detail)
+		if check.ID == "traffic-budget" && check.Detail == "本周期可能存在未采样或重复统计的流量，请以服务商账单为准。" {
+			localized.Detail = healthPhrase(language, "traffic_uncertain_detail")
+		}
 		copyReport.Checks[index] = localized
 	}
 	return &copyReport
@@ -198,6 +206,9 @@ func localizeHealthSummary(language string, check HealthCheck, diagnostics map[s
 				}
 				if !status.Supported {
 					return healthPhrase(language, "unsupported")
+				}
+				if status.AccountingUncertain {
+					return healthPhrase(language, "traffic_uncertain", summary)
 				}
 				return healthPhrase(language, "traffic_normal", summary)
 			}

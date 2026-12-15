@@ -159,40 +159,25 @@ func applyManagedForwardPlanWithExecutor(plan *managedForwardPlan, execute manag
 	if execute == nil {
 		return fmt.Errorf("端口转发执行器为空")
 	}
-	errs := append([]error(nil), plan.issues...)
-	type failedEntry struct {
-		entry      managedForwardPlanEntry
-		applyErr   error
-		cleanupErr error
-	}
-	var failed []failedEntry
 	for _, entry := range plan.entries {
 		spec := entry.spec.normalized()
 		if err := execute("apply", spec.tag, spec.listenPort, spec.portRanges, spec.protocols); err != nil {
 			wrapped := fmt.Errorf("应用%s %s端口转发失败: %w", entry.scope, spec.tag, err)
 			logger.Warning(wrapped)
-			var cleanupErr error
-			if err := execute("remove", spec.tag, spec.listenPort, spec.portRanges, spec.removeProtocols); err != nil {
-				cleanupErr = fmt.Errorf("清理失败的%s %s端口转发规则失败: %w", entry.scope, spec.tag, err)
+			// Each backend's apply operation replaces its own managed rules. Retry
+			// that operation directly: the general remove action also touches other
+			// backends and could discard still-working rules after an apply failure.
+			// Stop before touching later entries if recovery still fails; we cannot
+			// assume that a previous kernel/UFW state can be safely reconstructed.
+			if retryErr := execute("apply", spec.tag, spec.listenPort, spec.portRanges, spec.protocols); retryErr != nil {
+				retryErr = fmt.Errorf("重试应用%s %s端口转发失败，已停止应用后续规则: %w", entry.scope, spec.tag, retryErr)
+				logger.Warning(retryErr)
+				return errors.Join(errors.Join(plan.issues...), wrapped, retryErr)
 			}
-			failed = append(failed, failedEntry{entry: entry, applyErr: wrapped, cleanupErr: cleanupErr})
+			logger.Warning("managed port forwarding recovered on retry: ", entry.scope, " ", spec.tag)
 		}
 	}
-
-	for _, failure := range failed {
-		spec := failure.entry.spec.normalized()
-		if err := execute("apply", spec.tag, spec.listenPort, spec.portRanges, spec.protocols); err != nil {
-			retryErr := fmt.Errorf("重试应用%s %s端口转发失败: %w", failure.entry.scope, spec.tag, err)
-			logger.Warning(retryErr)
-			errs = append(errs, errors.Join(failure.applyErr, failure.cleanupErr, retryErr))
-			if cleanupErr := execute("remove", spec.tag, spec.listenPort, spec.portRanges, spec.removeProtocols); cleanupErr != nil {
-				errs = append(errs, fmt.Errorf("清理重试失败的%s %s端口转发规则失败: %w", failure.entry.scope, spec.tag, cleanupErr))
-			}
-			continue
-		}
-		logger.Warning("managed port forwarding recovered on retry: ", failure.entry.scope, " ", spec.tag)
-	}
-	return errors.Join(errs...)
+	return errors.Join(plan.issues...)
 }
 
 func reconcileManagedForwardPlan(plan *managedForwardPlan, apply func() error, prune func(*managedForwardPlan) error) error {

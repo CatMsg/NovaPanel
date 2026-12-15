@@ -7,6 +7,7 @@ export interface Msg {
   success: boolean
   msg: string
   obj: any | null
+  aggregateSourceFingerprint?: string
 }
 
 function _handleMsg(msg: any): void {
@@ -47,7 +48,7 @@ function _respToMsg(resp: any): Msg {
     return { success: true, msg: "", obj: null }
   } else if (isMsg(data)) {
     if (data.hasOwnProperty('success')) {
-        return { success: data.success, msg: data.msg, obj: data.obj || null }
+        return { success: data.success, msg: data.msg, obj: data.obj || null, aggregateSourceFingerprint: resp.headers?.['x-nova-aggregate-sources-fingerprint'] }
     } else {
         return data
     }

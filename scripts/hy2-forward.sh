@@ -424,8 +424,9 @@ rewrite_ufw_file() {
 
   tmp="$(mktemp)"
   if [[ -f "${file}" ]]; then
-    awk -v block="${block}" -v begin="${begin_marker}" -v end="${end_marker}" '
+    NOVAPANEL_UFW_BLOCK="${block}" awk -v begin="${begin_marker}" -v end="${end_marker}" '
       BEGIN {
+        block = ENVIRON["NOVAPANEL_UFW_BLOCK"]
         in_nat = 0
         skip = 0
         inserted = 0
