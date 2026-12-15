@@ -297,7 +297,7 @@ func TestNativeAcceptanceWorkflowIsolationAndReleaseGates(t *testing.T) {
 				if err := node.Decode(&job); err != nil {
 					t.Fatal(err)
 				}
-				if job.RunsOn != "ubuntu-latest" || job.If != "" || job.ContinueOnError || job.Permissions["contents"] != "read" {
+				if job.RunsOn != "ubuntu-24.04" || job.If != "" || job.ContinueOnError || job.Permissions["contents"] != "read" {
 					t.Fatalf("job %s must run unconditionally on its own hosted runner with read-only contents", tt.job)
 				}
 				for _, dependency := range job.Needs {
