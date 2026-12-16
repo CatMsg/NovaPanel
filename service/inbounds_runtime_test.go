@@ -616,8 +616,8 @@ func TestInboundRuntimeSaveInitialUsersAndRename(t *testing.T) {
 				renamed.Tag = "renamed"
 				db, svc := setupInboundRuntimeTest(t,
 					inboundRuntimeForwardCall(t, "apply", inbound),
-					inboundRuntimeForwardCall(t, "remove", inbound),
 					inboundRuntimeForwardCall(t, "apply", renamed),
+					inboundRuntimeForwardCall(t, "remove", inbound),
 				)
 				client := seedInboundRuntimeClient(t, db, 999, enabled)
 				if err := applyInboundRuntimeSave(t, db, svc, "new", inboundRuntimePayload(t, inbound), strconv.Itoa(int(client.Id))); err != nil {

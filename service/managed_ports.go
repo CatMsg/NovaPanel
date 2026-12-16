@@ -390,6 +390,20 @@ func syncManagedForwardSpecsUnderReadLock(oldSpec, newSpec managedForwardSpec, e
 		return nil
 	}
 
+	if oldSpec.active && oldSpec.tag == newSpec.tag {
+		// A same-tag panel/endpoint replacement must clear legacy copies on
+		// every supported backend before installing its new rule set.
+		if err := execute("remove", oldSpec.tag, oldSpec.listenPort, oldSpec.portRanges, oldSpec.removeProtocols); err != nil {
+			rollbackErr := execute("apply", oldSpec.tag, oldSpec.listenPort, oldSpec.portRanges, oldSpec.protocols)
+			return errors.Join(err, wrapManagedForwardCompensationError("restore previous managed port forwarding", oldSpec.tag, rollbackErr))
+		}
+		if err := execute("apply", newSpec.tag, newSpec.listenPort, newSpec.portRanges, newSpec.protocols); err != nil {
+			rollbackErr := execute("apply", oldSpec.tag, oldSpec.listenPort, oldSpec.portRanges, oldSpec.protocols)
+			return errors.Join(err, wrapManagedForwardCompensationError("restore previous managed port forwarding", oldSpec.tag, rollbackErr))
+		}
+		return nil
+	}
+
 	if err := execute("apply", newSpec.tag, newSpec.listenPort, newSpec.portRanges, newSpec.protocols); err != nil {
 		if oldSpec.active {
 			var cleanupErr error

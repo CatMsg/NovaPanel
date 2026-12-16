@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -313,6 +314,46 @@ func TestSyncManagedForwardSpecsRestoresOldTagWhenNewApplyFails(t *testing.T) {
 	}
 }
 
+func TestSyncManagedForwardSpecsRestoresSameTagWhenCleanupFails(t *testing.T) {
+	oldSpec := managedForwardSpec{tag: "same-tag", listenPort: 4100, ports: []int{4100}, protocols: []string{"tcp"}, active: true}
+	newSpec := managedForwardSpec{tag: "same-tag", listenPort: 4101, ports: []int{4101}, protocols: []string{"tcp"}, active: true}
+	removeErr := errors.New("old same-tag rules could not be cleared")
+	var calls []string
+	err := syncManagedForwardSpecsWithExecutor(oldSpec, newSpec, func(action, tag string, port int, _ []managedPortRange, _ []string) error {
+		calls = append(calls, fmt.Sprintf("%s:%s:%d", action, tag, port))
+		if action == "remove" {
+			return removeErr
+		}
+		return nil
+	})
+	if !errors.Is(err, removeErr) {
+		t.Fatalf("expected cleanup failure, got %v", err)
+	}
+	if want := []string{"remove:same-tag:4100", "apply:same-tag:4100"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("cleanup failure must restore the previous same-tag rule: got %v want %v", calls, want)
+	}
+}
+
+func TestSyncManagedForwardSpecsRestoresSameTagWhenNewApplyFails(t *testing.T) {
+	oldSpec := managedForwardSpec{tag: "same-tag", listenPort: 4100, ports: []int{4100}, protocols: []string{"tcp"}, active: true}
+	newSpec := managedForwardSpec{tag: "same-tag", listenPort: 4101, ports: []int{4101}, protocols: []string{"tcp"}, active: true}
+	applyErr := errors.New("new same-tag rule could not be applied")
+	var calls []string
+	err := syncManagedForwardSpecsWithExecutor(oldSpec, newSpec, func(action, tag string, port int, _ []managedPortRange, _ []string) error {
+		calls = append(calls, fmt.Sprintf("%s:%s:%d", action, tag, port))
+		if action == "apply" && port == newSpec.listenPort {
+			return applyErr
+		}
+		return nil
+	})
+	if !errors.Is(err, applyErr) {
+		t.Fatalf("expected new apply failure, got %v", err)
+	}
+	if want := []string{"remove:same-tag:4100", "apply:same-tag:4101", "apply:same-tag:4100"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("failed same-tag replacement must restore the previous rule: got %v want %v", calls, want)
+	}
+}
+
 func TestValidateManagedPanelPorts(t *testing.T) {
 	originalPorts := getSSHListenPorts()
 	t.Cleanup(func() {
@@ -452,16 +493,23 @@ func TestManagedPortForwardingReplaceHoldsReadLockUntilApplyFinishes(t *testing.
 		tag: "replace-lock-test", listenPort: 31002, ports: []int{31002},
 		protocols: []string{"tcp"}, active: true,
 	}
+	removeStarted := make(chan struct{})
 	applyStarted := make(chan struct{})
+	releaseRemove := make(chan struct{})
 	releaseApply := make(chan struct{})
-	var releaseApplyOnce sync.Once
+	var releaseRemoveOnce, releaseApplyOnce sync.Once
+	releaseRemoveGate := func() { releaseRemoveOnce.Do(func() { close(releaseRemove) }) }
 	releaseApplyGate := func() { releaseApplyOnce.Do(func() { close(releaseApply) }) }
 	defer func() {
+		releaseRemoveGate()
 		releaseApplyGate()
 	}()
 
 	execute := func(action, _ string, _ int, _ []managedPortRange, _ []string) error {
 		switch action {
+		case "remove":
+			close(removeStarted)
+			<-releaseRemove
 		case "apply":
 			close(applyStarted)
 			<-releaseApply
@@ -473,9 +521,9 @@ func TestManagedPortForwardingReplaceHoldsReadLockUntilApplyFinishes(t *testing.
 	mutationDone := make(chan error, 1)
 	go func() { mutationDone <- syncManagedForwardSpecsWithExecutor(oldSpec, newSpec, execute) }()
 	select {
-	case <-applyStarted:
+	case <-removeStarted:
 	case <-time.After(time.Second):
-		t.Fatal("replace did not begin applying the replacement rule")
+		t.Fatal("replace did not begin clearing previous backend rules")
 	}
 
 	rebuildAcquired := make(chan struct{})
@@ -491,6 +539,13 @@ func TestManagedPortForwardingReplaceHoldsReadLockUntilApplyFinishes(t *testing.
 			t.Fatalf("rebuild interleaved with port replacement during %s", stage)
 		case <-time.After(25 * time.Millisecond):
 		}
+	}
+	assertRebuildBlocked("legacy-rule cleanup")
+	releaseRemoveGate()
+	select {
+	case <-applyStarted:
+	case <-time.After(time.Second):
+		t.Fatal("replace did not continue to applying the new rule")
 	}
 	assertRebuildBlocked("new-rule application")
 	releaseApplyGate()
@@ -520,17 +575,24 @@ func TestManagedPortForwardingReplacementsAreSerialized(t *testing.T) {
 	firstNew := managedForwardSpec{tag: "serial-replace-test", listenPort: 31102, ports: []int{31102}, protocols: []string{"tcp"}, active: true}
 	secondOld := firstNew
 	secondNew := managedForwardSpec{tag: "serial-replace-test", listenPort: 31103, ports: []int{31103}, protocols: []string{"tcp"}, active: true}
+	firstRemoveStarted := make(chan struct{})
 	firstApplyStarted := make(chan struct{})
 	secondCommandStarted := make(chan struct{})
+	releaseFirstRemove := make(chan struct{})
 	releaseFirstApply := make(chan struct{})
-	var releaseApplyOnce, secondCommandOnce sync.Once
+	var releaseRemoveOnce, releaseApplyOnce, secondCommandOnce sync.Once
+	releaseRemove := func() { releaseRemoveOnce.Do(func() { close(releaseFirstRemove) }) }
 	releaseApply := func() { releaseApplyOnce.Do(func() { close(releaseFirstApply) }) }
 	defer func() {
+		releaseRemove()
 		releaseApply()
 	}()
 
 	firstExecutor := func(action, _ string, _ int, _ []managedPortRange, _ []string) error {
 		switch action {
+		case "remove":
+			close(firstRemoveStarted)
+			<-releaseFirstRemove
 		case "apply":
 			close(firstApplyStarted)
 			<-releaseFirstApply
@@ -544,9 +606,9 @@ func TestManagedPortForwardingReplacementsAreSerialized(t *testing.T) {
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- syncManagedForwardSpecsWithExecutor(firstOld, firstNew, firstExecutor) }()
 	select {
-	case <-firstApplyStarted:
+	case <-firstRemoveStarted:
 	case <-time.After(time.Second):
-		t.Fatal("first replacement did not start applying")
+		t.Fatal("first replacement did not start clearing old backend rules")
 	}
 	secondCallStarted := make(chan struct{})
 	secondDone := make(chan error, 1)
@@ -555,6 +617,17 @@ func TestManagedPortForwardingReplacementsAreSerialized(t *testing.T) {
 		secondDone <- syncManagedForwardSpecsWithExecutor(secondOld, secondNew, secondExecutor)
 	}()
 	<-secondCallStarted
+	select {
+	case <-secondCommandStarted:
+		t.Fatal("second replacement interleaved before the first cleared its old rule")
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseRemove()
+	select {
+	case <-firstApplyStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first replacement did not start applying the replacement rule")
+	}
 	select {
 	case <-secondCommandStarted:
 		t.Fatal("second replacement interleaved before the first applied its new rule")
