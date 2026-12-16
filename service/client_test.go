@@ -10,6 +10,8 @@ import (
 
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
+	"github.com/CatMsg/NovaPanel/logger"
+	"github.com/op/go-logging"
 )
 
 func TestValidateClientRateLimits(t *testing.T) {
@@ -171,6 +173,166 @@ func TestResetClientsSkipsInvalidScheduleAndResetsDueUsage(t *testing.T) {
 	}
 	if stored.NextReset != nextClientMonthlyReset(dueAt, location) {
 		t.Fatalf("following reset = %d, want next calendar month", stored.NextReset)
+	}
+}
+
+func TestMonthlyResetDoesNotReenableManuallyDisabledClients(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "client-reset-manual-disable.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	now := int64(1_800_000_000)
+	location, err := (&SettingService{}).getTimeLocationTx(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dueAt := nextClientMonthlyReset(now, location)
+	manual := model.Client{
+		Enable: false, ManualDisabled: true, Name: "manual-disable",
+		Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[41]`), Links: json.RawMessage(`[]`),
+		AutoReset: true, NextReset: dueAt, Up: 12, Down: 18, TotalUp: 30, TotalDown: 40,
+	}
+	automaticallyDisabled := model.Client{
+		Enable: false, Name: "quota-disable",
+		Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[42]`), Links: json.RawMessage(`[]`),
+		AutoReset: true, NextReset: dueAt, Up: 13, Down: 17, TotalUp: 31, TotalDown: 41,
+	}
+	if err := db.Create(&[]model.Client{manual, automaticallyDisabled}).Error; err != nil {
+		t.Fatal(err)
+	}
+	var reenabledInboundIDs []uint
+	if reenabledInboundIDs, _, err = (&ClientService{}).ResetClients(db, dueAt); err != nil {
+		t.Fatalf("reset due clients: %v", err)
+	}
+	if len(reenabledInboundIDs) != 1 || reenabledInboundIDs[0] != 42 {
+		t.Fatalf("re-enabled client inbound IDs = %v, want only quota-disabled client [42]", reenabledInboundIDs)
+	}
+	var savedManual, savedAutomatic model.Client
+	if err := db.Where("name = ?", manual.Name).First(&savedManual).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Where("name = ?", automaticallyDisabled.Name).First(&savedAutomatic).Error; err != nil {
+		t.Fatal(err)
+	}
+	if savedManual.Enable || !savedManual.ManualDisabled {
+		t.Fatalf("monthly reset changed manual disable state: enable=%v manual=%v", savedManual.Enable, savedManual.ManualDisabled)
+	}
+	if savedManual.Up != 0 || savedManual.Down != 0 || savedManual.TotalUp != 42 || savedManual.TotalDown != 58 {
+		t.Fatalf("manual client's usage was not reset and archived: up/down=%d/%d total=%d/%d", savedManual.Up, savedManual.Down, savedManual.TotalUp, savedManual.TotalDown)
+	}
+	if !savedAutomatic.Enable || savedAutomatic.ManualDisabled || savedAutomatic.Up != 0 || savedAutomatic.Down != 0 {
+		t.Fatalf("quota-disabled client was not restored normally: %+v", savedAutomatic)
+	}
+}
+
+func TestClientSaveTracksManualDisableTransitions(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "client-save-manual-disable.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	client := model.Client{
+		Enable: true, Name: "manual-toggle", Config: json.RawMessage(`{}`),
+		Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`),
+		AutoReset: true, NextReset: nextClientMonthlyReset(time.Now().Unix(), time.UTC),
+	}
+	if err := db.Create(&client).Error; err != nil {
+		t.Fatal(err)
+	}
+	save := func(client model.Client) error {
+		data, err := json.Marshal(client)
+		if err != nil {
+			return err
+		}
+		_, err = (&ClientService{}).Save(db, "edit", data, "")
+		return err
+	}
+	client.Enable = false
+	if err := save(client); err != nil {
+		t.Fatalf("manually disable client: %v", err)
+	}
+	var saved model.Client
+	if err := db.First(&saved, client.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !saved.ManualDisabled {
+		t.Fatal("manual disable was not recorded")
+	}
+	saved.Desc = "edited while disabled"
+	if err := save(saved); err != nil {
+		t.Fatalf("edit disabled client: %v", err)
+	}
+	if err := db.First(&saved, client.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !saved.ManualDisabled {
+		t.Fatal("unrelated edit cleared the manual disable state")
+	}
+	saved.Enable = true
+	if err := save(saved); err != nil {
+		t.Fatalf("manually re-enable client: %v", err)
+	}
+	if err := db.First(&saved, client.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if saved.ManualDisabled {
+		t.Fatal("manual disable state remained after the client was re-enabled")
+	}
+}
+
+func TestDepleteClientsBatchesTwoThousandMonthlyResetsAndDisables(t *testing.T) {
+	logger.InitLogger(logging.ERROR)
+	if err := database.InitDB(filepath.Join(t.TempDir(), "client-reset-large-batch.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	location, err := (&SettingService{}).getTimeLocationTx(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	dueAt := nextClientMonthlyReset(time.Now().AddDate(0, -2, 0).Unix(), location)
+	if dueAt >= now {
+		t.Fatalf("fixture monthly reset %d is not due before %d", dueAt, now)
+	}
+	monthly := make([]model.Client, 2000)
+	depleted := make([]model.Client, 2000)
+	for i := range monthly {
+		monthly[i] = model.Client{
+			Enable: true, Name: "monthly-" + strconv.Itoa(i), Config: json.RawMessage(`{}`),
+			Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`),
+			AutoReset: true, NextReset: dueAt, Up: 2, TotalUp: 3,
+		}
+		depleted[i] = model.Client{
+			Enable: true, Name: "depleted-" + strconv.Itoa(i), Config: json.RawMessage(`{}`),
+			Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`),
+			Volume: 1, Up: 2,
+		}
+	}
+	if err := db.CreateInBatches(&monthly, clientWriteBatchSize).Error; err != nil {
+		t.Fatalf("create monthly clients: %v", err)
+	}
+	if err := db.CreateInBatches(&depleted, clientWriteBatchSize).Error; err != nil {
+		t.Fatalf("create over-quota clients: %v", err)
+	}
+	if _, err := (&ClientService{}).DepleteClients(); err != nil {
+		t.Fatalf("run reset and depletion jobs: %v", err)
+	}
+	var monthlyCount, depletedCount int64
+	if err := db.Model(&model.Client{}).Where("name LIKE ? AND enable = true AND up = 0 AND next_reset > ?", "monthly-%", now).Count(&monthlyCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Client{}).Where("name LIKE ? AND enable = false", "depleted-%").Count(&depletedCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if monthlyCount != int64(len(monthly)) || depletedCount != int64(len(depleted)) {
+		t.Fatalf("large batch result: reset=%d/%d depleted=%d/%d", monthlyCount, len(monthly), depletedCount, len(depleted))
+	}
+	var disableChanges int64
+	if err := db.Model(&model.Changes{}).Where("actor = ? AND action = ?", "DepleteJob", "disable").Count(&disableChanges).Error; err != nil {
+		t.Fatal(err)
+	}
+	if disableChanges != int64(len(depleted)) {
+		t.Fatalf("large batch depletion change records = %d, want %d", disableChanges, len(depleted))
 	}
 }
 

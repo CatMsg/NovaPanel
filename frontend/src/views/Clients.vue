@@ -825,7 +825,7 @@
 <script lang="ts" setup>
 import Data from '@/store/modules/data'
 import { Client } from '@/types/clients'
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import { HumanReadable } from '@/plugins/utils'
 import { i18n } from '@/locales'
 import { useDisplay } from 'vuetify'
@@ -841,6 +841,23 @@ const QrCode = defineAsyncComponent(() => import('@/layouts/modals/QrCode.vue'))
 const Stats = defineAsyncComponent(() => import('@/layouts/modals/Stats.vue'))
 
 const { smAndDown } = useDisplay()
+
+let clientUsageInterval: ReturnType<typeof setInterval> | undefined
+const refreshClientUsage = () => {
+  if (document.visibilityState === 'visible') void Data().refreshClientUsage()
+}
+const refreshClientUsageOnVisibility = () => {
+  refreshClientUsage()
+}
+onMounted(() => {
+  refreshClientUsage()
+  clientUsageInterval = setInterval(refreshClientUsage, 15000)
+  document.addEventListener('visibilitychange', refreshClientUsageOnVisibility)
+})
+onUnmounted(() => {
+  if (clientUsageInterval) clearInterval(clientUsageInterval)
+  document.removeEventListener('visibilitychange', refreshClientUsageOnVisibility)
+})
 
 const clients = computed((): any[] => {
   return Data().clients

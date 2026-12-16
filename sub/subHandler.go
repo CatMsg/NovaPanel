@@ -144,11 +144,24 @@ func (s *SubHandler) aggregateHeaders(c *gin.Context) {
 	var usage aggregateUsage
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "clash":
-		_, usage, err = s.AggregateService.collectAggregateClashProxiesSnapshot(ctx, snapshot.Data)
+		var proxies []map[string]interface{}
+		proxies, usage, err = s.AggregateService.collectAggregateClashProxiesSnapshot(ctx, snapshot.Data)
+		if err == nil {
+			_, _, err = s.AggregateService.buildAggregateClashProxies(proxies, usage, snapshot.Data.clashConfig, snapshot.Data.updateInterval)
+		}
 	case "json":
-		_, _, usage, err = s.AggregateService.collectAggregateJSONOutboundsSnapshot(ctx, snapshot.Data)
+		var outbounds []map[string]interface{}
+		var tags []string
+		outbounds, tags, usage, err = s.AggregateService.collectAggregateJSONOutboundsSnapshot(ctx, snapshot.Data)
+		if err == nil {
+			_, _, err = s.AggregateService.buildAggregateJson(outbounds, tags, usage, snapshot.Data.jsonConfig, snapshot.Data.updateInterval)
+		}
 	default:
-		_, usage, err = s.AggregateService.collectAggregateLinksSnapshot(ctx, snapshot.Data)
+		var links []string
+		links, usage, err = s.AggregateService.collectAggregateLinksSnapshot(ctx, snapshot.Data)
+		if err == nil {
+			_, _, err = s.AggregateService.buildAggregatePlain(links, usage, snapshot.Data.encode, snapshot.Data.updateInterval)
+		}
 	}
 	if errors.Is(err, context.Canceled) {
 		return

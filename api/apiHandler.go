@@ -238,6 +238,8 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.ApiService.GetMieruStatus(c)
 	case "onlines":
 		a.ApiService.GetOnlines(c)
+	case "client-usage":
+		a.ApiService.GetClientUsage(c)
 	case "logs":
 		a.ApiService.GetLogs(c)
 	case "changes":

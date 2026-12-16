@@ -78,6 +78,10 @@ export default {
         }
 
         const blob = await response.blob()
+        const header = new TextDecoder().decode(await blob.slice(0, 16).arrayBuffer())
+        if (header !== 'SQLite format 3\0') {
+          throw new Error(i18n.global.t('main.backup.invalidFile'))
+        }
         const disposition = response.headers.get('content-disposition') || ''
         const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
         const quotedName = disposition.match(/filename="([^"]+)"/i)?.[1]
@@ -133,7 +137,8 @@ export default {
 
           const counts = checkMsg.obj || {}
           const summary = [
-            `用户：${counts.users ?? 0}`,
+            `客户端用户：${counts.clients ?? 0}`,
+            `管理员：${counts.users ?? 0}`,
             `入站：${counts.inbounds ?? 0}`,
             `出站：${counts.outbounds ?? 0}`,
             `节点：${counts.endpoints ?? 0}`,
@@ -141,7 +146,19 @@ export default {
             `受管端口：${counts.managed_port_entries ?? 0}`,
             `服务器集合：${counts.fleet_servers ?? 0}`,
           ].join('\n')
-          if (!window.confirm(`备份校验通过，将恢复以下数据：\n\n${summary}\n\n继续恢复吗？`)) return
+          const conflicts = Array.isArray(counts.restore_conflicts) ? counts.restore_conflicts : []
+          const conflictSummary = conflicts.map((conflict: { resource?: string; tag?: string; ports?: number[] }) => {
+            const resource = conflict.resource === 'inbound' ? '入站' : '节点'
+            const ports = Array.isArray(conflict.ports) ? conflict.ports.join('、') : ''
+            return `- ${resource}「${conflict.tag || '未命名'}」：SSH 端口 ${ports}`
+          }).join('\n')
+          const cleanupNotice = conflicts.length > 0
+            ? `\n\n以下 SSH 端口冲突项会在恢复时移除：\n${conflictSummary}\n与冲突入站关联的客户端绑定、订阅链接和受管端口规则也会一并清理。`
+            : ''
+          const sshCheckWarning = counts.ssh_conflict_check === true
+            ? ''
+            : `\n\n注意：${counts.ssh_conflict_check_error || '无法确认本机 SSH 监听端口，端口冲突清理未完成。'}`
+          if (!window.confirm(`备份校验通过，确认后将恢复以下数据：\n\n${summary}${cleanupNotice}${sshCheckWarning}\n\n继续恢复吗？`)) return
 
           this.control.visible = false
           const uploadMsg = await HttpUtils.post('api/importdb', formData, {

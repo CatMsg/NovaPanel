@@ -40,6 +40,92 @@ test('fleet loads status and renders billing-cycle traffic history', async ({ pa
   await expect(page.getByText('2 个采样点')).toBeVisible()
 })
 
+test('fleet ignores late logs and traffic history after the selected server changes', async ({ page }) => {
+  await installBaseMocks(page, true)
+  const trafficBudget = {
+    enabled: true, supported: true, limitBytes: 500000000000, reserveBytes: 0,
+    clientPoolBytes: 500000000000, usedBytes: 0, meteredRxBytes: 0,
+    meteredTxBytes: 0, offsetBytes: 0, accountingMode: 'tx', level: 'normal', blocked: false,
+  }
+  await page.route('**/api/fleet**', route => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: json({ servers: [
+      { id: 'la', name: 'LA North', url: 'https://la.example', enabled: true, reachable: true, core: { running: true }, trafficBudget },
+      { id: 'kr', name: 'KR South', url: 'https://kr.example', enabled: true, reachable: true, core: { running: true }, trafficBudget },
+    ] }),
+  }))
+
+  let finishLAHistory: () => void = () => {}
+  let markLAHistoryStarted: () => void = () => {}
+  const laHistoryStarted = new Promise<void>(resolve => { markLAHistoryStarted = resolve })
+  const releaseLAHistory = new Promise<void>(resolve => { finishLAHistory = resolve })
+  const history = (samples: number) => ({
+    periodStart: '2026-09-01T00:00:00Z', periodEnd: '2026-10-01T00:00:00Z',
+    samples: Array.from({ length: samples }, (_, index) => ({
+      dateTime: 1788220800 + index * 300, periodStart: 1788220800,
+      meteredRxBytes: index, meteredTxBytes: index, usedBytes: index,
+      clientPoolBytes: 500000000000, level: 'normal',
+    })),
+  })
+  await page.route('**/api/fleetTrafficHistory**', async route => {
+    const id = new URL(route.request().url()).searchParams.get('id')
+    if (id === 'la') {
+      markLAHistoryStarted()
+      await releaseLAHistory
+      await route.fulfill({ status: 200, contentType: 'application/json', body: json(history(1)) })
+      return
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: json(history(2)) })
+  })
+
+  let finishLALogs: () => void = () => {}
+  let markLALogsStarted: () => void = () => {}
+  const laLogsStarted = new Promise<void>(resolve => { markLALogsStarted = resolve })
+  const releaseLALogs = new Promise<void>(resolve => { finishLALogs = resolve })
+  await page.route('**/api/fleetAction', async route => {
+    const payload = new URLSearchParams(route.request().postData() ?? '')
+    const id = payload.get('id')
+    const action = payload.get('action')
+    if (action === 'logs' && id === 'la') {
+      markLALogsStarted()
+      await releaseLALogs
+      await route.fulfill({ status: 200, contentType: 'application/json', body: json(['late LA log']) })
+      return
+    }
+    const result = action === 'logs' ? ['current KR log'] : { state: 'idle' }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: json(result) })
+  })
+
+  await page.goto('/app/fleet')
+  const laCard = page.locator('.fleet-card').filter({ hasText: 'LA North' })
+  const krCard = page.locator('.fleet-card').filter({ hasText: 'KR South' })
+  await laCard.getByRole('button', { name: '详情' }).click()
+  await laHistoryStarted
+  let dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: '关闭' }).first().click()
+  await expect(dialog).toBeHidden()
+  await krCard.getByRole('button', { name: '详情' }).click()
+  dialog = page.getByRole('dialog')
+  await expect(dialog.getByText('2 个采样点')).toBeVisible()
+  finishLAHistory()
+  await expect(dialog.getByText('2 个采样点')).toBeVisible()
+  await expect(dialog.getByText('1 个采样点')).toHaveCount(0)
+
+  await dialog.getByRole('button', { name: '关闭' }).first().click()
+  await expect(dialog).toBeHidden()
+  await laCard.getByRole('button', { name: '日志' }).click()
+  await laLogsStarted
+  dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: '关闭' }).first().click()
+  await expect(dialog).toBeHidden()
+  await krCard.getByRole('button', { name: '日志' }).click()
+  dialog = page.getByRole('dialog')
+  await expect(dialog.getByText('current KR log')).toBeVisible()
+  finishLALogs()
+  await expect(dialog.getByText('current KR log')).toBeVisible()
+  await expect(dialog.getByText('late LA log')).toHaveCount(0)
+})
+
 test('fleet exposes remote inbound creation without template rollout or template requests', async ({ page }) => {
   await installBaseMocks(page, true)
   const templateRequests: string[] = []

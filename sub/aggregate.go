@@ -354,7 +354,7 @@ func (a *AggregateService) collectAggregateJSONOutboundsSnapshot(ctx context.Con
 			continue
 		}
 		if !structured {
-			links := aggregatePlainLinks(data)
+			links := aggregateValidPlainLinks(data)
 			if len(links) == 0 {
 				failedSources++
 				skipAggregateSource(ctx, sourceIndex, "empty")
@@ -381,6 +381,12 @@ func (a *AggregateService) collectAggregateJSONOutboundsSnapshot(ctx context.Con
 			skipAggregateSource(ctx, sourceIndex, "empty")
 			continue
 		}
+		sourceOutbounds = filterInvalidAggregateJSONOutbounds(sourceOutbounds)
+		if len(sourceOutbounds) == 0 {
+			failedSources++
+			skipAggregateSource(ctx, sourceIndex, "invalid")
+			continue
+		}
 		duplicate := aggregateHasExistingJSONNode(sourceOutbounds, seenNodes)
 		previousCount := len(outbounds)
 		if err := appendAggregateOutbounds(sourceOutbounds, sourceIndex, localDNSTags, &outbounds, &tags, seenNodes, seenTags); err != nil {
@@ -403,6 +409,26 @@ func (a *AggregateService) collectAggregateJSONOutboundsSnapshot(ctx context.Con
 		return nil, nil, aggregateUsage{}, common.NewError("no subscription outbounds found")
 	}
 	return outbounds, tags, usage, nil
+}
+
+func filterInvalidAggregateJSONOutbounds(outbounds []map[string]interface{}) []map[string]interface{} {
+	valid := make([]map[string]interface{}, 0, len(outbounds))
+	for _, outbound := range outbounds {
+		if outbound == nil {
+			continue
+		}
+		config := map[string]interface{}{"outbounds": []map[string]interface{}{outbound}}
+		raw, err := json.Marshal(config)
+		if err == nil {
+			_, err = service.ValidateSingBoxConfig(raw)
+		}
+		if err != nil {
+			logger.Warning("aggregate: skip invalid JSON outbound")
+			continue
+		}
+		valid = append(valid, outbound)
+	}
+	return valid
 }
 
 func aggregateJSONOutbounds(data string) ([]map[string]interface{}, bool, error) {
@@ -594,7 +620,7 @@ func appendAggregateOutbounds(sourceOutbounds []map[string]interface{}, sourceIn
 					changed = true
 				}
 			}
-			if resolver := strings.TrimSpace(asString(item.outbound["domain_resolver"])); resolver != "" {
+			if resolver := aggregateResolverTag(item.outbound["domain_resolver"]); resolver != "" {
 				if _, exists := localDNSTags[resolver]; !exists {
 					active[index] = false
 					changed = true
@@ -616,6 +642,13 @@ func appendAggregateOutbounds(sourceOutbounds []map[string]interface{}, sourceIn
 		*tags = append(*tags, asString(item.outbound["tag"]))
 	}
 	return nil
+}
+
+func aggregateResolverTag(value interface{}) string {
+	if resolver, ok := value.(map[string]interface{}); ok {
+		return strings.TrimSpace(asString(resolver["server"]))
+	}
+	return strings.TrimSpace(asString(value))
 }
 
 func uniqueAggregateTag(tag string, sourceIndex int, usedTags, reserved map[string]struct{}) string {
@@ -693,13 +726,7 @@ func clashProxiesFromSource(data string) ([]map[string]interface{}, error) {
 }
 
 func (a *AggregateService) clashProxiesFromPlainSource(data string) ([]map[string]interface{}, error) {
-	links := make([]string, 0)
-	for _, line := range strings.Split(data, "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" && !strings.HasPrefix(line, "#") {
-			links = append(links, line)
-		}
-	}
+	links := aggregateValidPlainLinks(data)
 	if len(links) == 0 {
 		return nil, common.NewError("no subscription links found")
 	}
@@ -707,11 +734,21 @@ func (a *AggregateService) clashProxiesFromPlainSource(data string) ([]map[strin
 	if err != nil {
 		return nil, err
 	}
+	if outbounds == nil || len(*outbounds) == 0 {
+		return nil, common.NewError("no supported subscription links found")
+	}
 	result, err := a.ClashService.ConvertToClashMeta(outbounds, basicClashConfig)
 	if err != nil {
 		return nil, err
 	}
-	return clashProxiesFromSource(result)
+	proxies, err := clashProxiesFromSource(result)
+	if err != nil {
+		return nil, err
+	}
+	if len(proxies) == 0 {
+		return nil, common.NewError("no clash proxies found")
+	}
+	return proxies, nil
 }
 
 func (a *AggregateService) aggregateHeaders(usage aggregateUsage, updateInterval int) []string {

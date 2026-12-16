@@ -1,6 +1,8 @@
 package app
 
 import (
+	"errors"
+	"fmt"
 	"log"
 	"sync"
 
@@ -27,6 +29,7 @@ type APP struct {
 	subServer       *sub.Server
 	cronJob         *cronjob.CronJob
 	core            *core.Core
+	runtimeSettings map[string]string
 }
 
 func NewApp() *APP {
@@ -81,6 +84,7 @@ func (a *APP) Start() (startErr error) {
 	developmentSafeMode := config.IsDevelopmentSafeMode()
 	defer func() {
 		if startErr == nil {
+			a.recordRuntimeSettings()
 			return
 		}
 		for i := len(cleanup) - 1; i >= 0; i-- {
@@ -228,8 +232,46 @@ func (a *APP) initLog() {
 }
 
 func (a *APP) RestartApp() error {
+	previousSettings := cloneStringSettings(a.runtimeSettings)
+	attemptedSettings, snapshotErr := a.SettingService.GetPanelRestartSettings()
+	if snapshotErr != nil {
+		logger.Warning("capture listener settings before restart failed:", snapshotErr)
+	}
 	a.Stop()
-	return a.Start()
+	if err := a.Start(); err == nil {
+		return nil
+	} else if snapshotErr != nil || len(previousSettings) == 0 || len(attemptedSettings) == 0 {
+		return err
+	} else {
+		startErr := err
+		if rollbackErr := a.SettingService.RestorePanelRestartSettingsIfUnchanged(attemptedSettings, previousSettings); rollbackErr != nil {
+			return errors.Join(startErr, fmt.Errorf("restore previous listener settings: %w", rollbackErr))
+		}
+		if retryErr := a.Start(); retryErr != nil {
+			return errors.Join(startErr, fmt.Errorf("restart after restoring previous listener settings: %w", retryErr))
+		}
+		return fmt.Errorf("restart with new settings failed; previous listener settings were restored and service restarted: %w", startErr)
+	}
+}
+
+func (a *APP) recordRuntimeSettings() {
+	settings, err := a.SettingService.GetPanelRestartSettings()
+	if err != nil {
+		logger.Warning("capture active listener settings failed:", err)
+		return
+	}
+	a.runtimeSettings = settings
+}
+
+func cloneStringSettings(source map[string]string) map[string]string {
+	if len(source) == 0 {
+		return nil
+	}
+	copy := make(map[string]string, len(source))
+	for key, value := range source {
+		copy[key] = value
+	}
+	return copy
 }
 
 func (a *APP) GetCore() *core.Core {

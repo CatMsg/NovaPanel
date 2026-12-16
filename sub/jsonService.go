@@ -565,7 +565,8 @@ func (j *JsonService) addOthersWithConfig(jsonConfig *map[string]interface{}, ot
 		rules := append(rules_start, settingRules...)
 		route["rules"] = append(rules, rules_end...)
 	}
-	if defaultDomainResolver, ok := othersJson["default_domain_resolver"].(string); ok {
+	switch defaultDomainResolver := othersJson["default_domain_resolver"].(type) {
+	case string, map[string]interface{}:
 		route["default_domain_resolver"] = defaultDomainResolver
 	}
 	(*jsonConfig)["route"] = route

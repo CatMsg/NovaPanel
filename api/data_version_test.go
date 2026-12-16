@@ -190,6 +190,35 @@ func TestLoadDataStableCacheAndEqualCursor(t *testing.T) {
 	}
 }
 
+func TestGetClientUsageReturnsCurrentCountersWithoutFullClientData(t *testing.T) {
+	a := setupDataVersionTest(t)
+	clients := []model.Client{
+		{Name: "usage-one", Up: 123, Down: 456},
+		{Name: "usage-two", Up: 789, Down: 321},
+	}
+	if err := database.GetDB().Create(&clients).Error; err != nil {
+		t.Fatal(err)
+	}
+	c, recorder := dataVersionContext("http://example.com/api/client-usage")
+	a.GetClientUsage(c)
+	var response struct {
+		Success bool                          `json:"success"`
+		Obj     []service.ClientUsageSnapshot `json:"obj"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode client usage response: %v; body=%s", err, recorder.Body.String())
+	}
+	if !response.Success || len(response.Obj) != 2 {
+		t.Fatalf("client usage response: success=%v rows=%#v", response.Success, response.Obj)
+	}
+	if response.Obj[0].ID != clients[0].Id || response.Obj[0].Up != 123 || response.Obj[0].Down != 456 {
+		t.Fatalf("first usage snapshot = %+v", response.Obj[0])
+	}
+	if strings.Contains(recorder.Body.String(), "usage-one") || strings.Contains(recorder.Body.String(), "name") {
+		t.Fatalf("usage endpoint returned full client fields: %s", recorder.Body.String())
+	}
+}
+
 func TestCreatedAutoResetClientCanBeLoadedAndEdited(t *testing.T) {
 	a := setupDataVersionTest(t)
 	db := database.GetDB()

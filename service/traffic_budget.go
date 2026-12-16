@@ -33,6 +33,18 @@ const (
 	trafficBudgetUncertainKey     = "trafficBudgetAccountingUncertain"
 )
 
+func isTrafficBudgetRuntimeStateSetting(key string) bool {
+	switch key {
+	case "trafficBudgetPeriodStart", "trafficBudgetAccumulatedRx", "trafficBudgetAccumulatedTx",
+		"trafficBudgetLastRx", "trafficBudgetLastTx", "trafficBudgetLastInterface",
+		trafficBudgetCycleIdentityKey, trafficBudgetBootIDKey, trafficBudgetIfIndexKey,
+		trafficBudgetSampleTimeKey, trafficBudgetUncertainKey:
+		return true
+	default:
+		return false
+	}
+}
+
 var (
 	trafficBudgetMu               sync.Mutex
 	trafficBudgetBlocked          atomic.Bool
@@ -577,7 +589,10 @@ func trafficBudgetPeriod(now time.Time, day, hour int, loc *time.Location) (time
 	local := now.In(loc)
 	current := trafficBudgetBoundary(local.Year(), local.Month(), day, hour, loc)
 	if local.Before(current) {
-		prev := local.AddDate(0, -1, 0)
+		// Subtracting a month from a date late in a 29/30/31-day month can
+		// normalize back into the same month. Start from the first day so the
+		// previous calendar month is selected before clamping its billing day.
+		prev := time.Date(local.Year(), local.Month(), 1, 0, 0, 0, 0, loc).AddDate(0, -1, 0)
 		current = trafficBudgetBoundary(prev.Year(), prev.Month(), day, hour, loc)
 	}
 	nextMonth := time.Date(current.Year(), current.Month()+1, 1, 0, 0, 0, 0, loc)

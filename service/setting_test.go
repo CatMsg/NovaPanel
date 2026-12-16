@@ -20,6 +20,7 @@ import (
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
 	"github.com/CatMsg/NovaPanel/internal/testutil"
+	"gorm.io/gorm"
 )
 
 func TestSettingServiceFileExistsStrict(t *testing.T) {
@@ -646,6 +647,87 @@ func TestTimeLocationValidationRejectsInvalidZones(t *testing.T) {
 	}
 }
 
+func TestChangingTimeLocationReschedulesMonthlyClientsWithoutResettingUsage(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "time-location-client-resets.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	oldReset := nextClientMonthlyReset(now, shanghai)
+	clients := []model.Client{
+		{
+			Enable: true, Name: "enabled-monthly", AutoReset: true, NextReset: oldReset,
+			Up: 12, Down: 34, TotalUp: 56, TotalDown: 78,
+		},
+		{
+			Enable: false, ManualDisabled: true, Name: "disabled-monthly", AutoReset: true, NextReset: oldReset,
+			Up: 21, Down: 43, TotalUp: 65, TotalDown: 87,
+		},
+		{
+			Enable: true, Name: "delayed-monthly", AutoReset: true, DelayStart: true, NextReset: 0,
+			Up: 9, Down: 8, TotalUp: 7, TotalDown: 6,
+		},
+	}
+	if err := db.Create(&clients).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	var changed map[string]string
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		changed, _, err = (&SettingService{}).persistSettingsTx(tx, map[string]string{"timeLocation": "UTC"})
+		return err
+	}); err != nil {
+		t.Fatalf("save panel timezone: %v", err)
+	}
+	if changed["timeLocation"] != "UTC" {
+		t.Fatalf("changed timezone settings = %#v", changed)
+	}
+	var saved []model.Client
+	if err := db.Order("name ASC").Find(&saved).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(saved) != 3 {
+		t.Fatalf("saved client count = %d, want 3", len(saved))
+	}
+	var commonReset int64
+	for _, client := range saved {
+		switch client.Name {
+		case "enabled-monthly", "disabled-monthly":
+			if !isClientMonthlyReset(client.NextReset, time.UTC) || client.NextReset <= time.Now().Unix() {
+				t.Fatalf("client %q has invalid persisted UTC reset time %d", client.Name, client.NextReset)
+			}
+			if client.NextReset == oldReset {
+				t.Fatalf("client %q retained its old timezone reset %s", client.Name, time.Unix(client.NextReset, 0))
+			}
+			if commonReset == 0 {
+				commonReset = client.NextReset
+			} else if client.NextReset != commonReset {
+				t.Fatalf("monthly clients received different reset times: %d and %d", commonReset, client.NextReset)
+			}
+		case "delayed-monthly":
+			if client.NextReset != 0 {
+				t.Fatalf("delayed client's reset schedule changed to %d", client.NextReset)
+			}
+		default:
+			t.Fatalf("unexpected saved client %q", client.Name)
+		}
+	}
+	for _, want := range clients {
+		var got model.Client
+		if err := db.Where("name = ?", want.Name).First(&got).Error; err != nil {
+			t.Fatal(err)
+		}
+		if got.Up != want.Up || got.Down != want.Down || got.TotalUp != want.TotalUp || got.TotalDown != want.TotalDown {
+			t.Fatalf("timezone change altered usage for %q: up/down=%d/%d total=%d/%d", got.Name, got.Up, got.Down, got.TotalUp, got.TotalDown)
+		}
+	}
+}
+
 func TestGetAllSettingHidesTrafficBudgetCycleIdentity(t *testing.T) {
 	if err := database.InitDB(filepath.Join(t.TempDir(), "traffic-budget-internal-setting.db")); err != nil {
 		t.Fatal(err)
@@ -663,6 +745,115 @@ func TestGetAllSettingHidesTrafficBudgetCycleIdentity(t *testing.T) {
 	}
 	if _, exists := (*settings)[trafficBudgetCycleIdentityKey]; exists {
 		t.Fatal("internal traffic budget cycle identity was exposed in panel settings")
+	}
+}
+
+func TestGetAllSettingHidesAndSaveIgnoresTrafficBudgetRuntimeState(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "traffic-budget-runtime-state.db")); err != nil {
+		t.Fatal(err)
+	}
+	svc := &SettingService{}
+	if _, err := svc.GetAllSetting(); err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]string{
+		"trafficBudgetPeriodStart":    "100",
+		"trafficBudgetAccumulatedRx":  "200",
+		"trafficBudgetAccumulatedTx":  "300",
+		"trafficBudgetLastRx":         "400",
+		"trafficBudgetLastTx":         "500",
+		"trafficBudgetLastInterface":  "eth0",
+		trafficBudgetCycleIdentityKey: "v1|31|8|Asia/Shanghai",
+		trafficBudgetBootIDKey:        "boot-id",
+		trafficBudgetIfIndexKey:       "2",
+		trafficBudgetSampleTimeKey:    "600",
+		trafficBudgetUncertainKey:     "true",
+	}
+	for key, value := range values {
+		if err := svc.saveSetting(key, value); err != nil {
+			t.Fatalf("seed %s: %v", key, err)
+		}
+	}
+
+	settings, err := svc.GetAllSetting()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key := range values {
+		if _, exists := (*settings)[key]; exists {
+			t.Errorf("internal traffic-budget field %s was returned to the settings page", key)
+		}
+	}
+
+	for key, value := range values {
+		if err := svc.SaveValuesAtomic(map[string]string{key: "stale-value"}); err != nil {
+			t.Errorf("ignore stale write to %s: %v", key, err)
+			continue
+		}
+		var stored string
+		if err := database.GetDB().Raw("SELECT value FROM settings WHERE key = ?", key).Scan(&stored).Error; err != nil {
+			t.Errorf("read back %s: %v", key, err)
+			continue
+		}
+		if stored != value {
+			t.Errorf("stale write changed %s to %q, want %q", key, stored, value)
+		}
+	}
+}
+
+func TestSettingsPreflightAndSaveRejectInvalidTLSKeyPairs(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "setting-invalid-tls.db")); err != nil {
+		t.Fatal(err)
+	}
+	settings := &SettingService{}
+	if _, err := settings.GetAllSetting(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certOne, keyOne := filepath.Join(dir, "one.crt"), filepath.Join(dir, "one.key")
+	certTwo, keyTwo := filepath.Join(dir, "two.crt"), filepath.Join(dir, "two.key")
+	if err := writeSelfSignedCert(certOne, keyOne, "panel-one.example"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSelfSignedCert(certTwo, keyTwo, "panel-two.example"); err != nil {
+		t.Fatal(err)
+	}
+	service := &ConfigService{}
+	for _, tc := range []struct {
+		name     string
+		settings map[string]string
+	}{
+		{name: "mismatched key", settings: map[string]string{"webCertFile": certOne, "webKeyFile": keyTwo}},
+		{name: "certificate without key", settings: map[string]string{"webCertFile": certOne}},
+		{name: "key without certificate", settings: map[string]string{"webKeyFile": keyOne}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(tc.settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report, err := service.PreflightSave("settings", "set", data, "", "localhost"); err == nil || report == nil || report.Valid {
+				t.Fatalf("preflight accepted invalid TLS pair: report=%+v err=%v", report, err)
+			}
+			if _, changed, err := service.Save("settings", "set", data, "", "test", "localhost"); err == nil || changed {
+				t.Fatalf("save accepted invalid TLS pair: changed=%v err=%v", changed, err)
+			}
+			stored, err := settings.GetAllSetting()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (*stored)["webCertFile"] != "" || (*stored)["webKeyFile"] != "" {
+				t.Fatalf("invalid TLS settings were persisted: cert=%q key=%q", (*stored)["webCertFile"], (*stored)["webKeyFile"])
+			}
+		})
+	}
+
+	valid, err := json.Marshal(map[string]string{"webCertFile": certOne, "webKeyFile": keyOne})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report, err := service.PreflightSave("settings", "set", valid, "", "localhost"); err != nil || report == nil || !report.Valid {
+		t.Fatalf("preflight rejected a matching TLS pair: report=%+v err=%v", report, err)
 	}
 }
 

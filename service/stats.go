@@ -156,7 +156,7 @@ func persistStatsBatch(stats []model.Stats, enableTraffic bool, acknowledge func
 		if !enableTraffic {
 			return nil
 		}
-		return tx.Create(&stats).Error
+		return tx.CreateInBatches(&stats, smallRecordWriteBatchSize).Error
 	})
 	if err != nil {
 		return err

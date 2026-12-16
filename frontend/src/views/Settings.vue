@@ -247,6 +247,7 @@ import { push } from 'notivue'
 import { useDisplay } from 'vuetify'
 import Data from '@/store/modules/data'
 import { appendUrlPathSegment } from '@/utils/url'
+import { changedSettings } from '@/utils/settingChanges'
 
 const SubJsonExtVue = defineAsyncComponent(() => import('@/components/SubJsonExt.vue'))
 const SubClashExtVue = defineAsyncComponent(() => import('@/components/SubClashExt.vue'))
@@ -355,12 +356,13 @@ const setData = (data: any) => {
 const save = async () => {
   loading.value = true
   autoFillSubDomain()
-  const preflight = await Data().preflightSave('settings', 'set', settings.value)
+  const valuesToSave = changedSettings(settings.value, oldSettings.value)
+  const preflight = await Data().preflightSave('settings', 'set', valuesToSave)
   if (!preflight || preflight.changed === false) {
     loading.value = false
     return
   }
-  const msg = await HttpUtils.post('api/save', { object: 'settings', action: 'set', data: JSON.stringify(settings.value) })
+  const msg = await HttpUtils.post('api/save', { object: 'settings', action: 'set', data: JSON.stringify(valuesToSave) })
   if (msg.success) {
     push.success({
       title: i18n.global.t('success'),

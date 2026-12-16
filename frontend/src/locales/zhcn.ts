@@ -107,6 +107,7 @@ export default {
     backup: {
       title: "备份与恢复",
       backup: "下载备份",
+      invalidFile: "下载的文件不是有效的 NovaPanel SQLite 备份。",
       restore: "恢复备份",
       exclStats: "排除图表数据",
       exclChanges: "排除变更数据",

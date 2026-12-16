@@ -635,6 +635,11 @@ func (a *ApiService) GetOnlines(c *gin.Context) {
 	jsonObj(c, onlines, err)
 }
 
+func (a *ApiService) GetClientUsage(c *gin.Context) {
+	usage, err := a.ClientService.GetUsageSnapshot()
+	jsonObj(c, usage, err)
+}
+
 func (a *ApiService) GetLogs(c *gin.Context) {
 	count := c.Query("c")
 	level := c.Query("l")
@@ -661,7 +666,8 @@ func (a *ApiService) GetDb(c *gin.Context) {
 	exclude := c.Query("exclude")
 	dbPath, cleanup, err := database.CreateDBBackup(exclude)
 	if err != nil {
-		jsonMsg(c, "", err)
+		logger.Error("create database backup failed:", err)
+		c.AbortWithStatusJSON(http.StatusInternalServerError, Msg{Success: false, Msg: "failed to create database backup"})
 		return
 	}
 	defer cleanup()

@@ -64,6 +64,7 @@ interface LoadLifecycle {
 }
 
 const loadLifecycles = new WeakMap<object, LoadLifecycle>()
+const clientUsageRequestVersions = new WeakMap<object, number>()
 
 const getLoadLifecycle = (store: object): LoadLifecycle => {
   let lifecycle = loadLifecycles.get(store)
@@ -121,6 +122,26 @@ const Data = defineStore('Data', {
           this.setNewData(payload, true)
         }
       }
+    },
+    async refreshClientUsage() {
+      const lifecycle = getLoadLifecycle(this)
+      const loadVersion = lifecycle.requestVersion
+      const requestVersion = (clientUsageRequestVersions.get(this) ?? 0) + 1
+      clientUsageRequestVersions.set(this, requestVersion)
+      const msg = await HttpUtils.get('api/client-usage')
+      if (!msg.success || !Array.isArray(msg.obj)) return
+      if (clientUsageRequestVersions.get(this) !== requestVersion || lifecycle.requestVersion !== loadVersion) return
+
+      const usageById = new Map<number, { up: number; down: number }>()
+      for (const row of msg.obj) {
+        if (!row || !Number.isSafeInteger(row.id) || typeof row.up !== 'number' || typeof row.down !== 'number') continue
+        if (!Number.isFinite(row.up) || !Number.isFinite(row.down)) continue
+        usageById.set(row.id, { up: row.up, down: row.down })
+      }
+      this.clients = this.clients.map((client) => {
+        const usage = client.id == null ? undefined : usageById.get(client.id)
+        return usage ? { ...client, up: usage.up, down: usage.down } : client
+      })
     },
     setNewData(data: LoadDataPayload, isFullLoad = false) {
       const lifecycle = getLoadLifecycle(this)

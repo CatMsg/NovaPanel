@@ -57,99 +57,156 @@ func requireDetectedSSHPortsForRestore(sshPorts []int, detectErr error) ([]int, 
 }
 
 func pruneInboundConflictsBySSHPorts(sshPorts []int) error {
-	if len(sshPorts) == 0 || GetDB() == nil {
-		return nil
-	}
+	_, err := pruneInboundConflictsBySSHPortsInDB(GetDB(), sshPorts)
+	return err
+}
 
+type restorePortConflict struct {
+	Resource string `json:"resource"`
+	Tag      string `json:"tag"`
+	Ports    []int  `json:"ports"`
+}
+
+func cleanupRestorePortConflictsInDB(db *gorm.DB, sshPorts []int) ([]restorePortConflict, error) {
+	if len(sshPorts) == 0 || db == nil {
+		return []restorePortConflict{}, nil
+	}
+	conflicts := make([]restorePortConflict, 0)
+	inboundConflicts, err := pruneInboundConflictsBySSHPortsInDB(db, sshPorts)
+	if err != nil {
+		return nil, err
+	}
+	conflicts = append(conflicts, inboundConflicts...)
+	endpointConflicts, err := pruneEndpointConflictsBySSHPortsInDB(db, sshPorts)
+	if err != nil {
+		return nil, err
+	}
+	conflicts = append(conflicts, endpointConflicts...)
+	return conflicts, nil
+}
+
+func sshPortSet(sshPorts []int) map[int]struct{} {
 	sshSet := make(map[int]struct{}, len(sshPorts))
 	for _, port := range sshPorts {
-		if port < 1 || port > 65535 {
-			continue
+		if port >= 1 && port <= 65535 {
+			sshSet[port] = struct{}{}
 		}
-		sshSet[port] = struct{}{}
 	}
+	return sshSet
+}
+
+func conflictingSSHPorts(ranges []restorePortRange, sshPorts []int) []int {
+	sshSet := sshPortSet(sshPorts)
+	var conflicts []int
+	for port := range sshSet {
+		for _, item := range ranges {
+			if port >= item.start && port <= item.end {
+				conflicts = append(conflicts, port)
+				break
+			}
+		}
+	}
+	sort.Ints(conflicts)
+	return conflicts
+}
+
+func pruneInboundConflictsBySSHPortsInDB(db *gorm.DB, sshPorts []int) ([]restorePortConflict, error) {
+	if len(sshPorts) == 0 || db == nil {
+		return []restorePortConflict{}, nil
+	}
+	sshSet := sshPortSet(sshPorts)
 	if len(sshSet) == 0 {
-		return nil
+		return []restorePortConflict{}, nil
 	}
 
-	var inbounds []model.Inbound
-	removedTags := make([]string, 0)
-	err := WithRetryTx(5, 150*time.Millisecond, func(tx *gorm.DB) error {
-		if err := tx.Model(model.Inbound{}).Find(&inbounds).Error; err != nil {
-			return err
-		}
-		for _, inbound := range inbounds {
-			ranges, ok, err := collectInboundPortRangesForRestore(&inbound)
-			if err != nil {
-				logger.Warning("skip inbound restore conflict check failed: ", err)
-				continue
-			}
-			if !ok || !hasPortRangeConflict(ranges, sshSet) {
-				continue
-			}
-			if err := removeInboundFromRestoreTx(tx, &inbound); err != nil {
+	var conflicts []restorePortConflict
+	err := RetryOnLocked(5, 150*time.Millisecond, func() error {
+		return db.Transaction(func(tx *gorm.DB) error {
+			var inbounds []model.Inbound
+			if err := tx.Model(model.Inbound{}).Find(&inbounds).Error; err != nil {
 				return err
 			}
-			removedTags = append(removedTags, inbound.Tag)
-		}
-		return nil
+			for _, inbound := range inbounds {
+				ranges, ok, err := collectInboundPortRangesForRestore(&inbound)
+				if err != nil {
+					logger.Warning("skip inbound restore conflict check failed: ", err)
+					continue
+				}
+				ports := conflictingSSHPorts(ranges, sshPorts)
+				if !ok || len(ports) == 0 {
+					continue
+				}
+				if err := removeInboundFromRestoreTx(tx, &inbound); err != nil {
+					return err
+				}
+				conflicts = append(conflicts, restorePortConflict{Resource: "inbound", Tag: inbound.Tag, Ports: ports})
+			}
+			return nil
+		})
 	})
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if len(conflicts) > 0 {
+		tags := make([]string, 0, len(conflicts))
+		for _, item := range conflicts {
+			tags = append(tags, item.Tag)
+		}
+		logger.Info("removed conflicted inbounds during restore: ", strings.Join(tags, ","))
+	}
+	return conflicts, nil
+}
+
+func pruneEndpointConflictsBySSHPortsInDB(db *gorm.DB, sshPorts []int) ([]restorePortConflict, error) {
+	if len(sshPorts) == 0 || db == nil {
+		return []restorePortConflict{}, nil
+	}
+	sshSet := sshPortSet(sshPorts)
+	if len(sshSet) == 0 {
+		return []restorePortConflict{}, nil
 	}
 
-	if len(removedTags) > 0 {
-		logger.Info("removed conflicted inbounds during restore: ", strings.Join(removedTags, ","))
+	var conflicts []restorePortConflict
+	err := RetryOnLocked(5, 150*time.Millisecond, func() error {
+		return db.Transaction(func(tx *gorm.DB) error {
+			var endpoints []model.Endpoint
+			if err := tx.Model(model.Endpoint{}).Find(&endpoints).Error; err != nil {
+				return err
+			}
+			for _, endpoint := range endpoints {
+				ranges, ok, err := collectEndpointPortRangesForRestore(&endpoint)
+				if err != nil {
+					logger.Warning("skip endpoint restore conflict check failed: ", err)
+					continue
+				}
+				ports := conflictingSSHPorts(ranges, sshPorts)
+				if !ok || len(ports) == 0 {
+					continue
+				}
+				if err := removeEndpointFromRestoreTx(tx, &endpoint); err != nil {
+					return err
+				}
+				conflicts = append(conflicts, restorePortConflict{Resource: "endpoint", Tag: endpoint.Tag, Ports: ports})
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if len(conflicts) > 0 {
+		tags := make([]string, 0, len(conflicts))
+		for _, item := range conflicts {
+			tags = append(tags, item.Tag)
+		}
+		logger.Info("removed conflicted endpoints during restore: ", strings.Join(tags, ","))
+	}
+	return conflicts, nil
 }
 
 func pruneEndpointConflictsBySSHPorts(sshPorts []int) error {
-	if len(sshPorts) == 0 || GetDB() == nil {
-		return nil
-	}
-
-	sshSet := make(map[int]struct{}, len(sshPorts))
-	for _, port := range sshPorts {
-		if port < 1 || port > 65535 {
-			continue
-		}
-		sshSet[port] = struct{}{}
-	}
-	if len(sshSet) == 0 {
-		return nil
-	}
-
-	var endpoints []model.Endpoint
-	removedTags := make([]string, 0)
-	err := WithRetryTx(5, 150*time.Millisecond, func(tx *gorm.DB) error {
-		if err := tx.Model(model.Endpoint{}).Find(&endpoints).Error; err != nil {
-			return err
-		}
-		for _, endpoint := range endpoints {
-			ranges, ok, err := collectEndpointPortRangesForRestore(&endpoint)
-			if err != nil {
-				logger.Warning("skip endpoint restore conflict check failed: ", err)
-				continue
-			}
-			if !ok || !hasPortRangeConflict(ranges, sshSet) {
-				continue
-			}
-			if err := removeEndpointFromRestoreTx(tx, &endpoint); err != nil {
-				return err
-			}
-			removedTags = append(removedTags, endpoint.Tag)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	if len(removedTags) > 0 {
-		logger.Info("removed conflicted endpoints during restore: ", strings.Join(removedTags, ","))
-	}
-	return nil
+	_, err := pruneEndpointConflictsBySSHPortsInDB(GetDB(), sshPorts)
+	return err
 }
 
 type restorePortRange struct {

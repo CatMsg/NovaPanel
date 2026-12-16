@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/CatMsg/NovaPanel/core"
@@ -227,6 +228,104 @@ func TestTrafficBudgetPeriodClampsMonthEnd(t *testing.T) {
 	if !start.Equal(wantStart) || !end.Equal(wantEnd) {
 		t.Fatalf("January period = %v -> %v, want %v -> %v", start, end, wantStart, wantEnd)
 	}
+}
+
+func TestTrafficBudgetPeriodAlwaysContainsNowForShortMonths(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, day := range []int{1, 28, 29, 30, 31} {
+		t.Run(strconv.Itoa(day), func(t *testing.T) {
+			start := time.Date(2027, time.January, 1, 0, 0, 0, 0, loc)
+			end := time.Date(2029, time.January, 1, 0, 0, 0, 0, loc)
+			for now := start; now.Before(end); now = now.Add(time.Hour) {
+				periodStart, periodEnd := trafficBudgetPeriod(now, day, 8, loc)
+				if periodStart.After(now) || !now.Before(periodEnd) || !periodStart.Before(periodEnd) {
+					t.Fatalf("billing period does not contain %v: %v -> %v", now, periodStart, periodEnd)
+				}
+			}
+		})
+	}
+}
+
+func TestTrafficBudgetDoesNotClearProtectionBeforeClampedMonthEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loc, err := time.LoadLocation("Asia/Shanghai")
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Date(2027, time.March, 28, 23, 59, 40, 0, loc)
+		time.Sleep(time.Until(start))
+		if err := database.InitDB(filepath.Join(t.TempDir(), "traffic-budget-short-month.db")); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = database.CloseDB() })
+		settings := &SettingService{}
+		if _, err := settings.GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+
+		oldSupported, oldReader, oldIdentity := trafficBudgetRuntimeSupported, trafficBudgetCounterReader, trafficBudgetIdentityReader
+		oldStop, oldRestore := trafficBudgetStopDataPlane, trafficBudgetRestoreDataPlane
+		oldBlocked, oldRuntime := trafficBudgetBlocked.Load(), trafficBudgetRuntimeState.Load()
+		trafficBudgetStatusMu.RLock()
+		oldStatus := trafficBudgetLastStatus
+		trafficBudgetStatusMu.RUnlock()
+		t.Cleanup(func() {
+			trafficBudgetRuntimeSupported, trafficBudgetCounterReader, trafficBudgetIdentityReader = oldSupported, oldReader, oldIdentity
+			trafficBudgetStopDataPlane, trafficBudgetRestoreDataPlane = oldStop, oldRestore
+			trafficBudgetBlocked.Store(oldBlocked)
+			trafficBudgetRuntimeState.Store(oldRuntime)
+			trafficBudgetStatusMu.Lock()
+			trafficBudgetLastStatus = oldStatus
+			trafficBudgetStatusMu.Unlock()
+		})
+		for key, value := range map[string]string{
+			"trafficBudgetEnabled": "true", "trafficBudgetLimitBytes": "100",
+			"trafficBudgetReserveBytes": "0", "trafficBudgetOffsetBytes": "30",
+			"trafficBudgetAccountingMode": TrafficBudgetModeTX, "trafficBudgetInterface": "eth0",
+			"trafficBudgetCycleDay": "31", "trafficBudgetCycleHour": "8",
+			"trafficBudgetWarningPercent": "80", "trafficBudgetCriticalPercent": "90",
+			"timeLocation": "Asia/Shanghai",
+		} {
+			if err := settings.saveSetting(key, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		trafficBudgetRuntimeSupported = func() bool { return true }
+		trafficBudgetIdentityReader = func(string, time.Time) (string, string, int64) { return "boot", "2", 0 }
+		var tx uint64
+		trafficBudgetCounterReader = func(string) (string, uint64, uint64, error) { return "eth0", 0, tx, nil }
+		var stops, restores int
+		trafficBudgetStopDataPlane = func() error { stops++; return nil }
+		trafficBudgetRestoreDataPlane = func() error { restores++; return nil }
+		trafficBudgetBlocked.Store(false)
+		trafficBudgetRuntimeState.Store(0)
+
+		budget := GetTrafficBudgetService()
+		if err := budget.CheckAndEnforce(); err != nil {
+			t.Fatal(err)
+		}
+		tx = 80
+		time.Sleep(10 * time.Second)
+		if err := budget.CheckAndEnforce(); err != nil {
+			t.Fatal(err)
+		}
+		status := budget.GetStatusSnapshot()
+		if !status.Blocked || status.UsedBytes != 110 || stops != 1 || restores != 0 {
+			t.Fatalf("quota protection was not retained before the clamped boundary: used=%d blocked=%v stops=%d restores=%d", status.UsedBytes, status.Blocked, stops, restores)
+		}
+
+		time.Sleep(10 * time.Second)
+		if err := budget.CheckAndEnforce(); err != nil {
+			t.Fatal(err)
+		}
+		status = budget.GetStatusSnapshot()
+		if !status.Blocked || status.UsedBytes != 110 || stops != 1 || restores != 0 {
+			t.Fatalf("quota protection cleared early on March 29: used=%d blocked=%v stops=%d restores=%d", status.UsedBytes, status.Blocked, stops, restores)
+		}
+	})
 }
 
 func TestTrafficBudgetAccountsAutoInterfaceSwitchAndRecoversIfOldCounterIsLost(t *testing.T) {

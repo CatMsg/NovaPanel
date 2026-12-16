@@ -10,12 +10,12 @@ import (
 )
 
 func upgradeRuntimeDatabase(path string) error {
-	applied, err := database.MigrateMasqueIdentityColumns(path)
+	applied, err := database.MigrateSupportedRuntimeColumns(path)
 	if err != nil {
 		return err
 	}
 	if applied {
-		fmt.Println("Applied MASQUE identity columns")
+		fmt.Println("Applied supported runtime columns")
 	}
 	optionalTLSApplied, err := database.MigrateOptionalTLSReferences(path)
 	if err != nil {

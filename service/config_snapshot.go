@@ -137,7 +137,7 @@ func (snapshot *configSnapshot) restore(tx *gorm.DB) error {
 		if row.count == 0 {
 			continue
 		}
-		if err := tx.Omit(clause.Associations).Create(row.value).Error; err != nil {
+		if err := tx.Omit(clause.Associations).CreateInBatches(row.value, smallRecordWriteBatchSize).Error; err != nil {
 			return err
 		}
 	}
@@ -145,7 +145,7 @@ func (snapshot *configSnapshot) restore(tx *gorm.DB) error {
 		// Settings may include write-only remote backup credentials. Never let
 		// debug SQL logging interpolate them during compensation.
 		quietTx := tx.Session(&gorm.Session{Logger: gormlogger.Discard})
-		if err := quietTx.Omit(clause.Associations).Create(&settings).Error; err != nil {
+		if err := quietTx.Omit(clause.Associations).CreateInBatches(&settings, smallRecordWriteBatchSize).Error; err != nil {
 			return err
 		}
 	}
@@ -280,14 +280,17 @@ func (snapshot *configSnapshot) restoreClients(tx *gorm.DB) error {
 		}
 	}
 	if len(addedIDs) > 0 {
-		if err := tx.Where("id IN ?", addedIDs).Delete(&model.Client{}).Error; err != nil {
-			return err
+		for start := 0; start < len(addedIDs); start += smallRecordWriteBatchSize {
+			end := min(start+smallRecordWriteBatchSize, len(addedIDs))
+			if err := tx.Where("id IN ?", addedIDs[start:end]).Delete(&model.Client{}).Error; err != nil {
+				return err
+			}
 		}
 	}
 	if len(restored) == 0 {
 		return nil
 	}
-	return tx.Omit(clause.Associations).Clauses(clause.OnConflict{UpdateAll: true}).Create(&restored).Error
+	return tx.Omit(clause.Associations).Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(&restored, clientWriteBatchSize).Error
 }
 
 // Stats are append-only samples apart from retention. Undo only the rows changed
@@ -339,14 +342,17 @@ func (snapshot *configSnapshot) restoreStats(tx *gorm.DB) error {
 		}
 	}
 	if len(addedIDs) > 0 {
-		if err := tx.Where("id IN ?", addedIDs).Delete(&model.Stats{}).Error; err != nil {
-			return err
+		for start := 0; start < len(addedIDs); start += smallRecordWriteBatchSize {
+			end := min(start+smallRecordWriteBatchSize, len(addedIDs))
+			if err := tx.Where("id IN ?", addedIDs[start:end]).Delete(&model.Stats{}).Error; err != nil {
+				return err
+			}
 		}
 	}
 	if len(restored) == 0 {
 		return nil
 	}
-	return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&restored).Error
+	return tx.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(&restored, smallRecordWriteBatchSize).Error
 }
 
 func compensateClientCounter(before, after, current int64) (int64, error) {

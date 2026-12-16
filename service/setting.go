@@ -165,11 +165,10 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 	delete(allSetting, fleetSettingKey)
 	delete(allSetting, "fleetTemplates") // Retired snapshots may contain credentials.
 	delete(allSetting, fleetLastKnownSettingKey)
-	for _, key := range []string{
-		"trafficBudgetPeriodStart", "trafficBudgetAccumulatedRx", "trafficBudgetAccumulatedTx",
-		"trafficBudgetLastRx", "trafficBudgetLastTx", "trafficBudgetLastInterface", trafficBudgetCycleIdentityKey,
-	} {
-		delete(allSetting, key)
+	for key := range allSetting {
+		if isTrafficBudgetRuntimeStateSetting(key) {
+			delete(allSetting, key)
+		}
 	}
 
 	return &allSetting, nil
@@ -265,6 +264,64 @@ func (s *SettingService) ResetSettings() error {
 	return retryWrite(func(db *gorm.DB) error {
 		return db.Where("key <> ? AND key NOT LIKE ?", database.AuthSessionEpochSettingKey, database.SessionRevocationPrefix+"%").Delete(model.Setting{}).Error
 	})
+}
+
+var panelRestartSettingKeys = []string{
+	"webListen", "webPort", "webPath", "webDomain", "webCertFile", "webKeyFile",
+	"subListen", "subPort", "subPath", "subDomain", "subCertFile", "subKeyFile",
+	"timeLocation",
+}
+
+// GetPanelRestartSettings reads the persisted settings needed to restart the
+// panel listeners and scheduled jobs without applying UI-only defaults.
+func (s *SettingService) GetPanelRestartSettings() (map[string]string, error) {
+	db := database.GetDB()
+	if db == nil {
+		return nil, errors.New("database is not initialized")
+	}
+	if err := s.ensureDefaultSettings(db); err != nil {
+		return nil, err
+	}
+	var rows []model.Setting
+	if err := db.Model(&model.Setting{}).Where("key IN ?", panelRestartSettingKeys).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	settings := make(map[string]string, len(rows))
+	for _, row := range rows {
+		settings[row.Key] = row.Value
+	}
+	return settings, nil
+}
+
+// RestorePanelRestartSettingsIfUnchanged compensates a failed process restart
+// without overwriting newer edits to the same listener settings.
+func (s *SettingService) RestorePanelRestartSettingsIfUnchanged(expected, previous map[string]string) error {
+	changed := false
+	err := retryWriteTx(func(tx *gorm.DB) error {
+		for _, key := range panelRestartSettingKeys {
+			oldValue, hasOldValue := previous[key]
+			expectedValue, hasExpectedValue := expected[key]
+			if !hasOldValue || !hasExpectedValue || oldValue == expectedValue {
+				continue
+			}
+			currentValue, err := s.getStringTx(tx, key)
+			if err != nil {
+				return err
+			}
+			if currentValue != expectedValue {
+				continue
+			}
+			if err := s.saveSettingTx(tx, key, oldValue); err != nil {
+				return err
+			}
+			changed = true
+		}
+		return nil
+	})
+	if err == nil && changed {
+		markDataUpdated()
+	}
+	return err
 }
 
 func (s *SettingService) getSetting(key string) (*model.Setting, error) {
@@ -861,6 +918,11 @@ func (s *SettingService) persistSettingsTx(tx *gorm.DB, settings map[string]stri
 	var zeroChange settingPortChange
 	changedSettings := make(map[string]string, len(settings))
 	for key, value := range settings {
+		// Meter samples are owned by TrafficBudgetService. Ignore these fields
+		// so a stale settings page from an older build cannot replay its copy.
+		if isTrafficBudgetRuntimeStateSetting(key) {
+			continue
+		}
 		if key == database.AuthSessionEpochSettingKey || strings.HasPrefix(key, database.SessionRevocationPrefix) {
 			return nil, zeroChange, errors.New("internal session security settings cannot be modified")
 		}
@@ -906,13 +968,70 @@ func (s *SettingService) persistSettingsTx(tx *gorm.DB, settings map[string]stri
 			return nil, zeroChange, err
 		}
 	}
+	if timeLocation, ok := changedSettings["timeLocation"]; ok {
+		location, err := time.LoadLocation(timeLocation)
+		if err != nil {
+			return nil, zeroChange, fmt.Errorf("load new panel time location: %w", err)
+		}
+		if err := rescheduleMonthlyClientResetsTx(tx, location, time.Now().Unix()); err != nil {
+			return nil, zeroChange, fmt.Errorf("reschedule monthly client resets: %w", err)
+		}
+	}
 	if hasTrafficBudgetSettingChange(changedSettings) {
 		if err := validateTrafficBudgetSettingsTx(tx); err != nil {
 			return nil, zeroChange, err
 		}
 	}
+	if err := validateChangedPanelTLSKeyPairsTx(tx, changedSettings); err != nil {
+		return nil, zeroChange, err
+	}
 
 	return changedSettings, portChange, nil
+}
+
+func rescheduleMonthlyClientResetsTx(tx *gorm.DB, location *time.Location, now int64) error {
+	if tx == nil || location == nil {
+		return errors.New("database transaction and time location are required")
+	}
+	nextReset := nextClientMonthlyReset(now, location)
+	return tx.Model(&model.Client{}).
+		Where("auto_reset = ? AND delay_start = ?", true, false).
+		Update("next_reset", nextReset).Error
+}
+
+func validateChangedPanelTLSKeyPairsTx(tx *gorm.DB, changedSettings map[string]string) error {
+	for _, pair := range []struct {
+		name       string
+		certKey    string
+		privateKey string
+	}{
+		{name: "panel", certKey: "webCertFile", privateKey: "webKeyFile"},
+		{name: "subscription", certKey: "subCertFile", privateKey: "subKeyFile"},
+	} {
+		_, certChanged := changedSettings[pair.certKey]
+		_, keyChanged := changedSettings[pair.privateKey]
+		if !certChanged && !keyChanged {
+			continue
+		}
+		certPath, err := (&SettingService{}).getStringTx(tx, pair.certKey)
+		if err != nil {
+			return err
+		}
+		keyPath, err := (&SettingService{}).getStringTx(tx, pair.privateKey)
+		if err != nil {
+			return err
+		}
+		if certPath == "" && keyPath == "" {
+			continue
+		}
+		if certPath == "" || keyPath == "" {
+			return fmt.Errorf("%s HTTPS requires both a certificate and private key", pair.name)
+		}
+		if _, err := LoadTLSKeyPair(certPath, keyPath); err != nil {
+			return fmt.Errorf("%s HTTPS certificate and private key are invalid: %w", pair.name, err)
+		}
+	}
+	return nil
 }
 
 func (s *SettingService) GetSubJsonExt() (string, error) {

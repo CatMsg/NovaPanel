@@ -45,6 +45,35 @@ func TestStatsBatchAcknowledgesOnlyAfterTransactionCommit(t *testing.T) {
 	}
 }
 
+func TestPersistStatsBatchChunksLargeInsert(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "stats-large-batch.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.CloseDB() })
+
+	const recordCount = 6600
+	records := make([]model.Stats, recordCount)
+	for i := range records {
+		records[i] = model.Stats{
+			DateTime: int64(i + 1), Resource: "inbound", Tag: "large-batch", Direction: true, Traffic: 1,
+		}
+	}
+	acknowledged := false
+	if err := persistStatsBatch(records, true, func() { acknowledged = true }); err != nil {
+		t.Fatalf("persist large stats batch: %v", err)
+	}
+	if !acknowledged {
+		t.Fatal("successful chunked stats transaction was not acknowledged")
+	}
+	var count int64
+	if err := database.GetDB().Model(&model.Stats{}).Where("tag = ?", "large-batch").Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != recordCount {
+		t.Fatalf("persisted stats rows = %d, want %d", count, recordCount)
+	}
+}
+
 func TestPendingStatsBatchSurvivesWriteFailureAndRetriesOnce(t *testing.T) {
 	if err := database.InitDB(filepath.Join(t.TempDir(), "stats-pending.db")); err != nil {
 		t.Fatal(err)

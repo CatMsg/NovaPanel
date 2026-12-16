@@ -13,9 +13,29 @@ import (
 	"github.com/CatMsg/NovaPanel/util/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type ClientService struct{}
+
+type ClientUsageSnapshot struct {
+	ID   uint  `json:"id"`
+	Up   int64 `json:"up"`
+	Down int64 `json:"down"`
+}
+
+const (
+	clientWriteBatchSize      = 25
+	smallRecordWriteBatchSize = 100
+	changeWriteBatchSize      = smallRecordWriteBatchSize
+)
+
+func upsertClientsInBatches(tx *gorm.DB, clients []*model.Client) error {
+	if len(clients) == 0 {
+		return nil
+	}
+	return tx.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(clients, clientWriteBatchSize).Error
+}
 
 func (s *ClientService) GetByName(name string) (*model.Client, error) {
 	db := database.GetDB()
@@ -152,6 +172,18 @@ func (s *ClientService) GetAll() (*[]model.Client, error) {
 	return &clients, nil
 }
 
+func (s *ClientService) GetUsageSnapshot() ([]ClientUsageSnapshot, error) {
+	var usage []ClientUsageSnapshot
+	err := database.GetDB().Model(&model.Client{}).
+		Select("id", "up", "down").
+		Order("id ASC").
+		Find(&usage).Error
+	if usage == nil {
+		usage = []ClientUsageSnapshot{}
+	}
+	return usage, err
+}
+
 func (s *ClientService) GetAllEnabledWithLinks() ([]model.Client, error) {
 	db := database.GetDB()
 	var clients []model.Client
@@ -187,6 +219,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			if err = s.preserveClientTrafficCounters(tx, &client); err != nil {
 				return nil, err
 			}
+			if err = s.preserveClientDisableState(tx, &client); err != nil {
+				return nil, err
+			}
 			err = s.preserveClientHistory(tx, &client)
 			if err != nil {
 				return nil, err
@@ -198,6 +233,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		}
 		if err = normalizeClientResetSchedule(&client, time.Now().Unix(), resetLocation); err != nil {
 			return nil, err
+		}
+		if act == "new" {
+			client.ManualDisabled = !client.Enable
 		}
 		err = s.updateLinksWithFixedInbounds(tx, []*model.Client{&client}, hostname)
 		if err != nil {
@@ -239,6 +277,7 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			if err = normalizeClientResetSchedule(client, time.Now().Unix(), resetLocation); err != nil {
 				return nil, err
 			}
+			client.ManualDisabled = !client.Enable
 		}
 		err = json.Unmarshal(clients[0].Inbounds, &inboundIds)
 		if err != nil {
@@ -248,7 +287,7 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if err != nil {
 			return nil, err
 		}
-		err = tx.Save(clients).Error
+		err = upsertClientsInBatches(tx, clients)
 		if err != nil {
 			return nil, err
 		}
@@ -263,6 +302,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 				return nil, err
 			}
 			if err = s.preserveClientTrafficState(tx, client); err != nil {
+				return nil, err
+			}
+			if err = s.preserveClientDisableState(tx, client); err != nil {
 				return nil, err
 			}
 			err = s.preserveClientHistory(tx, client)
@@ -283,7 +325,7 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 				return nil, err
 			}
 		}
-		err = tx.Save(clients).Error
+		err = upsertClientsInBatches(tx, clients)
 		if err != nil {
 			return nil, err
 		}
@@ -421,6 +463,28 @@ func (s *ClientService) preserveClientTrafficState(tx *gorm.DB, client *model.Cl
 	client.AutoReset = current.AutoReset
 	client.ResetDays = current.ResetDays
 	client.NextReset = current.NextReset
+	return nil
+}
+
+func (s *ClientService) preserveClientDisableState(tx *gorm.DB, client *model.Client) error {
+	if client == nil || client.Id == 0 {
+		return nil
+	}
+	var current struct {
+		Enable         bool
+		ManualDisabled bool
+	}
+	if err := tx.Table("clients").Select("enable", "manual_disabled").Where("id = ?", client.Id).First(&current).Error; err != nil {
+		return err
+	}
+	switch {
+	case current.Enable && !client.Enable:
+		client.ManualDisabled = true
+	case !current.Enable && client.Enable:
+		client.ManualDisabled = false
+	default:
+		client.ManualDisabled = current.ManualDisabled
+	}
 	return nil
 }
 
@@ -729,7 +793,7 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 			if err != nil {
 				return err
 			}
-			err = tx.Model(model.Changes{}).Create(&changes).Error
+			err = tx.Model(model.Changes{}).CreateInBatches(&changes, changeWriteBatchSize).Error
 			if err != nil {
 				return err
 			}
@@ -819,7 +883,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, bool, error
 		client.TotalDown += client.Down
 		client.Up = 0
 		client.Down = 0
-		if !client.Enable {
+		if !client.Enable && !client.ManualDisabled {
 			client.Enable = true
 			clientInboundIds, err := decodeClientInboundIDs(client.Inbounds)
 			if err != nil {
@@ -832,7 +896,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, bool, error
 
 	// Save clients
 	if len(allClients) > 0 {
-		err = tx.Save(allClients).Error
+		err = upsertClientsInBatches(tx, allClients)
 		if err != nil {
 			return nil, false, err
 		}
@@ -840,7 +904,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, bool, error
 
 	// Save changes
 	if len(changes) > 0 {
-		err = tx.Model(model.Changes{}).Create(&changes).Error
+		err = tx.Model(model.Changes{}).CreateInBatches(&changes, changeWriteBatchSize).Error
 		if err != nil {
 			return nil, false, err
 		}

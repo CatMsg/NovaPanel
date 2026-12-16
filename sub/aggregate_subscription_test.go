@@ -226,6 +226,15 @@ func TestConvertRawClashProxiesKeepsMasqueAndDeduplicatesNames(t *testing.T) {
 	}
 }
 
+func TestClashAggregatePlainFallbackRejectsNonSubscriptionData(t *testing.T) {
+	service := &AggregateService{}
+	for _, data := range []string{"", "proxies: []", "<html>temporary error</html>", "not a proxy link"} {
+		if proxies, err := service.clashProxiesFromPlainSource(data); err == nil || len(proxies) != 0 {
+			t.Errorf("input %q returned proxies=%#v, err=%v; want an invalid-source error", data, proxies, err)
+		}
+	}
+}
+
 func TestConvertRawClashProxiesPreservesXHTTPOptions(t *testing.T) {
 	service := ClashService{}
 	input := []map[string]interface{}{{
@@ -647,6 +656,68 @@ func TestAggregateOutboundReferencesRemainValidAcrossCollisionsAndDedup(t *testi
 		if detour := asString(outbound["detour"]); detour != "" && byTag[detour] == nil {
 			t.Errorf("dangling detour %q on %#v", detour, outbound)
 		}
+	}
+}
+
+func TestAggregateOutboundObjectDomainResolverReference(t *testing.T) {
+	localResolver := map[string]interface{}{"type": "socks", "tag": "object-resolver", "server": "resolver.example", "server_port": 1080, "domain_resolver": map[string]interface{}{"server": "local-dns"}}
+	unknownResolver := map[string]interface{}{"type": "socks", "tag": "unknown-object-resolver", "server": "unknown.example", "server_port": 1080, "domain_resolver": map[string]interface{}{"server": "missing-dns"}}
+	var outbounds []map[string]interface{}
+	var tags []string
+	if err := appendAggregateOutbounds([]map[string]interface{}{localResolver, unknownResolver}, 0, map[string]struct{}{"local-dns": {}}, &outbounds, &tags, make(map[string]string), map[string]struct{}{"proxy": {}, "auto": {}, "direct": {}}); err != nil {
+		t.Fatalf("append object resolver outbounds: %v", err)
+	}
+	if len(outbounds) != 1 || asString(outbounds[0]["tag"]) != "object-resolver" {
+		t.Fatalf("object resolver references were not filtered correctly: %#v", outbounds)
+	}
+	resolver, ok := outbounds[0]["domain_resolver"].(map[string]interface{})
+	if !ok || resolver["server"] != "local-dns" {
+		t.Fatalf("object resolver configuration was not preserved: %#v", outbounds[0]["domain_resolver"])
+	}
+}
+
+func TestAggregateJSONSkipsInvalidOutboundAndHEADMatchesGET(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"outbounds":[
+			{"type":"socks","tag":"healthy","server":"healthy.example","server_port":1080},
+			{"type":"http","tag":"invalid-http3","server":"broken.example","server_port":443,"version":3,"tls":{"enabled":true},"headers":{"Host":["broken.example"]}}
+		]}`))
+	}))
+	defer server.Close()
+	if err := database.InitDB(filepath.Join(t.TempDir(), "aggregate-invalid-node.db")); err != nil {
+		t.Fatalf("init temporary DB: %v", err)
+	}
+	seedSubscriptionTestSettings(t,
+		model.Setting{Key: "subMode", Value: "master"},
+		model.Setting{Key: "subMasterSources", Value: testInternalSourceURL(server.URL)},
+	)
+	router := gin.New()
+	NewSubHandler(router.Group("/sub"))
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(method, "/sub/aggregate?format=json", nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, body=%q", method, response.Code, response.Body.String())
+		}
+		if method == http.MethodGet && (!strings.Contains(response.Body.String(), "healthy.example") || strings.Contains(response.Body.String(), "invalid-http3")) {
+			t.Fatalf("GET did not retain only the valid outbound: %s", response.Body.String())
+		}
+	}
+}
+
+func TestAddOthersWithConfigPreservesObjectDefaultDomainResolver(t *testing.T) {
+	config := map[string]interface{}{}
+	if err := (&JsonService{}).addOthersWithConfig(&config, `{"default_domain_resolver":{"server":"local-dns"}}`); err != nil {
+		t.Fatalf("add JSON extension: %v", err)
+	}
+	route, ok := config["route"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("route has type %T, want object", config["route"])
+	}
+	resolver, ok := route["default_domain_resolver"].(map[string]interface{})
+	if !ok || resolver["server"] != "local-dns" {
+		t.Fatalf("object default domain resolver was not preserved: %#v", route["default_domain_resolver"])
 	}
 }
 

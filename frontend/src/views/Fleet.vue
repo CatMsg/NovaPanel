@@ -725,6 +725,7 @@ const servers = ref<FleetServer[]>([])
 const configs = ref<FleetConfig[]>([])
 const checkedAt = ref('')
 const selectedServer = ref<FleetServer | null>(null)
+let detailsRequestRevision = 0
 const trafficHistory = ref<TrafficBudgetHistory | null>(null)
 const trafficHistoryLoading = ref(false)
 const trafficHistoryError = ref('')
@@ -743,6 +744,13 @@ const remoteInboundLoading = ref<'' | 'targets' | 'preview' | 'create'>('')
 const remoteInboundCreateAttempted = ref(false)
 let remoteTargetRequestRevision = 0
 const updateLoadingId = ref('')
+
+watch(showDetails, (visible) => {
+  if (visible) return
+  detailsRequestRevision += 1
+  trafficHistoryLoading.value = false
+  logsLoading.value = false
+}, { flush: 'sync' })
 const refreshLoadingId = ref('')
 const updateStates = ref<Record<string, any>>({})
 const pendingTimers = new Set<number>()
@@ -1302,20 +1310,28 @@ const createRemoteInbound = async () => {
 }
 
 const openDetails = (server: FleetServer) => {
+  detailsRequestRevision += 1
   selectedServer.value = server
   logLines.value = []
   trafficHistory.value = null
   trafficHistoryError.value = ''
+  trafficHistoryLoading.value = false
+  logsLoading.value = false
   showDetails.value = true
   void loadUpdateStatus(server)
-  if (server.TrafficBudget?.enabled) void loadTrafficHistory(server)
+  if (server.TrafficBudget?.enabled) void loadTrafficHistory(server, detailsRequestRevision)
 }
 
-const loadTrafficHistory = async (server: FleetServer) => {
+const isCurrentDetailsRequest = (server: FleetServer, revision: number) =>
+  revision === detailsRequestRevision && showDetails.value && selectedServer.value?.id === server.id
+
+const loadTrafficHistory = async (server: FleetServer, revision = detailsRequestRevision) => {
+  if (!isCurrentDetailsRequest(server, revision)) return
   trafficHistoryLoading.value = true
   trafficHistoryError.value = ''
   try {
     const response = await HttpUtils.get('api/fleetTrafficHistory', { id: server.id })
+    if (!isCurrentDetailsRequest(server, revision)) return
     if (response.success && response.obj) {
       trafficHistory.value = response.obj as TrafficBudgetHistory
     } else {
@@ -1323,10 +1339,11 @@ const loadTrafficHistory = async (server: FleetServer) => {
       trafficHistoryError.value = response.msg || t('ui.fleet.trafficHistoryUnavailable')
     }
   } catch {
+    if (!isCurrentDetailsRequest(server, revision)) return
     trafficHistory.value = null
     trafficHistoryError.value = t('ui.fleet.trafficHistoryUnavailable')
   } finally {
-    trafficHistoryLoading.value = false
+    if (isCurrentDetailsRequest(server, revision)) trafficHistoryLoading.value = false
   }
 }
 
@@ -1349,12 +1366,17 @@ const refreshServer = async (server: FleetServer) => {
 }
 
 const loadLogs = async (server: FleetServer) => {
+  const revision = detailsRequestRevision
+  if (!isCurrentDetailsRequest(server, revision)) return
   logsLoading.value = true
-  const response = await HttpUtils.post('api/fleetAction', { id: server.id, action: 'logs' })
-  if (response.success) {
-    logLines.value = Array.isArray(response.obj) ? response.obj.map((line) => String(line)) : []
+  try {
+    const response = await HttpUtils.post('api/fleetAction', { id: server.id, action: 'logs' })
+    if (isCurrentDetailsRequest(server, revision) && response.success) {
+      logLines.value = Array.isArray(response.obj) ? response.obj.map((line) => String(line)) : []
+    }
+  } finally {
+    if (isCurrentDetailsRequest(server, revision)) logsLoading.value = false
   }
-  logsLoading.value = false
 }
 
 const openLogs = async (server: FleetServer) => {
@@ -1466,6 +1488,7 @@ onMounted(async () => {
   schedule(pollFleet, 5000)
 })
 onBeforeUnmount(() => {
+  detailsRequestRevision += 1
   pendingTimers.forEach(timer => window.clearTimeout(timer))
   pendingTimers.clear()
 })

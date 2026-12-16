@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -36,6 +37,33 @@ func TestGetDbPreventsCachingSensitiveBackup(t *testing.T) {
 	}
 	if got := recorder.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if !bytes.HasPrefix(recorder.Body.Bytes(), []byte("SQLite format 3\x00")) {
+		t.Fatal("successful backup response does not contain a SQLite database")
+	}
+}
+
+func TestGetDbReturnsFailureStatusWhenBackupCannotBeCreated(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	if err := database.InitDB(filepath.Join(t.TempDir(), "backup-error.db")); err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing-temp-directory"))
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/getdb", nil)
+
+	(&ApiService{}).GetDb(context)
+
+	if recorder.Code < http.StatusBadRequest {
+		t.Fatalf("failed backup returned HTTP %d, want failure", recorder.Code)
+	}
+	var response Msg
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode failure response: %v; body=%s", err, recorder.Body.String())
+	}
+	if response.Success {
+		t.Fatalf("failed backup response indicates success: %+v", response)
 	}
 }
 

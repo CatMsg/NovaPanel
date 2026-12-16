@@ -107,6 +107,7 @@ export default {
     backup: {
       title: "پشتیبان‌گیری و بازیابی",
       backup: "دریافت پشتیبان",
+      invalidFile: "فایل دریافت‌شده نسخه پشتیبان SQLite معتبر NovaPanel نیست.",
       restore: "بازیابی پشتیبان",
       exclStats: "بدون گراف‌ها",
       exclChanges: "بدون تغییرات",

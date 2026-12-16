@@ -232,10 +232,16 @@ func CheckForeignKeyIntegrity(ctx context.Context, conn *sql.DB) error {
 	return fmt.Errorf("database foreign key violation: %s references %s (constraint %d)", table, parent, constraintID)
 }
 
-// MigrateMasqueIdentityColumns upgrades a database only when the two MASQUE
-// identity columns are its sole schema difference. It does not inspect app
-// versions or repair any other missing schema. Call on an isolated copy.
+// MigrateMasqueIdentityColumns is kept for callers that use the historical
+// name. It applies only the supported additive runtime columns.
 func MigrateMasqueIdentityColumns(dbPath string) (bool, error) {
+	return MigrateSupportedRuntimeColumns(dbPath)
+}
+
+// MigrateSupportedRuntimeColumns upgrades a database only when the known
+// additive runtime columns are its sole schema difference. Call on an isolated
+// copy or through the offline upgrade command.
+func MigrateSupportedRuntimeColumns(dbPath string) (bool, error) {
 	info, err := os.Lstat(dbPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -263,21 +269,30 @@ func MigrateMasqueIdentityColumns(dbPath string) (bool, error) {
 			return validateIndexes(tx)
 		}
 
-		masqueColumns := map[string]string{
+		runtimeColumns := map[string]string{
 			"inbounds.masque_tls_certificate": "ALTER TABLE inbounds ADD COLUMN masque_tls_certificate TEXT NOT NULL DEFAULT ''",
 			"inbounds.masque_tls_key":         "ALTER TABLE inbounds ADD COLUMN masque_tls_key TEXT NOT NULL DEFAULT ''",
+			"clients.manual_disabled":         "ALTER TABLE clients ADD COLUMN manual_disabled numeric NOT NULL DEFAULT false",
 		}
 		for _, column := range missing {
-			if _, supported := masqueColumns[column]; !supported {
-				return fmt.Errorf("unsupported database schema; missing columns: %s (only the MASQUE identity column patch is supported)", strings.Join(missing, ", "))
+			if _, supported := runtimeColumns[column]; !supported {
+				return fmt.Errorf("unsupported database schema; missing columns: %s (only supported additive runtime columns can be migrated)", strings.Join(missing, ", "))
 			}
 		}
 		if err := validateIndexes(tx); err != nil {
 			return err
 		}
 		for _, column := range missing {
-			if err := tx.Exec(masqueColumns[column]).Error; err != nil {
-				return fmt.Errorf("add MASQUE identity column %s: %w", column, err)
+			if err := tx.Exec(runtimeColumns[column]).Error; err != nil {
+				return fmt.Errorf("add runtime column %s: %w", column, err)
+			}
+			if column == "clients.manual_disabled" {
+				// The legacy schema cannot distinguish a quota-disabled account from
+				// one disabled by an administrator. Preserve every existing disabled
+				// monthly-reset account as manually disabled during the upgrade.
+				if err := tx.Exec("UPDATE clients SET manual_disabled = true WHERE enable = false AND auto_reset = true").Error; err != nil {
+					return fmt.Errorf("preserve disabled monthly-reset clients: %w", err)
+				}
 			}
 		}
 		if err := validateSchema(tx); err != nil {
@@ -290,7 +305,7 @@ func MigrateMasqueIdentityColumns(dbPath string) (bool, error) {
 		return nil
 	})
 	if err != nil {
-		return false, fmt.Errorf("apply MASQUE identity column patch: %w", err)
+		return false, fmt.Errorf("apply supported runtime column migration: %w", err)
 	}
 	return applied, nil
 }

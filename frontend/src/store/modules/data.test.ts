@@ -204,6 +204,38 @@ describe('data store load lifecycle', () => {
     expect(store.lastLoad).toBe(1_791_417_600_000)
   })
 
+  it('refreshes current client counters without replacing other client fields', async () => {
+    store.clients = [{
+      id: 7, enable: true, name: 'alice', inbounds: [], volume: 0, expiry: 0,
+      uploadLimit: 0, downloadLimit: 0, up: 1, down: 2, desc: 'keep', group: 'gold',
+    }]
+    vi.mocked(HttpUtils.get).mockResolvedValueOnce(response([{ id: 7, up: 123, down: 456 }]))
+
+    await store.refreshClientUsage()
+
+    expect(HttpUtils.get).toHaveBeenCalledWith('api/client-usage')
+    expect(store.clients[0]).toMatchObject({ id: 7, name: 'alice', up: 123, down: 456, desc: 'keep', group: 'gold' })
+  })
+
+  it('ignores usage fetched before a newer full client snapshot', async () => {
+    store.clients = [{
+      id: 7, enable: true, name: 'alice', inbounds: [], volume: 0, expiry: 0,
+      uploadLimit: 0, downloadLimit: 0, up: 1, down: 2, desc: 'old', group: 'gold',
+    }]
+    const staleUsage = deferred<Msg>()
+    vi.mocked(HttpUtils.get).mockReturnValueOnce(staleUsage.promise)
+
+    const pending = store.refreshClientUsage()
+    store.setNewData({ clients: [{
+      id: 7, enable: true, name: 'alice', inbounds: [], volume: 0, expiry: 0,
+      uploadLimit: 0, downloadLimit: 0, up: 900, down: 800, desc: 'new', group: 'gold',
+    }] }, true)
+    staleUsage.resolve(response([{ id: 7, up: 100, down: 200 }]))
+    await pending
+
+    expect(store.clients[0]).toMatchObject({ up: 900, down: 800, desc: 'new' })
+  })
+
   it('returns the requested client and rejects failed or mismatched detail reads', async () => {
     const client = { id: 17, name: 'alice', autoReset: true, nextReset: 1_800_000_000 }
     vi.mocked(HttpUtils.get).mockResolvedValueOnce(response({ clients: [client] }))

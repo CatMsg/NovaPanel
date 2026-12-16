@@ -303,6 +303,68 @@ func TestMigrateMasqueIdentityColumnsPreservesData(t *testing.T) {
 	}
 }
 
+func TestMigrateSupportedRuntimeColumnsPreservesDisabledMonthlyClients(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "manual-disable-migration.db")
+	if err := InitDB(path); err != nil {
+		t.Fatal(err)
+	}
+	db := GetDB()
+	clients := []model.Client{
+		{Name: "legacy-disabled-monthly", Enable: false, AutoReset: true},
+		{Name: "legacy-disabled-no-reset", Enable: false, AutoReset: false},
+		{Name: "legacy-enabled-monthly", Enable: true, AutoReset: true},
+	}
+	if err := db.Create(&clients).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := CloseDB(); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Exec("ALTER TABLE clients DROP COLUMN manual_disabled").Error; err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ValidateCurrentSchema(path); err == nil || !strings.Contains(err.Error(), "clients.manual_disabled") {
+		t.Fatalf("pre-upgrade schema should be rejected, got %v", err)
+	}
+	applied, err := MigrateSupportedRuntimeColumns(path)
+	if err != nil || !applied {
+		t.Fatalf("runtime column migration did not run: applied=%v err=%v", applied, err)
+	}
+	if err := ValidateCurrentSchema(path); err != nil {
+		t.Fatalf("migrated schema failed validation: %v", err)
+	}
+	if applied, err := MigrateSupportedRuntimeColumns(path); err != nil || applied {
+		t.Fatalf("runtime column migration is not idempotent: applied=%v err=%v", applied, err)
+	}
+	readOnly, err := sql.Open("sqlite3", "file:"+path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+	var manualDisabled bool
+	if err := readOnly.QueryRow("SELECT manual_disabled FROM clients WHERE name = ?", "legacy-disabled-monthly").Scan(&manualDisabled); err != nil || !manualDisabled {
+		t.Fatalf("legacy disabled monthly client manual flag = %v, err=%v; want preserved as manual", manualDisabled, err)
+	}
+	for _, name := range []string{"legacy-disabled-no-reset", "legacy-enabled-monthly"} {
+		var got bool
+		if err := readOnly.QueryRow("SELECT manual_disabled FROM clients WHERE name = ?", name).Scan(&got); err != nil || got {
+			t.Fatalf("client %q manual flag = %v, err=%v; want false", name, got, err)
+		}
+	}
+}
+
 func TestMigrateMasqueIdentityColumnsRepairsSingleMissingColumn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "partial.db")
 	if err := InitDB(path); err != nil {

@@ -107,6 +107,7 @@ export default {
     backup: {
       title: "Sao lưu và khôi phục",
       backup: "Tải xuống bản sao lưu",
+      invalidFile: "Tệp đã tải không phải là bản sao lưu SQLite hợp lệ của NovaPanel.",
       restore: "Khôi phục bản sao lưu",
       exclStats: "Loại trừ các biểu đồ",
       exclChanges: "Loại trừ các thay đổi",

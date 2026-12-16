@@ -107,6 +107,7 @@ export default {
     backup: {
       title: "Backup & Restore",
       backup: "Download Backup",
+      invalidFile: "The downloaded file is not a valid NovaPanel SQLite backup.",
       restore: "Restore Backup",
       exclStats: "Exclude graphs",
       exclChanges: "Exclude changes",

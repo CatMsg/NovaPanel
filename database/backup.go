@@ -42,6 +42,12 @@ const maxRestoreSettingKeyBytes int64 = 4 << 10
 // an isolated restore copy before it can replace the live database.
 type RestoreSnapshotConfigValidator func(context.Context, string) error
 
+type restoreConflictReview struct {
+	Checked   bool                  `json:"ssh_conflict_check"`
+	CheckNote string                `json:"ssh_conflict_check_error,omitempty"`
+	Conflicts []restorePortConflict `json:"restore_conflicts"`
+}
+
 var requestRestartAfterDatabaseRestore = SendSighup
 
 func CreateDBBackup(exclude string) (string, func(), error) {
@@ -135,7 +141,8 @@ func CreateDBBackupContext(ctx context.Context, exclude string) (string, func(),
 }
 
 // RehearseDB opens only the caller's isolated snapshot, read-only and immutable.
-// Unlike ImportDB/ValidateDB it neither sanitizes settings nor initializes DBs.
+// It accepts only the known additive runtime columns which ImportDB can then
+// migrate on its private copy. It neither sanitizes settings nor initializes DBs.
 func RehearseDB(ctx context.Context, path string) (map[string]int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, restoreValidationTimeout)
 	defer cancel()
@@ -168,7 +175,7 @@ func RehearseDB(ctx context.Context, path string) (map[string]int64, error) {
 	}
 	schemaSQL.SetMaxOpenConns(1)
 	defer schemaSQL.Close()
-	if err := validateSchema(schemaDB.WithContext(ctx)); err != nil {
+	if err := validateRestoreSchema(schemaDB.WithContext(ctx)); err != nil {
 		return nil, fmt.Errorf("backup schema is not current: %w", err)
 	}
 	if err := validateIndexes(schemaDB.WithContext(ctx)); err != nil {
@@ -375,6 +382,24 @@ func RehearseDB(ctx context.Context, path string) (map[string]int64, error) {
 		return nil, err
 	}
 	return report, nil
+}
+
+func validateRestoreSchema(conn *gorm.DB) error {
+	missing, err := missingSchemaColumns(conn)
+	if err != nil {
+		return err
+	}
+	knownLegacyColumns := map[string]struct{}{
+		"inbounds.masque_tls_certificate": {},
+		"inbounds.masque_tls_key":         {},
+		"clients.manual_disabled":         {},
+	}
+	for _, column := range missing {
+		if _, ok := knownLegacyColumns[column]; !ok {
+			return fmt.Errorf("database schema is missing column %s; automatic schema migration is not supported", column)
+		}
+	}
+	return validateIndexes(conn)
 }
 
 type backupJSONKind uint8
@@ -623,7 +648,13 @@ func ImportDBWithMaintenanceAndValidator(file multipart.File, preserveMaintenanc
 		return common.NewErrorf("Error closing temporary db: %v", err)
 	}
 
-	if err := validateAndSanitizeRestoreDBWithValidator(tempPath, validator); err != nil {
+	if err := validateAndSanitizeRestoreDB(tempPath); err != nil {
+		return common.NewErrorf("备份校验失败: %v", err)
+	}
+	if _, err := prepareRestorePortConflicts(tempPath); err != nil {
+		return common.NewErrorf("备份冲突清理预检失败: %v", err)
+	}
+	if err := validateRestoreSnapshotConfig(tempPath, validator); err != nil {
 		return common.NewErrorf("备份校验失败: %v", err)
 	}
 
@@ -768,12 +799,22 @@ func validateAndSanitizeRestoreDB(path string) error {
 }
 
 func validateAndSanitizeRestoreDBWithValidator(path string, validator RestoreSnapshotConfigValidator) error {
+	if err := sanitizeAndValidateRestoreDBSnapshot(path); err != nil {
+		return err
+	}
+	return validateRestoreSnapshotConfig(path, validator)
+}
+
+func sanitizeAndValidateRestoreDBSnapshot(path string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), restoreValidationTimeout)
 	defer cancel()
 	// Import and rehearsal share the same read-only acceptance gate. Only a
 	// real restore may subsequently sanitize machine-specific TLS paths.
 	if _, err := RehearseDB(ctx, path); err != nil {
 		return err
+	}
+	if _, err := MigrateSupportedRuntimeColumns(path); err != nil {
+		return fmt.Errorf("migrate supported runtime columns in restore copy: %w", err)
 	}
 	if _, err := MigrateOptionalTLSReferences(path); err != nil {
 		return fmt.Errorf("migrate optional TLS references in restore copy: %w", err)
@@ -841,15 +882,50 @@ func validateAndSanitizeRestoreDBWithValidator(path string, validator RestoreSna
 			return err
 		}
 	}
-	if validator != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := validator(ctx, path); err != nil {
-			return fmt.Errorf("generated sing-box config validation failed: %w", err)
-		}
+	return nil
+}
+
+func validateRestoreSnapshotConfig(path string, validator RestoreSnapshotConfigValidator) error {
+	if validator == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), restoreValidationTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := validator(ctx, path); err != nil {
+		return fmt.Errorf("generated sing-box config validation failed: %w", err)
 	}
 	return nil
+}
+
+func prepareRestorePortConflicts(path string) (restoreConflictReview, error) {
+	review := restoreConflictReview{Conflicts: []restorePortConflict{}}
+	sshPorts, err := detectSSHListenPortsForRestore()
+	if err != nil {
+		review.CheckNote = "无法检测本机 SSH 监听端口，预览未能检查端口冲突。"
+		return review, nil
+	}
+
+	conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	if err != nil {
+		return review, err
+	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		return review, err
+	}
+	review.Conflicts, err = cleanupRestorePortConflictsInDB(conn, sshPorts)
+	closeErr := sqlDB.Close()
+	if err != nil {
+		return review, err
+	}
+	if closeErr != nil {
+		return review, closeErr
+	}
+	review.Checked = true
+	return review, nil
 }
 func readRestoreTLSFile(path string) ([]byte, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
@@ -913,7 +989,14 @@ func ValidateDBWithConfigValidator(file multipart.File, validator RestoreSnapsho
 	if err := tempFile.Close(); err != nil {
 		return nil, err
 	}
-	if err := validateAndSanitizeRestoreDBWithValidator(tempPath, validator); err != nil {
+	if err := validateAndSanitizeRestoreDB(tempPath); err != nil {
+		return nil, common.NewErrorf("备份校验失败: %v", err)
+	}
+	conflictReview, err := prepareRestorePortConflicts(tempPath)
+	if err != nil {
+		return nil, common.NewErrorf("备份冲突清理预检失败: %v", err)
+	}
+	if err := validateRestoreSnapshotConfig(tempPath, validator); err != nil {
 		return nil, common.NewErrorf("备份校验失败: %v", err)
 	}
 
@@ -927,6 +1010,11 @@ func ValidateDBWithConfigValidator(file multipart.File, validator RestoreSnapsho
 	}
 	defer sqlDB.Close()
 	report := map[string]interface{}{"valid": true}
+	report["ssh_conflict_check"] = conflictReview.Checked
+	report["restore_conflicts"] = conflictReview.Conflicts
+	if conflictReview.CheckNote != "" {
+		report["ssh_conflict_check_error"] = conflictReview.CheckNote
+	}
 	for _, table := range []string{"settings", "tls", "inbounds", "outbounds", "endpoints", "managed_port_entries", "services", "users", "tokens", "clients", "stats", "traffic_budget_samples", "changes"} {
 		var count int64
 		if err := conn.Table(table).Count(&count).Error; err != nil {
