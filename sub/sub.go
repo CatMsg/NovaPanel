@@ -129,10 +129,11 @@ func (s *Server) Start() (err error) {
 	}
 	s.listener = listener
 
-	s.httpServer = network.NewHTTPServer(engine)
+	httpServer := network.NewHTTPServer(engine)
+	s.httpServer = httpServer
 
 	go func() {
-		if serveErr := s.httpServer.Serve(listener); serveErr != nil && serveErr != http.ErrServerClosed {
+		if serveErr := httpServer.Serve(listener); serveErr != nil && serveErr != http.ErrServerClosed {
 			logger.Warning("sub server stopped unexpectedly:", serveErr)
 		}
 	}()
