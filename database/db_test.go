@@ -143,6 +143,45 @@ func TestInitDBCreatesAndValidatesFreshSchema(t *testing.T) {
 	}
 }
 
+func TestInitDBAddsOptionalManagedForwardStateToLegacySchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-schema.db")
+	if err := InitDB(path); err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	if err := GetDB().Create(&model.Setting{Key: "legacy-preserved", Value: "yes"}).Error; err != nil {
+		t.Fatalf("write existing data: %v", err)
+	}
+	if err := CloseDB(); err != nil {
+		t.Fatalf("close initialized database: %v", err)
+	}
+	conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open legacy database: %v", err)
+	}
+	if err := conn.Migrator().DropTable(&model.ManagedForwardPlanState{}); err != nil {
+		t.Fatalf("remove optional table to emulate a legacy database: %v", err)
+	}
+	sqlDB, err := conn.DB()
+	if err != nil {
+		t.Fatalf("get legacy database handle: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("close legacy database: %v", err)
+	}
+	t.Cleanup(func() { _ = CloseDB() })
+
+	if err := InitDB(path); err != nil {
+		t.Fatalf("initialize compatible legacy database: %v", err)
+	}
+	if !GetDB().Migrator().HasTable(&model.ManagedForwardPlanState{}) {
+		t.Fatal("initialization did not create the optional firewall recovery table")
+	}
+	var setting model.Setting
+	if err := GetDB().Where("key = ?", "legacy-preserved").First(&setting).Error; err != nil || setting.Value != "yes" {
+		t.Fatalf("existing data changed during additive initialization: value=%q err=%v", setting.Value, err)
+	}
+}
+
 func TestInitDBDoesNotSeedPublicAdminPasswordOutsideDevelopment(t *testing.T) {
 	t.Setenv("NOVAS_DEVELOPMENT_DEFAULT_ADMIN", "")
 	path := filepath.Join(t.TempDir(), "fresh-production.db")

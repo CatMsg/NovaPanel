@@ -323,6 +323,12 @@ func TestValidateAndSanitizeRestoreDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	createCompleteTestSchema(t, conn)
+	if err := conn.Migrator().CreateTable(&model.ManagedForwardPlanState{}); err != nil {
+		t.Fatalf("create host-specific recovery table: %v", err)
+	}
+	if err := conn.Create(&model.ManagedForwardPlanState{Id: 1, HostId: "foreign-host", PlanJSON: []byte(`{"entries":[]}`), UpdatedAt: 1}).Error; err != nil {
+		t.Fatalf("create host-specific recovery state: %v", err)
+	}
 	fleet := `[{"id":"tk","name":"tk"}]`
 	settings := restoreReviewSettings(fleet)
 	for index := range settings {
@@ -371,6 +377,13 @@ func TestValidateAndSanitizeRestoreDB(t *testing.T) {
 	}
 	if values["fleetServers"] == "" {
 		t.Fatal("fleetServers was not preserved")
+	}
+	var recoveryStateCount int64
+	if err := check.Model(&model.ManagedForwardPlanState{}).Count(&recoveryStateCount).Error; err != nil {
+		t.Fatalf("count restored host-specific recovery state: %v", err)
+	}
+	if recoveryStateCount != 0 {
+		t.Fatalf("backup restore retained %d host-specific firewall recovery records", recoveryStateCount)
 	}
 }
 

@@ -832,6 +832,11 @@ func sanitizeAndValidateRestoreDBSnapshot(path string) error {
 		return err
 	}
 	conn = conn.WithContext(ctx)
+	if conn.Migrator().HasTable(&model.ManagedForwardPlanState{}) {
+		if err := conn.Where("1 = 1").Delete(&model.ManagedForwardPlanState{}).Error; err != nil {
+			return fmt.Errorf("invalidate host-specific firewall recovery state in backup: %w", err)
+		}
+	}
 
 	var settings []model.Setting
 	if err := conn.Where("key IN ?", []string{"webCertFile", "webKeyFile", "webDomain", "subCertFile", "subKeyFile", "subDomain"}).Find(&settings).Error; err != nil {

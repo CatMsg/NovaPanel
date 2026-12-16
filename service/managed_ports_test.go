@@ -179,6 +179,140 @@ func TestReconcileManagedForwardPlanPrunesAfterSuccessfulApply(t *testing.T) {
 	}
 }
 
+func TestReconcileManagedForwardPlanRestoresPreviousPlanAfterApplyFailure(t *testing.T) {
+	desired := &managedForwardPlan{entries: []managedForwardPlanEntry{{scope: "入站", spec: managedForwardSpec{tag: "new", listenPort: 4101, ports: []int{4101}, protocols: []string{"tcp"}, active: true}}}}
+	previous := &managedForwardPlan{entries: []managedForwardPlanEntry{{scope: "入站", spec: managedForwardSpec{tag: "old", listenPort: 4100, ports: []int{4100}, protocols: []string{"tcp"}, active: true}}}}
+	applyErr := errors.New("new firewall entry failed")
+	var applied []*managedForwardPlan
+	var pruned []*managedForwardPlan
+	err, committed := reconcileManagedForwardPlanWithRollback(desired, previous, func(plan *managedForwardPlan) error {
+		applied = append(applied, plan)
+		if plan == desired {
+			return applyErr
+		}
+		return nil
+	}, func(plan *managedForwardPlan) error {
+		pruned = append(pruned, plan)
+		return nil
+	})
+	if committed {
+		t.Fatal("failed desired plan must not be committed")
+	}
+	if !errors.Is(err, applyErr) || !strings.Contains(err.Error(), "开始恢复上次成功计划") {
+		t.Fatalf("expected desired failure and rollback context, got %v", err)
+	}
+	if len(applied) != 2 || applied[0] != desired || len(applied[1].entries) != 1 || applied[1].entries[0].spec.tag != "old" {
+		t.Fatalf("expected desired apply followed by prior-plan restore, got %#v", applied)
+	}
+	if len(pruned) != 1 || len(pruned[0].entries) != 1 || pruned[0].entries[0].spec.tag != "old" {
+		t.Fatalf("expected only prior plan to be pruned after rollback, got %#v", pruned)
+	}
+}
+
+func TestReconcileManagedForwardPlanRestoresPreviousPlanAfterPruneFailure(t *testing.T) {
+	desired := &managedForwardPlan{entries: []managedForwardPlanEntry{{scope: "入站", spec: managedForwardSpec{tag: "new", listenPort: 4101, ports: []int{4101}, protocols: []string{"tcp"}, active: true}}}}
+	previous := &managedForwardPlan{entries: []managedForwardPlanEntry{{scope: "入站", spec: managedForwardSpec{tag: "old", listenPort: 4100, ports: []int{4100}, protocols: []string{"tcp"}, active: true}}}}
+	pruneErr := errors.New("stale rule prune failed")
+	var applied []*managedForwardPlan
+	var pruned []*managedForwardPlan
+	err, committed := reconcileManagedForwardPlanWithRollback(desired, previous, func(plan *managedForwardPlan) error {
+		applied = append(applied, plan)
+		return nil
+	}, func(plan *managedForwardPlan) error {
+		pruned = append(pruned, plan)
+		if plan == desired {
+			return pruneErr
+		}
+		return nil
+	})
+	if committed {
+		t.Fatal("failed prune must not commit the desired plan")
+	}
+	if !errors.Is(err, pruneErr) || !strings.Contains(err.Error(), "清理过期受管防火墙规则失败") {
+		t.Fatalf("expected prune failure and rollback context, got %v", err)
+	}
+	if len(applied) != 2 || applied[0] != desired || len(applied[1].entries) != 1 || applied[1].entries[0].spec.tag != "old" {
+		t.Fatalf("expected desired apply followed by prior-plan restore, got %#v", applied)
+	}
+	if len(pruned) != 2 || pruned[0] != desired || len(pruned[1].entries) != 1 || pruned[1].entries[0].spec.tag != "old" {
+		t.Fatalf("expected desired prune failure followed by prior-plan prune, got %#v", pruned)
+	}
+}
+
+func TestReconcileManagedForwardPlanReportsRollbackFailure(t *testing.T) {
+	desired := &managedForwardPlan{}
+	previous := &managedForwardPlan{}
+	applyErr := errors.New("desired apply failed")
+	rollbackErr := errors.New("previous plan restore failed")
+	calls := 0
+	err, committed := reconcileManagedForwardPlanWithRollback(desired, previous, func(*managedForwardPlan) error {
+		calls++
+		if calls == 1 {
+			return applyErr
+		}
+		return rollbackErr
+	}, func(*managedForwardPlan) error { return nil })
+	if committed || !errors.Is(err, applyErr) || !errors.Is(err, rollbackErr) {
+		t.Fatalf("expected original and rollback failures to be preserved, committed=%v err=%v", committed, err)
+	}
+}
+
+func TestSyncManagedForwardSpecsAppliesNewTagBeforeRemovingOldTag(t *testing.T) {
+	oldSpec := managedForwardSpec{tag: "old-tag", listenPort: 4100, ports: []int{4100}, protocols: []string{"tcp"}, active: true}
+	newSpec := managedForwardSpec{tag: "new-tag", listenPort: 4101, ports: []int{4101}, protocols: []string{"tcp"}, active: true}
+	var calls []string
+	err := syncManagedForwardSpecsWithExecutor(oldSpec, newSpec, func(action, tag string, _ int, _ []managedPortRange, _ []string) error {
+		calls = append(calls, action+":"+tag)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("sync managed forwarding: %v", err)
+	}
+	if want := []string{"apply:new-tag", "remove:old-tag"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("new rule must be live before the old one is removed: got %v want %v", calls, want)
+	}
+}
+
+func TestSyncManagedForwardSpecsRestoresOldTagWhenCleanupFails(t *testing.T) {
+	oldSpec := managedForwardSpec{tag: "old-tag", listenPort: 4100, ports: []int{4100}, protocols: []string{"tcp"}, active: true}
+	newSpec := managedForwardSpec{tag: "new-tag", listenPort: 4101, ports: []int{4101}, protocols: []string{"tcp"}, active: true}
+	removeErr := errors.New("old managed rule could not be removed")
+	var calls []string
+	err := syncManagedForwardSpecsWithExecutor(oldSpec, newSpec, func(action, tag string, _ int, _ []managedPortRange, _ []string) error {
+		calls = append(calls, action+":"+tag)
+		if action == "remove" && tag == "old-tag" {
+			return removeErr
+		}
+		return nil
+	})
+	if !errors.Is(err, removeErr) {
+		t.Fatalf("expected old-rule cleanup failure to be returned, got %v", err)
+	}
+	if want := []string{"apply:new-tag", "remove:old-tag", "remove:new-tag", "apply:old-tag"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("cleanup failure must remove the new rule and restore the old one: got %v want %v", calls, want)
+	}
+}
+
+func TestSyncManagedForwardSpecsRestoresOldTagWhenNewApplyFails(t *testing.T) {
+	oldSpec := managedForwardSpec{tag: "old-tag", listenPort: 4100, ports: []int{4100}, protocols: []string{"tcp"}, active: true}
+	newSpec := managedForwardSpec{tag: "new-tag", listenPort: 4101, ports: []int{4101}, protocols: []string{"tcp"}, active: true}
+	applyErr := errors.New("new managed rule could not be applied")
+	var calls []string
+	err := syncManagedForwardSpecsWithExecutor(oldSpec, newSpec, func(action, tag string, _ int, _ []managedPortRange, _ []string) error {
+		calls = append(calls, action+":"+tag)
+		if action == "apply" && tag == "new-tag" {
+			return applyErr
+		}
+		return nil
+	})
+	if !errors.Is(err, applyErr) {
+		t.Fatalf("expected new-rule apply failure to be returned, got %v", err)
+	}
+	if want := []string{"apply:new-tag", "remove:new-tag", "apply:old-tag"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("failed new rule must be followed by restoring the old rule: got %v want %v", calls, want)
+	}
+}
+
 func TestValidateManagedPanelPorts(t *testing.T) {
 	originalPorts := getSSHListenPorts()
 	t.Cleanup(func() {
@@ -318,23 +452,16 @@ func TestManagedPortForwardingReplaceHoldsReadLockUntilApplyFinishes(t *testing.
 		tag: "replace-lock-test", listenPort: 31002, ports: []int{31002},
 		protocols: []string{"tcp"}, active: true,
 	}
-	removeStarted := make(chan struct{})
 	applyStarted := make(chan struct{})
-	releaseRemove := make(chan struct{})
 	releaseApply := make(chan struct{})
-	var releaseRemoveOnce, releaseApplyOnce sync.Once
-	releaseRemoveGate := func() { releaseRemoveOnce.Do(func() { close(releaseRemove) }) }
+	var releaseApplyOnce sync.Once
 	releaseApplyGate := func() { releaseApplyOnce.Do(func() { close(releaseApply) }) }
 	defer func() {
-		releaseRemoveGate()
 		releaseApplyGate()
 	}()
 
 	execute := func(action, _ string, _ int, _ []managedPortRange, _ []string) error {
 		switch action {
-		case "remove":
-			close(removeStarted)
-			<-releaseRemove
 		case "apply":
 			close(applyStarted)
 			<-releaseApply
@@ -346,9 +473,9 @@ func TestManagedPortForwardingReplaceHoldsReadLockUntilApplyFinishes(t *testing.
 	mutationDone := make(chan error, 1)
 	go func() { mutationDone <- syncManagedForwardSpecsWithExecutor(oldSpec, newSpec, execute) }()
 	select {
-	case <-removeStarted:
+	case <-applyStarted:
 	case <-time.After(time.Second):
-		t.Fatal("replace did not begin by removing the old rule")
+		t.Fatal("replace did not begin applying the replacement rule")
 	}
 
 	rebuildAcquired := make(chan struct{})
@@ -364,14 +491,6 @@ func TestManagedPortForwardingReplaceHoldsReadLockUntilApplyFinishes(t *testing.
 			t.Fatalf("rebuild interleaved with port replacement during %s", stage)
 		case <-time.After(25 * time.Millisecond):
 		}
-	}
-	assertRebuildBlocked("old-rule removal")
-
-	releaseRemoveGate()
-	select {
-	case <-applyStarted:
-	case <-time.After(time.Second):
-		t.Fatal("replace did not proceed to applying the new rule")
 	}
 	assertRebuildBlocked("new-rule application")
 	releaseApplyGate()
@@ -401,24 +520,17 @@ func TestManagedPortForwardingReplacementsAreSerialized(t *testing.T) {
 	firstNew := managedForwardSpec{tag: "serial-replace-test", listenPort: 31102, ports: []int{31102}, protocols: []string{"tcp"}, active: true}
 	secondOld := firstNew
 	secondNew := managedForwardSpec{tag: "serial-replace-test", listenPort: 31103, ports: []int{31103}, protocols: []string{"tcp"}, active: true}
-	firstRemoveStarted := make(chan struct{})
 	firstApplyStarted := make(chan struct{})
 	secondCommandStarted := make(chan struct{})
-	releaseFirstRemove := make(chan struct{})
 	releaseFirstApply := make(chan struct{})
-	var releaseRemoveOnce, releaseApplyOnce, secondCommandOnce sync.Once
-	releaseRemove := func() { releaseRemoveOnce.Do(func() { close(releaseFirstRemove) }) }
+	var releaseApplyOnce, secondCommandOnce sync.Once
 	releaseApply := func() { releaseApplyOnce.Do(func() { close(releaseFirstApply) }) }
 	defer func() {
-		releaseRemove()
 		releaseApply()
 	}()
 
 	firstExecutor := func(action, _ string, _ int, _ []managedPortRange, _ []string) error {
 		switch action {
-		case "remove":
-			close(firstRemoveStarted)
-			<-releaseFirstRemove
 		case "apply":
 			close(firstApplyStarted)
 			<-releaseFirstApply
@@ -432,9 +544,9 @@ func TestManagedPortForwardingReplacementsAreSerialized(t *testing.T) {
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- syncManagedForwardSpecsWithExecutor(firstOld, firstNew, firstExecutor) }()
 	select {
-	case <-firstRemoveStarted:
+	case <-firstApplyStarted:
 	case <-time.After(time.Second):
-		t.Fatal("first replacement did not start")
+		t.Fatal("first replacement did not start applying")
 	}
 	secondCallStarted := make(chan struct{})
 	secondDone := make(chan error, 1)
@@ -443,18 +555,6 @@ func TestManagedPortForwardingReplacementsAreSerialized(t *testing.T) {
 		secondDone <- syncManagedForwardSpecsWithExecutor(secondOld, secondNew, secondExecutor)
 	}()
 	<-secondCallStarted
-	select {
-	case <-secondCommandStarted:
-		t.Fatal("second replacement interleaved before the first removed its old rule")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	releaseRemove()
-	select {
-	case <-firstApplyStarted:
-	case <-time.After(time.Second):
-		t.Fatal("first replacement did not reach new-rule application")
-	}
 	select {
 	case <-secondCommandStarted:
 		t.Fatal("second replacement interleaved before the first applied its new rule")

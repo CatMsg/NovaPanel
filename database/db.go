@@ -180,6 +180,9 @@ func InitDB(dbPath string) error {
 			if err := createIndexes(tx); err != nil {
 				return err
 			}
+			if err := ensureManagedForwardPlanStateTable(tx); err != nil {
+				return err
+			}
 			if _, err := ensureTLSReferenceTriggers(tx); err != nil {
 				return err
 			}
@@ -194,8 +197,28 @@ func InitDB(dbPath string) error {
 		if err := validateIndexes(tx); err != nil {
 			return err
 		}
-		return migrateLegacyAPITokens(tx)
+		if err := migrateLegacyAPITokens(tx); err != nil {
+			return err
+		}
+		return ensureManagedForwardPlanStateTable(tx)
 	})
+}
+
+// This owner-scoped recovery journal is optional in old backups, so keep it
+// outside schemaModels and add only this known additive table on open.
+func ensureManagedForwardPlanStateTable(tx *gorm.DB) error {
+	stateModel := &model.ManagedForwardPlanState{}
+	if !tx.Migrator().HasTable(stateModel) {
+		if err := tx.Migrator().CreateTable(stateModel); err != nil {
+			return fmt.Errorf("create managed forwarding recovery state table: %w", err)
+		}
+	}
+	for _, column := range []string{"id", "host_id", "plan_json", "updated_at"} {
+		if !tx.Migrator().HasColumn(stateModel, column) {
+			return fmt.Errorf("database schema is missing column managed_forward_plan_states.%s", column)
+		}
+	}
+	return nil
 }
 
 // ValidateCurrentSchema opens an existing database read-only and verifies the

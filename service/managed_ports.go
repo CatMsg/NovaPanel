@@ -193,6 +193,69 @@ func reconcileManagedForwardPlan(plan *managedForwardPlan, apply func() error, p
 	return errors.Join(errors.Join(plan.issues...), prune(plan))
 }
 
+func reconcileManagedForwardPlanWithRollback(
+	desired, previous *managedForwardPlan,
+	apply func(*managedForwardPlan) error,
+	prune func(*managedForwardPlan) error,
+) (error, bool) {
+	if desired == nil || previous == nil {
+		return fmt.Errorf("端口转发事务缺少目标或恢复计划"), false
+	}
+	if apply == nil || prune == nil {
+		return fmt.Errorf("端口转发事务操作不完整"), false
+	}
+	rollback := func(cause error) error {
+		safePrevious, skipped := safeManagedForwardRollbackPlan(previous)
+		if applyErr := apply(safePrevious); applyErr != nil {
+			return errors.Join(cause, fmt.Errorf("恢复上一份受管防火墙计划失败: %w", applyErr), skipped)
+		}
+		if pruneErr := prune(safePrevious); pruneErr != nil {
+			return errors.Join(cause, fmt.Errorf("恢复上一份受管防火墙计划后清理失败: %w", pruneErr), skipped)
+		}
+		return errors.Join(cause, skipped)
+	}
+	if err := apply(desired); err != nil {
+		return rollback(fmt.Errorf("应用目标受管防火墙计划失败，开始恢复上次成功计划: %w", err)), false
+	}
+	if err := prune(desired); err != nil {
+		return rollback(fmt.Errorf("清理过期受管防火墙规则失败，开始恢复上次成功计划: %w", err)), false
+	}
+	return errors.Join(desired.issues...), true
+}
+
+func safeManagedForwardRollbackPlan(plan *managedForwardPlan) (*managedForwardPlan, error) {
+	if plan == nil {
+		return &managedForwardPlan{entries: make([]managedForwardPlanEntry, 0)}, nil
+	}
+	safePlan := &managedForwardPlan{entries: make([]managedForwardPlanEntry, 0, len(plan.entries))}
+	var skipped []error
+	for _, entry := range plan.entries {
+		spec := entry.spec.normalized()
+		if err := validateManagedForwardSpecPorts(spec); err != nil {
+			skipped = append(skipped, fmt.Errorf("恢复计划跳过 %s %s，以保留当前 SSH 端口安全: %w", entry.scope, spec.tag, err))
+			continue
+		}
+		safePlan.entries = append(safePlan.entries, managedForwardPlanEntry{scope: entry.scope, spec: spec})
+	}
+	return safePlan, errors.Join(skipped...)
+}
+
+func cloneManagedForwardPlan(plan *managedForwardPlan) *managedForwardPlan {
+	if plan == nil {
+		return nil
+	}
+	cloned := &managedForwardPlan{entries: make([]managedForwardPlanEntry, 0, len(plan.entries)), issues: append([]error(nil), plan.issues...)}
+	for _, entry := range plan.entries {
+		spec := entry.spec.normalized()
+		spec.ports = append([]int(nil), spec.ports...)
+		spec.portRanges = append([]managedPortRange(nil), spec.portRanges...)
+		spec.protocols = append([]string(nil), spec.protocols...)
+		spec.removeProtocols = append([]string(nil), spec.removeProtocols...)
+		cloned.entries = append(cloned.entries, managedForwardPlanEntry{scope: entry.scope, spec: spec})
+	}
+	return cloned
+}
+
 func managedForwardChainName(tag string) string {
 	sum := sha256.Sum256([]byte(tag))
 	return "NPHY2_" + fmt.Sprintf("%x", sum[:6])
@@ -277,7 +340,7 @@ func applyManagedForwardSpec(spec managedForwardSpec) error {
 }
 
 func syncManagedForwardSpecs(oldSpec, newSpec managedForwardSpec) error {
-	return syncManagedForwardSpecsWithExecutor(oldSpec, newSpec, executePortForwardRangeScript)
+	return syncManagedForwardSpecsWithPersistedState(oldSpec, newSpec, executePortForwardRangeScript)
 }
 
 type managedForwardScriptExecutor func(action, tag string, listenPort int, ranges []managedPortRange, protocols []string) error
@@ -286,6 +349,23 @@ func syncManagedForwardSpecsWithExecutor(oldSpec, newSpec managedForwardSpec, ex
 	// Keep remove/apply/rollback indivisible relative to exclusive rebuilds.
 	return withManagedPortForwardingMutation(func() error {
 		return syncManagedForwardSpecsUnderReadLock(oldSpec, newSpec, execute)
+	})
+}
+
+func syncManagedForwardSpecsWithPersistedState(oldSpec, newSpec managedForwardSpec, execute managedForwardScriptExecutor) error {
+	return withManagedPortForwardingMutation(func() error {
+		if err := syncManagedForwardSpecsUnderReadLock(oldSpec, newSpec, execute); err != nil {
+			return err
+		}
+		updated, stateErr := updateManagedForwardPlanState(oldSpec, newSpec)
+		if stateErr == nil || !updated {
+			return stateErr
+		}
+		rollbackErr := syncManagedForwardSpecsUnderReadLock(newSpec, oldSpec, execute)
+		if rollbackErr != nil {
+			return errors.Join(stateErr, fmt.Errorf("恢复受管端口规则及恢复记录失败: %w", rollbackErr))
+		}
+		return stateErr
 	})
 }
 
@@ -303,32 +383,50 @@ func syncManagedForwardSpecsUnderReadLock(oldSpec, newSpec managedForwardSpec, e
 		return nil
 	}
 
-	if oldSpec.active {
-		if err := execute("remove", oldSpec.tag, oldSpec.listenPort, oldSpec.portRanges, oldSpec.removeProtocols); err != nil {
-			return err
-		}
-	}
-
 	if !newSpec.active {
+		if oldSpec.active {
+			return execute("remove", oldSpec.tag, oldSpec.listenPort, oldSpec.portRanges, oldSpec.removeProtocols)
+		}
 		return nil
 	}
 
 	if err := execute("apply", newSpec.tag, newSpec.listenPort, newSpec.portRanges, newSpec.protocols); err != nil {
 		if oldSpec.active {
-			rollbackErr := execute("apply", oldSpec.tag, oldSpec.listenPort, oldSpec.portRanges, oldSpec.protocols)
-			if rollbackErr != nil {
-				return errors.Join(err, fmt.Errorf("rollback managed port forwarding for %s failed: %w", newSpec.tag, rollbackErr))
+			var cleanupErr error
+			if oldSpec.tag != newSpec.tag {
+				cleanupErr = execute("remove", newSpec.tag, newSpec.listenPort, newSpec.portRanges, newSpec.removeProtocols)
 			}
+			rollbackErr := execute("apply", oldSpec.tag, oldSpec.listenPort, oldSpec.portRanges, oldSpec.protocols)
+			return errors.Join(err,
+				wrapManagedForwardCompensationError("cleanup partially-applied managed port forwarding", newSpec.tag, cleanupErr),
+				wrapManagedForwardCompensationError("restore previous managed port forwarding", oldSpec.tag, rollbackErr))
 		} else {
-			rollbackErr := execute("remove", newSpec.tag, newSpec.listenPort, newSpec.portRanges, newSpec.removeProtocols)
-			if rollbackErr != nil {
-				return errors.Join(err, fmt.Errorf("cleanup managed port forwarding for %s failed: %w", newSpec.tag, rollbackErr))
+			cleanupErr := execute("remove", newSpec.tag, newSpec.listenPort, newSpec.portRanges, newSpec.removeProtocols)
+			if cleanupErr != nil {
+				return errors.Join(err, fmt.Errorf("cleanup managed port forwarding for %s failed: %w", newSpec.tag, cleanupErr))
 			}
 		}
 		return err
 	}
 
+	if oldSpec.active && oldSpec.tag != newSpec.tag {
+		if err := execute("remove", oldSpec.tag, oldSpec.listenPort, oldSpec.portRanges, oldSpec.removeProtocols); err != nil {
+			cleanupErr := execute("remove", newSpec.tag, newSpec.listenPort, newSpec.portRanges, newSpec.removeProtocols)
+			rollbackErr := execute("apply", oldSpec.tag, oldSpec.listenPort, oldSpec.portRanges, oldSpec.protocols)
+			return errors.Join(err,
+				wrapManagedForwardCompensationError("cleanup newly-applied managed port forwarding", newSpec.tag, cleanupErr),
+				wrapManagedForwardCompensationError("restore previous managed port forwarding", oldSpec.tag, rollbackErr))
+		}
+	}
+
 	return nil
+}
+
+func wrapManagedForwardCompensationError(operation, tag string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s for %s failed: %w", operation, tag, err)
 }
 
 func ValidateManagedPanelPorts(webPort, subPort int) error {
@@ -358,17 +456,27 @@ func syncManagedPortForwarding(tag string, oldPort, newPort int) error {
 	if runtime.GOOS != "linux" {
 		return nil
 	}
-	return withManagedPortForwardingMutation(func() error {
-		return syncManagedPortForwardingUnderMutationLock(tag, oldPort, newPort, executePortForwardRangeScript)
-	})
+	oldSpec, newSpec, err := managedPanelPortForwardSpecs(tag, oldPort, newPort)
+	if err != nil {
+		return err
+	}
+	return syncManagedForwardSpecsWithPersistedState(oldSpec, newSpec, executePortForwardRangeScript)
 }
 
 func syncManagedPortForwardingUnderMutationLock(tag string, oldPort, newPort int, execute managedForwardScriptExecutor) error {
+	oldSpec, newSpec, err := managedPanelPortForwardSpecs(tag, oldPort, newPort)
+	if err != nil {
+		return err
+	}
+	return syncManagedForwardSpecsUnderReadLock(oldSpec, newSpec, execute)
+}
+
+func managedPanelPortForwardSpecs(tag string, oldPort, newPort int) (managedForwardSpec, managedForwardSpec, error) {
 	if oldPort < 0 || oldPort > 65535 {
-		return fmt.Errorf("invalid old port: %d", oldPort)
+		return managedForwardSpec{}, managedForwardSpec{}, fmt.Errorf("invalid old port: %d", oldPort)
 	}
 	if newPort < 0 || newPort > 65535 {
-		return fmt.Errorf("invalid port: %d", newPort)
+		return managedForwardSpec{}, managedForwardSpec{}, fmt.Errorf("invalid port: %d", newPort)
 	}
 	oldSpec := managedForwardSpec{
 		tag:             tag,
@@ -386,7 +494,7 @@ func syncManagedPortForwardingUnderMutationLock(tag string, oldPort, newPort int
 		removeProtocols: managedPanelCleanupProtocols,
 		active:          newPort > 0,
 	}
-	return syncManagedForwardSpecsUnderReadLock(oldSpec, newSpec, execute)
+	return oldSpec, newSpec, nil
 }
 
 func runPortForwardRangeScript(action string, tag string, listenPort int, ranges []managedPortRange, protocols []string) error {
@@ -503,34 +611,53 @@ func syncManagedPanelPortForwarding(oldWebPort, newWebPort, oldSubPort, newSubPo
 	if _, err := ensureFirewallBackend(); err != nil {
 		return err
 	}
-	return syncManagedPanelPortForwardingTransaction(oldWebPort, newWebPort, oldSubPort, newSubPort, executePortForwardRangeScript)
+	return withManagedPortForwardingMutation(func() error {
+		if err := syncManagedPanelPortForwardingTransactionUnderLock(oldWebPort, newWebPort, oldSubPort, newSubPort, executePortForwardRangeScript); err != nil {
+			return err
+		}
+		oldWeb, newWeb, _ := managedPanelPortForwardSpecs(managedWebPortForwardTag, oldWebPort, newWebPort)
+		oldSub, newSub, _ := managedPanelPortForwardSpecs(managedSubPortForwardTag, oldSubPort, newSubPort)
+		updated, stateErr := updateManagedForwardPlanState(oldWeb, newWeb, oldSub, newSub)
+		if stateErr == nil || !updated {
+			return stateErr
+		}
+		rollbackErr := syncManagedPanelPortForwardingTransactionUnderLock(newWebPort, oldWebPort, newSubPort, oldSubPort, executePortForwardRangeScript)
+		if rollbackErr != nil {
+			return errors.Join(stateErr, fmt.Errorf("恢复面板监听器及防火墙配置失败: %w", rollbackErr))
+		}
+		return stateErr
+	})
 }
 
 func syncManagedPanelPortForwardingTransaction(oldWebPort, newWebPort, oldSubPort, newSubPort int, execute managedForwardScriptExecutor) error {
+	return withManagedPortForwardingMutation(func() error {
+		return syncManagedPanelPortForwardingTransactionUnderLock(oldWebPort, newWebPort, oldSubPort, newSubPort, execute)
+	})
+}
+
+func syncManagedPanelPortForwardingTransactionUnderLock(oldWebPort, newWebPort, oldSubPort, newSubPort int, execute managedForwardScriptExecutor) error {
 	changedWeb := oldWebPort != newWebPort
 	changedSub := oldSubPort != newSubPort
 	if !changedWeb && !changedSub {
 		return nil
 	}
-	return withManagedPortForwardingMutation(func() error {
-		if changedWeb {
-			if err := syncManagedPortForwardingUnderMutationLock(managedWebPortForwardTag, oldWebPort, newWebPort, execute); err != nil {
-				return err
-			}
+	if changedWeb {
+		if err := syncManagedPortForwardingUnderMutationLock(managedWebPortForwardTag, oldWebPort, newWebPort, execute); err != nil {
+			return err
 		}
-		if changedSub {
-			if err := syncManagedPortForwardingUnderMutationLock(managedSubPortForwardTag, oldSubPort, newSubPort, execute); err != nil {
-				if changedWeb {
-					rollbackErr := syncManagedPortForwardingUnderMutationLock(managedWebPortForwardTag, newWebPort, oldWebPort, execute)
-					if rollbackErr != nil {
-						return errors.Join(err, fmt.Errorf("rollback managed web port forwarding failed: %w", rollbackErr))
-					}
+	}
+	if changedSub {
+		if err := syncManagedPortForwardingUnderMutationLock(managedSubPortForwardTag, oldSubPort, newSubPort, execute); err != nil {
+			if changedWeb {
+				rollbackErr := syncManagedPortForwardingUnderMutationLock(managedWebPortForwardTag, newWebPort, oldWebPort, execute)
+				if rollbackErr != nil {
+					return errors.Join(err, fmt.Errorf("rollback managed web port forwarding failed: %w", rollbackErr))
 				}
-				return err
 			}
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func (s *SettingService) SyncManagedPanelPortForwarding(oldWebPort, newWebPort, oldSubPort, newSubPort int) error {
@@ -699,12 +826,43 @@ func (s *SettingService) RebuildAllManagedPortForwarding(inboundService *Inbound
 	if err != nil {
 		return fmt.Errorf("managed port forwarding preflight failed; existing rules were preserved: %w", err)
 	}
+	hostID := currentManagedForwardHostID()
+	previousPlan, hasPreviousPlan, err := loadManagedForwardPlanState(database.GetDB(), hostID)
+	if err != nil {
+		return fmt.Errorf("managed port forwarding preflight failed; existing rules were preserved: %w", err)
+	}
+	if !hasPreviousPlan {
+		// Before the first journaled run, a fully validated database plan is the
+		// last-known-good baseline: successful service mutations keep it in sync.
+		previousPlan = cloneManagedForwardPlan(plan)
+	}
+	applyPlan := func(candidate *managedForwardPlan) error {
+		withoutIssues := cloneManagedForwardPlan(candidate)
+		withoutIssues.issues = nil
+		return applyManagedForwardPlan(withoutIssues)
+	}
+	prunePlan := func(candidate *managedForwardPlan) error {
+		return executePortForwardPruneScript(backend, candidate)
+	}
+	reconcileErr, committed := reconcileManagedForwardPlanWithRollback(plan, previousPlan, applyPlan, prunePlan)
+	if !committed {
+		return reconcileErr
+	}
+	if hostID != "" {
+		if err := saveManagedForwardPlanState(database.GetDB(), hostID, plan); err != nil {
+			return reconcileManagedForwardPlanWithRollbackError(err, previousPlan, applyPlan, prunePlan)
+		}
+	}
+	return reconcileErr
+}
 
-	return reconcileManagedForwardPlan(plan, func() error {
-		applyPlan := *plan
-		applyPlan.issues = nil
-		return applyManagedForwardPlan(&applyPlan)
-	}, func(plan *managedForwardPlan) error {
-		return executePortForwardPruneScript(backend, plan)
-	})
+func reconcileManagedForwardPlanWithRollbackError(cause error, previous *managedForwardPlan, apply func(*managedForwardPlan) error, prune func(*managedForwardPlan) error) error {
+	safePrevious, skipped := safeManagedForwardRollbackPlan(previous)
+	if applyErr := apply(safePrevious); applyErr != nil {
+		return errors.Join(fmt.Errorf("保存受管防火墙恢复计划失败: %w", cause), fmt.Errorf("回滚防火墙规则失败: %w", applyErr), skipped)
+	}
+	if pruneErr := prune(safePrevious); pruneErr != nil {
+		return errors.Join(fmt.Errorf("保存受管防火墙恢复计划失败: %w", cause), fmt.Errorf("回滚后清理防火墙规则失败: %w", pruneErr), skipped)
+	}
+	return errors.Join(fmt.Errorf("保存受管防火墙恢复计划失败: %w", cause), skipped)
 }
