@@ -304,6 +304,7 @@ export default {
     order: "Order",
     random: "Random",
     changeLimits: "Change limits",
+    enableIfEligible: "Re-enable users with unexpired accounts and available quota",
     addInbounds: "Add inbounds",
     removeInbounds: "Remove inbounds",
     addDays: "Add days",

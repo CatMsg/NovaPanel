@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -73,6 +74,82 @@ func TestManagedForwardPlanStateRejectsCorruptAndInvalidEntries(t *testing.T) {
 	}
 	if _, _, err := loadManagedForwardPlanState(db, "host-a"); err == nil {
 		t.Fatal("invalid port ranges must be rejected")
+	}
+	for _, doc := range []string{"null", "{}", `{"entries":null}`} {
+		if err := db.Model(&model.ManagedForwardPlanState{}).Where("id = ?", managedForwardPlanStateID).Update("plan_json", []byte(doc)).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := loadManagedForwardPlanState(db, "host-a"); err == nil {
+			t.Fatalf("%s must not be treated as a plan to prune all rules", doc)
+		}
+	}
+}
+
+func TestManagedForwardChangesUndoFailedJournalWrite(t *testing.T) {
+	db := openManagedForwardStateTestDB(t)
+	plan := sampleManagedForwardPlan()
+	if err := saveManagedForwardPlanState(db, "host-a", plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("CREATE TRIGGER fail_journal BEFORE UPDATE ON managed_forward_plan_states BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	persist := func(changes ...managedForwardSpec) error {
+		return db.Transaction(func(tx *gorm.DB) error {
+			_, err := updateManagedForwardPlanStateIn(tx, "host-a", changes...)
+			return err
+		})
+	}
+	var calls []string
+	execute := func(action, tag string, port int, _ []managedPortRange, _ []string) error {
+		calls = append(calls, fmt.Sprintf("%s:%s:%d", action, tag, port))
+		return nil
+	}
+	original := plan.entries[0].spec
+	renamed := original
+	renamed.tag = "inbound-b"
+	if err := syncManagedForwardChanges(execute, persist, original, original); err != nil || len(calls) != 0 {
+		t.Fatalf("unchanged rule should not touch the firewall or journal: %v, %v", calls, err)
+	}
+	if err := syncManagedForwardChanges(execute, persist, original, renamed); err == nil {
+		t.Fatal("missing journal failure")
+	}
+	want := []string{"apply:inbound-b:4100", "remove:inbound-a:4100", "apply:inbound-a:4100", "remove:inbound-b:4100"}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("rename compensation: got %v want %v", calls, want)
+	}
+	calls = nil
+	if err := syncManagedPanelPortForwardingTransaction(2095, 3000, 2096, 3001, execute, persist); err == nil {
+		t.Fatal("missing panel journal failure")
+	}
+	want = []string{
+		"remove:panel-web-port:2095", "apply:panel-web-port:3000", "remove:panel-sub-port:2096", "apply:panel-sub-port:3001",
+		"remove:panel-sub-port:3001", "apply:panel-sub-port:2096", "remove:panel-web-port:3000", "apply:panel-web-port:2095",
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("panel compensation: got %v want %v", calls, want)
+	}
+	got, exists, err := loadManagedForwardPlanState(db, "host-a")
+	if err != nil || !exists || !reflect.DeepEqual(got.entries, plan.entries) {
+		t.Fatalf("previous journal not preserved: %#v, %v", got, err)
+	}
+}
+
+func TestManagedForwardChangesContinueRollbackAfterFailure(t *testing.T) {
+	writeErr, restoreErr := errors.New("journal failed"), errors.New("subscription restore failed")
+	webRestored := false
+	execute := func(action, tag string, port int, _ []managedPortRange, _ []string) error {
+		if action == "apply" && port == 2096 {
+			return restoreErr
+		}
+		if action == "apply" && port == 2095 {
+			webRestored = true
+		}
+		return nil
+	}
+	err := syncManagedPanelPortForwardingTransaction(2095, 3000, 2096, 3001, execute, func(...managedForwardSpec) error { return writeErr })
+	if !webRestored || !errors.Is(err, writeErr) || !errors.Is(err, restoreErr) {
+		t.Fatalf("web restored=%v, joined error=%v", webRestored, err)
 	}
 }
 

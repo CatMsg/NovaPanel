@@ -55,6 +55,8 @@ func TestBackupStripsRemoteSecretsAndRehearsalIsReadOnly(t *testing.T) {
 	settings["subPath"] = "/sub/"
 	settings["config"] = `{"log":{"level":"info"}}`
 	settings["maintenanceMode"] = "false"
+	settings["sessionMaxAge"] = "0"
+	settings["subUpdates"] = "12"
 	for key, value := range map[string]string{
 		"remoteBackupConfig": `{"password":"synthetic-never-export"}`, "remoteBackupOwner": "synthetic-owner", "remoteBackupState": "synthetic-state",
 		"webCertFile": "", "webKeyFile": "", "webDomain": "", "subCertFile": "", "subKeyFile": "", "subDomain": "", "test-marker": "preserve",
@@ -65,6 +67,10 @@ func TestBackupStripsRemoteSecretsAndRehearsalIsReadOnly(t *testing.T) {
 		if err := GetDB().Create(&model.Setting{Key: key, Value: value}).Error; err != nil {
 			t.Fatal(err)
 		}
+	}
+	journal := model.ManagedForwardPlanState{Id: 1, HostId: "synthetic-host-digest", PlanJSON: []byte(`{"entries":[{"tag":"synthetic-private-rule"}]}`)}
+	if err := GetDB().Create(&journal).Error; err != nil {
+		t.Fatal(err)
 	}
 	path, cleanup, err := CreateDBBackup("")
 	if err != nil {
@@ -81,6 +87,13 @@ func TestBackupStripsRemoteSecretsAndRehearsalIsReadOnly(t *testing.T) {
 	}
 	if bytes.Contains(before, []byte("synthetic-never-export")) || bytes.Contains(before, []byte("synthetic-owner")) {
 		t.Fatal("snapshot contains removed secret or ownership bytes")
+	}
+	if bytes.Contains(before, []byte(journal.HostId)) || bytes.Contains(before, []byte("synthetic-private-rule")) {
+		t.Fatal("snapshot retained host-specific firewall recovery data")
+	}
+	var live model.ManagedForwardPlanState
+	if err := GetDB().First(&live, journal.Id).Error; err != nil || live.HostId != journal.HostId || !bytes.Equal(live.PlanJSON, journal.PlanJSON) {
+		t.Fatalf("export changed the live firewall recovery journal: %v", err)
 	}
 	backupDB, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 	if err != nil {

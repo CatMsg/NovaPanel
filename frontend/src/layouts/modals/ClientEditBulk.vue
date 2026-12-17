@@ -41,8 +41,8 @@
                 </v-col>
                 <v-col cols="12" sm="6" md="4">
                   <v-switch
-                    v-model="editData.enable"
-                    :label="$t('enable')"
+                    v-model="editData.enableIfEligible"
+                    :label="$t('bulk.enableIfEligible')"
                     color="primary"
                     hide-details
                   ></v-switch>
@@ -106,7 +106,7 @@
           color="primary"
           variant="tonal"
           :loading="loading"
-          :disabled="selectedClients.values.length == 0"
+          :disabled="loading || getTargetClients().length === 0"
           @click="saveChanges"
         >
           {{ $t('actions.save') }}
@@ -120,7 +120,8 @@
 import Users from '@/components/Users.vue'
 import { i18n } from '@/locales'
 import Data from '@/store/modules/data';
-import { Client } from '@/types/clients';
+import type { Client } from '@/types/clients'
+import { newBulkClientEdit, prepareBulkClientEdits } from '@/utils/clientBulkEdit'
 
 export default {
   props: ['visible', 'clients', 'inboundTags'],
@@ -136,14 +137,7 @@ export default {
         { title: i18n.global.t('bulk.removeInbounds'), value: 'remove_inbounds' },
         { title: i18n.global.t('actions.delbulk'), value: 'delete_bulk' },
       ],
-      editData: {
-        enable: true,
-        addDays: 0,
-        addVolume: 0,
-        uploadLimit: null as number | null,
-        downloadLimit: null as number | null,
-        inboundTags: [] as number[],
-      },
+      editData: newBulkClientEdit(),
       selectedClients: {
         model: 'none',
         values: [] as any[],
@@ -172,54 +166,25 @@ export default {
       }
     },
     async saveChanges() {
+      if (this.loading) return
+      const targets = this.getTargetClients()
+      if (!targets.length) return
       this.loading = true
-      const targetClients = this.getTargetClients()
-      switch (this.actionMode) {
-        case 'change_limits':
-          targetClients.forEach((c: Client) => {
-            if (this.editData.addVolume != 0 && c.volume > 0)
-              c.volume += this.editData.addVolume*(1024 ** 3)
-            if (this.editData.addDays != 0 && c.expiry > 0)
-              c.expiry += this.editData.addDays*(24 * 60 * 60)
-            if (this.editData.uploadLimit !== null && Number.isFinite(this.editData.uploadLimit))
-              c.uploadLimit = this.editData.uploadLimit > 0 ? Math.round(this.editData.uploadLimit * 1_000_000 / 8) : 0
-            if (this.editData.downloadLimit !== null && Number.isFinite(this.editData.downloadLimit))
-              c.downloadLimit = this.editData.downloadLimit > 0 ? Math.round(this.editData.downloadLimit * 1_000_000 / 8) : 0
-            if (this.editData.enable)
-              c.enable = (c.volume == 0 || c.up + c.down < c.volume) && (c.expiry == 0 || c.expiry > Date.now()/1000)
-          })
-          break
-        case 'add_inbounds':
-          targetClients.forEach((c: Client) => {
-            this.editData.inboundTags.forEach((t: number) => {
-              if (!c.inbounds.includes(t)) {
-                c.inbounds.push(t)
-              }
-            })
-            c.inbounds = c.inbounds.sort()
-          })
-          break
-        case 'remove_inbounds':
-          targetClients.forEach((c: Client) => {
-            c.inbounds = c.inbounds.filter((i: number) => !this.editData.inboundTags.includes(i))
-          })
-          break
-        case 'delete_bulk':
-          const success = await Data().save("clients", "delbulk", targetClients.map((c: Client) => c.id))
-          if (success) this.closeModal()
-          this.loading = false
-          return
+      try {
+        const success = this.actionMode === 'delete_bulk'
+          ? await Data().save("clients", "delbulk", targets.map(client => client.id))
+          : await Data().save("clients", "editbulk", prepareBulkClientEdits(targets, this.actionMode, this.editData))
+        if (success) this.closeModal()
+      } finally {
+        this.loading = false
       }
-      const success = await Data().save("clients", 'editbulk', targetClients)
-      if (success) this.closeModal()
-      this.loading = false
     },
   },
   watch: {
     visible(newVal) {
       if (newVal) {
         this.actionMode = 'change_limits'
-        this.editData = { enable: true, addDays: 0, addVolume: 0, uploadLimit: null, downloadLimit: null, inboundTags: [] }
+        this.editData = newBulkClientEdit()
         this.selectedClients = { model: 'none', values: [] }
       }
     },

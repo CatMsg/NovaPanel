@@ -314,6 +314,11 @@ func (s *SettingService) RestorePanelRestartSettingsIfUnchanged(expected, previo
 			if err := s.saveSettingTx(tx, key, oldValue); err != nil {
 				return err
 			}
+			if key == "timeLocation" {
+				if err := rescheduleMonthlyClientResetsTx(tx, oldValue); err != nil {
+					return err
+				}
+			}
 			changed = true
 		}
 		return nil
@@ -734,14 +739,14 @@ func (s *SettingService) preparePortChange(tx *gorm.DB, settings map[string]stri
 	change.newWebPort = oldWebPort
 	change.newSubPort = oldSubPort
 
-	if rawWebPort, ok := settings["webPort"]; ok && rawWebPort != "" {
+	if rawWebPort, ok := settings["webPort"]; ok {
 		change.newWebPort, err = strconv.Atoi(rawWebPort)
 		if err != nil {
 			return change, err
 		}
 		change.webPortChanged = change.newWebPort != change.oldWebPort
 	}
-	if rawSubPort, ok := settings["subPort"]; ok && rawSubPort != "" {
+	if rawSubPort, ok := settings["subPort"]; ok {
 		change.newSubPort, err = strconv.Atoi(rawSubPort)
 		if err != nil {
 			return change, err
@@ -773,7 +778,12 @@ func (s *SettingService) normalizeSettingValue(key, value string) string {
 }
 
 func (s *SettingService) validateSettingValue(key, value string) error {
-	if key == "timeLocation" {
+	switch key {
+	case "sessionMaxAge":
+		return config.ValidateSessionMaxAge(value)
+	case "subUpdates":
+		return config.ValidateSubUpdates(value)
+	case "timeLocation":
 		value = strings.TrimSpace(value)
 		if value == "" {
 			return errors.New("timeLocation cannot be empty")
@@ -791,14 +801,6 @@ func (s *SettingService) validateSettingValue(key, value string) error {
 			return fmt.Errorf("invalid %s: %w", key, err)
 		}
 		return nil
-	case "sessionMaxAge":
-		minutes, err := strconv.Atoi(value)
-		if err != nil {
-			return fmt.Errorf("invalid sessionMaxAge: %w", err)
-		}
-		if minutes < 0 || minutes > int(^uint(0)>>1)/60 {
-			return errors.New("sessionMaxAge must be non-negative and fit in cookie seconds")
-		}
 	case "webCertFile", "webKeyFile", "subCertFile", "subKeyFile":
 		if err := s.fileExists(value); err != nil {
 			return common.NewError(" -> ", value, " is not exists")
@@ -969,12 +971,8 @@ func (s *SettingService) persistSettingsTx(tx *gorm.DB, settings map[string]stri
 		}
 	}
 	if timeLocation, ok := changedSettings["timeLocation"]; ok {
-		location, err := time.LoadLocation(timeLocation)
-		if err != nil {
-			return nil, zeroChange, fmt.Errorf("load new panel time location: %w", err)
-		}
-		if err := rescheduleMonthlyClientResetsTx(tx, location, time.Now().Unix()); err != nil {
-			return nil, zeroChange, fmt.Errorf("reschedule monthly client resets: %w", err)
+		if err := rescheduleMonthlyClientResetsTx(tx, timeLocation); err != nil {
+			return nil, zeroChange, err
 		}
 	}
 	if hasTrafficBudgetSettingChange(changedSettings) {
@@ -989,14 +987,18 @@ func (s *SettingService) persistSettingsTx(tx *gorm.DB, settings map[string]stri
 	return changedSettings, portChange, nil
 }
 
-func rescheduleMonthlyClientResetsTx(tx *gorm.DB, location *time.Location, now int64) error {
-	if tx == nil || location == nil {
-		return errors.New("database transaction and time location are required")
+func rescheduleMonthlyClientResetsTx(tx *gorm.DB, timeLocation string) error {
+	location, err := time.LoadLocation(timeLocation)
+	if err != nil {
+		return fmt.Errorf("load panel time location: %w", err)
 	}
-	nextReset := nextClientMonthlyReset(now, location)
-	return tx.Model(&model.Client{}).
+	nextReset := nextClientMonthlyReset(time.Now().Unix(), location)
+	if err := tx.Model(&model.Client{}).
 		Where("auto_reset = ? AND delay_start = ?", true, false).
-		Update("next_reset", nextReset).Error
+		Update("next_reset", nextReset).Error; err != nil {
+		return fmt.Errorf("reschedule monthly client resets: %w", err)
+	}
+	return nil
 }
 
 func validateChangedPanelTLSKeyPairsTx(tx *gorm.DB, changedSettings map[string]string) error {

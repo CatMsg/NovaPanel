@@ -304,6 +304,7 @@ export default {
     order: "排序",
     random: "随机",
     changeLimits: "更改限制",
+    enableIfEligible: "重新启用未到期且流量未用尽的用户",
     addInbounds: "添加入站",
     removeInbounds: "移除入站",
     addDays: "增加天数",

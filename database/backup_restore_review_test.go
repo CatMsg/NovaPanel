@@ -75,6 +75,8 @@ func TestRestoreValidationRejectsUnrelatedForeignKeyOrphans(t *testing.T) {
 func restoreReviewSettings(fleet string) []model.Setting {
 	values := map[string]string{
 		"maintenanceMode": "false",
+		"sessionMaxAge":   "0",
+		"subUpdates":      "0",
 		"secret":          "restore-test-signing-secret-32-bytes",
 		"timeLocation":    "UTC",
 		"webPort":         "2095",
@@ -209,6 +211,12 @@ func TestRestoreRejectsIncompleteOrInvalidStartupSettings(t *testing.T) {
 		value *string
 	}{
 		{name: "missing session setting", key: "sessionMaxAge"},
+		{name: "empty session duration", key: "sessionMaxAge", value: stringPointer("")},
+		{name: "overflow session duration", key: "sessionMaxAge", value: stringPointer("9223372036854775807")},
+		{name: "invalid subscription interval", key: "subUpdates", value: stringPointer("never")},
+		{name: "invalid maintenance mode", key: "maintenanceMode", value: stringPointer("maybe")},
+		{name: "empty timezone", key: "timeLocation", value: stringPointer("")},
+		{name: "padded timezone", key: "timeLocation", value: stringPointer(" UTC ")},
 		{name: "invalid timezone", key: "timeLocation", value: stringPointer("Not/A_Real_Zone")},
 		{name: "empty signing secret", key: "secret", value: stringPointer("")},
 		{name: "malformed sing-box config", key: "config", value: stringPointer("not-json")},

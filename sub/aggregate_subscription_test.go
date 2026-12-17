@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -33,6 +34,136 @@ func TestSubscriptionSourceWithFormatPreservesExistingQuery(t *testing.T) {
 	}
 	if parsed.Query().Get("token") != "secret" || parsed.Query().Get("format") != "clash" {
 		t.Fatalf("unexpected source query: %s", got)
+	}
+}
+
+func TestAggregateSourcePreservesQueryEncoding(t *testing.T) {
+	const base = "https://example.invalid/profile?"
+	const signed = "z=x%20y&token=%2f%2B&flag&token=last"
+	for _, tc := range []struct{ query, format, want string }{
+		{signed, "", signed},
+		{signed + "&format=raw", "", signed + "&format=raw"},
+		{signed + "&format=vendor", "", signed + "&format=vendor"},
+		{"format=json&" + signed + "&%66ormat=%20Clash%20", "", signed},
+		{"format=clash&" + signed, "json", signed + "&format=json"},
+		{signed + "&format=json", "clash", signed + "&format=clash"},
+	} {
+		got, err := subscriptionSourceWithFormat(base+tc.query+"#section", tc.format)
+		if err != nil || got != base+tc.want+"#section" {
+			t.Errorf("format %q query %q: got %q, %v, want query %q", tc.format, tc.query, got, err, tc.want)
+		}
+	}
+}
+
+func TestAggregatePlainLinkShape(t *testing.T) {
+	want := []string{"vmess://eyJwcyI6ImVkZ2UifQ==", "ss://YWVzLTI1Ni1nY206dGVzdA==@edge.example:443#ss", "custom-protocol://[2001:db8::1]:443"}
+	data := "server: bad.example\nport: 443\nscheme:/path\nscheme://#fragment\n" + strings.Join(want, "\n")
+	if got := aggregateValidPlainLinks(data); !jsonValueEquals(got, want) {
+		t.Fatalf("raw links = %q, want %q", got, want)
+	}
+}
+
+func TestAggregateRejectsUnusableSourcesBeforeCountingUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	if err := database.InitDB(filepath.Join(t.TempDir(), "aggregate-usability.db")); err != nil {
+		t.Fatal(err)
+	}
+	const badYAML = "proxies:\n  - name: edge\n    type: direct\n    server: bad.example\n    port: 443\n  - name: missing-type\n  - name: selection\n    type: selector\n  - name: test\n    type: url-test\n"
+	const cycle = `{"type":"socks","tag":"bad-a","server":"bad.example","server_port":1080,"detour":"bad-b"},
+		{"type":"socks","tag":"bad-b","server":"bad.example","server_port":1080,"detour":"bad-a"},
+		{"type":"socks","tag":"bad-child","server":"bad.example","server_port":1080,"detour":"bad-a"},
+		{"type":"socks","tag":"bad-self","server":"bad.example","server_port":1080,"detour":"bad-self"}`
+	var goodRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		good := r.URL.Path == "/good"
+		if good {
+			goodRequests.Add(1)
+			w.Header().Set("Subscription-Userinfo", "upload=7")
+		} else {
+			w.Header().Set("Subscription-Userinfo", "upload=99")
+		}
+		switch r.URL.Query().Get("format") {
+		case "json":
+			nodes := cycle
+			if good {
+				nodes += `,{"type":"socks","tag":"edge","server":"good.example","server_port":1080}`
+			}
+			_, _ = fmt.Fprintf(w, `{"outbounds":[%s]}`, nodes)
+		case "clash":
+			body := badYAML
+			if good {
+				body += "  - name: edge\n    type: socks5\n    server: good.example\n    port: 1080\n"
+			}
+			_, _ = w.Write([]byte(body))
+		default:
+			body := badYAML
+			if good {
+				body += "custom-protocol://good.example\n"
+			}
+			_, _ = w.Write([]byte(body))
+		}
+	}))
+	defer server.Close()
+	base := testInternalSourceURL(server.URL)
+	router := gin.New()
+	NewSubHandler(router.Group("/sub"))
+	for _, partial := range []bool{false, true} {
+		sources := base + "/bad"
+		if partial {
+			sources += "\n" + base + "/good?format=clash\n" + base + "/good?format=raw"
+		}
+		seedSubscriptionTestSettings(t, model.Setting{Key: "subMode", Value: "master"},
+			model.Setting{Key: "subEncode", Value: "false"}, model.Setting{Key: "subMasterSources", Value: sources})
+		for _, format := range []string{"raw", "clash", "json"} {
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				t.Run(fmt.Sprintf("%s/%s/partial=%t", format, method, partial), func(t *testing.T) {
+					before := goodRequests.Load()
+					response := httptest.NewRecorder()
+					router.ServeHTTP(response, httptest.NewRequest(method, "/sub/aggregate?format="+format, nil))
+					status := GetAggregateSourceStatus()
+					if status == nil || len(status.Skipped) != 1 || status.Skipped[0].Index != 1 {
+						t.Fatalf("unexpected skipped sources: %+v", status)
+					}
+					if !partial {
+						if response.Code != http.StatusBadGateway {
+							t.Fatalf("all unusable: status = %d, want 502", response.Code)
+						}
+						return
+					}
+					if response.Code != http.StatusOK || goodRequests.Load()-before != 1 || !strings.HasPrefix(response.Header().Get("Subscription-Userinfo"), "upload=7;") {
+						t.Fatalf("partial status=%d, good requests=%d, headers=%v", response.Code, goodRequests.Load()-before, response.Header())
+					}
+					if method == http.MethodGet {
+						body := response.Body.String()
+						if !strings.Contains(body, "good.example") || strings.Contains(body, "bad.example") || strings.Contains(body, "2.edge") {
+							t.Fatalf("unexpected nodes or name collision: %s", body)
+						}
+						if format == "raw" && body != "custom-protocol://good.example" {
+							t.Fatalf("unexpected raw links: %q", body)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestAggregateLongDetourChain(t *testing.T) {
+	const count = 4096
+	nodes := make([]map[string]interface{}, count)
+	for i := range nodes {
+		nodes[i] = map[string]interface{}{"tag": fmt.Sprint(i), "type": "socks"}
+		if i+1 < count {
+			nodes[i]["detour"] = fmt.Sprint(i + 1)
+		}
+	}
+	var outbounds []map[string]interface{}
+	var tags []string
+	if err := appendAggregateOutbounds(nodes, 0, nil, &outbounds, &tags, map[string]string{}, map[string]struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(tags) != count || tags[0] != "0" || tags[count-1] != fmt.Sprint(count-1) {
+		t.Fatalf("chain truncated or reordered, got %d tags", len(tags))
 	}
 }
 

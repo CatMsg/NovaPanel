@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -104,20 +105,40 @@ func TestMaintenanceModeFailsClosedOnInvalidPersistedValue(t *testing.T) {
 }
 
 func TestMaintenanceModeImportPreservesPauseAcrossInitialize(t *testing.T) {
+	testImportMaintenanceMode(t, false, true)
+}
+
+func TestMaintenanceModeImportAppliesPausedBackupBeforeRestart(t *testing.T) {
+	testImportMaintenanceMode(t, true, false)
+}
+
+func testImportMaintenanceMode(t *testing.T, backupPaused, livePaused bool) {
+	t.Helper()
 	setupMaintenanceTest(t)
 	settings := &SettingService{}
-	if err := settings.setString(maintenanceModeSetting, "false"); err != nil {
+	if err := settings.setString(maintenanceModeSetting, strconv.FormatBool(backupPaused)); err != nil {
 		t.Fatal(err)
 	}
 	backupPath, cleanup, err := database.CreateDBBackup("")
 	if err != nil {
-		t.Fatalf("create pre-pause backup: %v", err)
+		t.Fatalf("create backup: %v", err)
 	}
 	defer cleanup()
-	if err := settings.setString(maintenanceModeSetting, "true"); err != nil {
+	if err := settings.setString(maintenanceModeSetting, strconv.FormatBool(livePaused)); err != nil {
 		t.Fatal(err)
 	}
-	maintenanceModeEnabled.Store(true)
+	maintenanceModeEnabled.Store(livePaused)
+	var failoverStopped, proxyStopped bool
+	maintenance := newMaintenanceService(maintenanceHooks{
+		stopFailover: func() { failoverStopped = true },
+		stopProxyPlanes: func() error {
+			proxyStopped = true
+			if !IsMaintenanceMode() {
+				t.Error("maintenance gate was open while stopping the proxy plane")
+			}
+			return nil
+		},
+	})
 
 	backup, err := os.Open(backupPath)
 	if err != nil {
@@ -138,10 +159,16 @@ func TestMaintenanceModeImportPreservesPauseAcrossInitialize(t *testing.T) {
 		signal.Stop(signals)
 	}()
 
-	if err := GetMaintenanceService().ImportDatabase(backup); err != nil {
-		t.Fatalf("import older unpaused backup while paused: %v", err)
+	if err := maintenance.ImportDatabase(backup); err != nil {
+		t.Fatalf("import backup: %v", err)
 	}
 	signalScheduled = true
+	if status := maintenance.Status(); !IsMaintenanceMode() || !status.Enabled || status.Transitioning || status.Error != "" {
+		t.Errorf("pause not applied before SIGHUP: %+v", status)
+	}
+	if !livePaused && (!failoverStopped || !proxyStopped) {
+		t.Errorf("newly paused restore did not stop failover and proxies: %t/%t", failoverStopped, proxyStopped)
+	}
 	select {
 	case <-signals:
 		signalReceived = true

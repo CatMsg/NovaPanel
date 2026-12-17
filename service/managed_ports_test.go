@@ -693,7 +693,7 @@ func TestManagedPanelPortForwardingKeepsOneBatchLockAcrossBothPorts(t *testing.T
 	}
 	transactionDone := make(chan error, 1)
 	go func() {
-		transactionDone <- syncManagedPanelPortForwardingTransaction(2095, 3000, 2096, 3001, execute)
+		transactionDone <- syncManagedPanelPortForwardingTransaction(2095, 3000, 2096, 3001, execute, nil)
 	}()
 	select {
 	case <-webApplyStarted:

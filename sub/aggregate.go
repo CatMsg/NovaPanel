@@ -263,7 +263,7 @@ func (a *AggregateService) collectAggregateClashProxiesSnapshot(ctx context.Cont
 		}
 		usable := false
 		for _, proxy := range sourceProxies {
-			name := strings.TrimSpace(asString(proxy["name"]))
+			name := rawClashProxyName(proxy)
 			if name == "" {
 				continue
 			}
@@ -523,7 +523,9 @@ func aggregateValidPlainLinks(data string) []string {
 	var valid []string
 	for _, link := range aggregatePlainLinks(data) {
 		parsed, err := url.Parse(link)
-		if err != nil || parsed.Scheme == "" || (parsed.Host == "" && parsed.Opaque == "" && parsed.Path == "") {
+		// url.Parse also accepts YAML fields such as "server: example.org"
+		// as opaque URIs. Share links have an authority even for custom schemes.
+		if err != nil || parsed.Scheme == "" || parsed.Hostname() == "" {
 			continue
 		}
 		valid = append(valid, link)
@@ -589,44 +591,34 @@ func appendAggregateOutbounds(sourceOutbounds []map[string]interface{}, sourceIn
 		pendingNodes[fingerprint] = finalTag
 	}
 
-	active := make([]bool, len(prepared))
-	for index := range prepared {
-		active[index] = true
-	}
-	for changed := true; changed; {
-		changed = false
-		activeTags := make(map[string]struct{}, len(seenTags)+len(prepared))
-		for tag := range seenTags {
-			activeTags[tag] = struct{}{}
-		}
-		for index, item := range prepared {
-			if active[index] {
-				activeTags[asString(item.outbound["tag"])] = struct{}{}
-			}
-		}
-		for index, item := range prepared {
-			if !active[index] {
+	// Start from usable roots and follow reverse detour edges. Cycles and
+	// chains leading to a cycle or missing node never become reachable.
+	dependents := make(map[string][]int)
+	ready := make([]int, 0, len(prepared))
+	for index, item := range prepared {
+		if resolver := aggregateResolverTag(item.outbound["domain_resolver"]); resolver != "" {
+			if _, exists := localDNSTags[resolver]; !exists {
 				continue
 			}
-			if detour := strings.TrimSpace(asString(item.outbound["detour"])); detour != "" {
-				mapped, exists := sourceTagToFinal[detour]
-				if !exists {
-					active[index] = false
-					changed = true
-					continue
-				}
-				if _, exists := activeTags[mapped]; !exists {
-					active[index] = false
-					changed = true
-				}
+		}
+		if detour := asString(item.outbound["detour"]); detour != "" {
+			mapped, exists := sourceTagToFinal[detour]
+			if !exists {
+				continue
 			}
-			if resolver := aggregateResolverTag(item.outbound["domain_resolver"]); resolver != "" {
-				if _, exists := localDNSTags[resolver]; !exists {
-					active[index] = false
-					changed = true
-				}
+			// A source-local target may have been deduplicated to an earlier source.
+			if _, existing := seenTags[mapped]; !existing {
+				dependents[mapped] = append(dependents[mapped], index)
+				continue
 			}
 		}
+		ready = append(ready, index)
+	}
+	active := make([]bool, len(prepared))
+	for head := 0; head < len(ready); head++ {
+		index := ready[head]
+		active[index] = true
+		ready = append(ready, dependents[asString(prepared[index].outbound["tag"])]...)
 	}
 	for index, item := range prepared {
 		if !active[index] {
@@ -706,9 +698,26 @@ func subscriptionSourceWithFormat(source string, format string) (string, error) 
 	if parsed.Scheme == "" || parsed.Host == "" {
 		return "", common.NewError("invalid subscription source")
 	}
-	query := parsed.Query()
-	query.Set("format", format)
-	parsed.RawQuery = query.Encode()
+	// Retain the exact order and escaping of other parameters for signed URLs.
+	// Plain requests use the upstream default unless it has a custom format.
+	var query []string
+	if parsed.RawQuery != "" {
+		for part := range strings.SplitSeq(parsed.RawQuery, "&") {
+			key, value, _ := strings.Cut(part, "=")
+			if name, _ := url.QueryUnescape(key); name == "format" {
+				decoded, _ := url.QueryUnescape(value)
+				decoded = strings.TrimSpace(decoded)
+				if format != "" || strings.EqualFold(decoded, "clash") || strings.EqualFold(decoded, "json") {
+					continue
+				}
+			}
+			query = append(query, part)
+		}
+	}
+	if format != "" {
+		query = append(query, "format="+url.QueryEscape(format))
+	}
+	parsed.RawQuery = strings.Join(query, "&")
 	return parsed.String(), nil
 }
 
@@ -796,7 +805,13 @@ func (a *AggregateService) collectAggregateLinksSnapshot(ctx context.Context, sn
 		}
 		seenSources[sourceKey] = struct{}{}
 
-		data, headers, err := util.FetchExternalLinkWithHeadersContext(ctx, source, aggregateSourceTimeout(ctx, len(sources)-sourceIndex))
+		plainSource, err := subscriptionSourceWithFormat(source, "")
+		if err != nil {
+			failedSources++
+			skipAggregateSource(ctx, sourceIndex, "invalid")
+			continue
+		}
+		data, headers, err := util.FetchExternalLinkWithHeadersContext(ctx, plainSource, aggregateSourceTimeout(ctx, len(sources)-sourceIndex))
 		if err := ctx.Err(); err != nil {
 			return nil, aggregateUsage{}, err
 		}

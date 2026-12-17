@@ -2,7 +2,9 @@ package sub
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"strings"
 
@@ -450,19 +452,37 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 			}
 			// ech outbounds
 			if ech, ok := tls["ech"].(map[string]interface{}); ok && ech["enabled"] == true {
-				ech_config, _ := ech["config"].([]interface{})
-				ech_string := ""
-				for i := 1; i < len(ech_config)-1; i++ {
-					line, ok := ech_config[i].(string)
+				opts := map[string]interface{}{"enable": true}
+				if query, ok := ech["query_server_name"].(string); ok && strings.TrimSpace(query) != "" {
+					opts["query-server-name"] = query
+				}
+				if raw, exists := ech["config"]; exists && raw != nil {
+					lines, ok := raw.([]interface{})
 					if !ok {
-						return "", fmt.Errorf("proxy %q has invalid ECH config entry", obMap["tag"])
+						return "", fmt.Errorf("proxy %q has invalid ECH config", obMap["tag"])
 					}
-					ech_string += line
+					var parts []string
+					for _, line := range lines {
+						value, ok := line.(string)
+						if !ok {
+							return "", fmt.Errorf("proxy %q has invalid ECH config entry", obMap["tag"])
+						}
+						parts = append(parts, value)
+					}
+					if content := strings.TrimSpace(strings.Join(parts, "\n")); content != "" {
+						block, rest := pem.Decode([]byte(content))
+						if block == nil || block.Type != "ECH CONFIGS" || len(strings.TrimSpace(string(rest))) != 0 || len(block.Bytes) == 0 {
+							return "", fmt.Errorf("proxy %q has invalid ECH config PEM", obMap["tag"])
+						}
+						opts["config"] = base64.StdEncoding.EncodeToString(block.Bytes)
+					}
 				}
-				proxy["ech-opts"] = map[string]interface{}{
-					"enable": true,
-					"config": ech_string,
+				if _, hasInline := opts["config"]; !hasInline {
+					if path, _ := ech["config_path"].(string); strings.TrimSpace(path) != "" {
+						return "", fmt.Errorf("proxy %q uses an ECH config path that cannot be exported to Clash", obMap["tag"])
+					}
 				}
+				proxy["ech-opts"] = opts
 			}
 		}
 
@@ -614,6 +634,15 @@ func fillCustomMihomoNaive(proxy, outbound map[string]interface{}) error {
 	return nil
 }
 
+// Use the same admission rule before counting a source and when rendering it.
+func rawClashProxyName(proxy map[string]interface{}) string {
+	switch strings.ToLower(asString(proxy["type"])) {
+	case "", "direct", "selector", "url-test":
+		return ""
+	}
+	return asString(proxy["name"])
+}
+
 func (s *ClashService) ConvertRawClashProxies(rawProxies []map[string]interface{}, basicConfig string) (string, error) {
 	filtered, err := filterRawClashHTTPProxies(rawProxies)
 	if err != nil {
@@ -623,9 +652,8 @@ func (s *ClashService) ConvertRawClashProxies(rawProxies []map[string]interface{
 	proxyTags := make([]string, 0, len(rawProxies))
 	seen := make(map[string]struct{}, len(rawProxies))
 	for _, proxy := range filtered {
-		name := strings.TrimSpace(asString(proxy["name"]))
-		proxyType := strings.ToLower(strings.TrimSpace(asString(proxy["type"])))
-		if name == "" || proxyType == "" || proxyType == "direct" || proxyType == "selector" || proxyType == "url-test" {
+		name := rawClashProxyName(proxy)
+		if name == "" {
 			continue
 		}
 		if _, exists := seen[name]; exists {

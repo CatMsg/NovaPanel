@@ -279,6 +279,47 @@ func TestClientSaveTracksManualDisableTransitions(t *testing.T) {
 	}
 }
 
+func TestDepleteClientsAtExactQuotaAndExpiry(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "client-depletion-boundary.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	const now = int64(1_800_000_000)
+	clients := []model.Client{
+		{Name: "at-quota", Volume: 100, Up: 40, Down: 60, Inbounds: json.RawMessage(`[11]`)},
+		{Name: "at-expiry", Expiry: now, Inbounds: json.RawMessage(`[12]`)},
+		{Name: "below-quota", Volume: 100, Up: 40, Down: 59, Expiry: now + 1},
+		{Name: "unlimited", Up: 100},
+	}
+	for i := range clients {
+		clients[i].Enable = true
+	}
+	if err := db.Create(&clients).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := &ClientService{}
+	ids, err := svc.depleteClientsAt(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || !((ids[0] == 11 && ids[1] == 12) || (ids[0] == 12 && ids[1] == 11)) {
+		t.Fatalf("inbounds to restart = %v, want 11 and 12", ids)
+	}
+	for _, client := range clients {
+		var saved model.Client
+		if err := db.First(&saved, client.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		wantEnabled := client.Name == "below-quota" || client.Name == "unlimited"
+		if saved.Enable != wantEnabled || saved.ManualDisabled {
+			t.Errorf("%s: enable = %v, manual = %v, want %v and false", client.Name, saved.Enable, saved.ManualDisabled, wantEnabled)
+		}
+	}
+	if ids, err := svc.depleteClientsAt(now); err != nil || len(ids) != 0 {
+		t.Fatalf("repeated check: ids = %v, err = %v", ids, err)
+	}
+}
+
 func TestDepleteClientsBatchesTwoThousandMonthlyResetsAndDisables(t *testing.T) {
 	logger.InitLogger(logging.ERROR)
 	if err := database.InitDB(filepath.Join(t.TempDir(), "client-reset-large-batch.db")); err != nil {
@@ -377,6 +418,63 @@ func TestInvalidMonthlyScheduleDoesNotBlockOtherQuotaEnforcement(t *testing.T) {
 	}
 	if due.Up != 0 || due.TotalUp != 30 || due.NextReset <= time.Now().Unix() {
 		t.Fatalf("due user did not reset correctly: %+v", due)
+	}
+}
+
+func TestBulkClientEditRequiresExplicitReactivationAndLiveEligibility(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "client-bulk-enable.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	clients := []model.Client{
+		{Name: "manual", ManualDisabled: true},
+		{Name: "exhausted", Volume: 100, Up: 40, Down: 60},
+		{Name: "expired", Expiry: 1},
+		{Name: "active", Enable: true},
+		{Name: "reduced-quota", Enable: true, Volume: 200, Up: 40, Down: 60},
+	}
+	for i := range clients {
+		clients[i].Inbounds = json.RawMessage(`[]`)
+		clients[i].Config = json.RawMessage(`{}`)
+		clients[i].Links = json.RawMessage(`[]`)
+	}
+	if err := db.Create(&clients).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := &ClientService{}
+	for _, reactivate := range []bool{false, true} {
+		var edits []map[string]any
+		for _, client := range clients {
+			// Stale list values must not undo a suspension or the latest usage.
+			volume := client.Volume
+			if client.Name == "reduced-quota" {
+				volume = 100
+			}
+			edits = append(edits, map[string]any{
+				"id": client.Id, "name": client.Name, "inbounds": []uint{},
+				"volume": volume, "expiry": client.Expiry, "uploadLimit": 125000,
+				"enable": !client.Enable, "up": 0, "down": 0, "enableIfEligible": reactivate,
+			})
+		}
+		data, err := json.Marshal(edits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Save(db, "editbulk", data, ""); err != nil {
+			t.Fatal(err)
+		}
+		for _, client := range clients {
+			var saved model.Client
+			if err := db.First(&saved, client.Id).Error; err != nil {
+				t.Fatal(err)
+			}
+			wantEnabled := client.Name == "active" || (client.Name == "manual" && reactivate)
+			wantManual := client.ManualDisabled && !reactivate
+			if saved.Enable != wantEnabled || saved.ManualDisabled != wantManual || saved.UploadLimit != 125000 ||
+				saved.Up != client.Up || saved.Down != client.Down {
+				t.Errorf("%s with reactivate=%v: enable=%v manual=%v limit=%d usage=%d/%d", saved.Name, reactivate, saved.Enable, saved.ManualDisabled, saved.UploadLimit, saved.Up, saved.Down)
+			}
+		}
 	}
 }
 

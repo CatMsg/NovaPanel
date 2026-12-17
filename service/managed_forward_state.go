@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CatMsg/NovaPanel/config"
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
 	"gorm.io/gorm"
@@ -76,7 +77,11 @@ func loadManagedForwardPlanState(tx *gorm.DB, hostID string) (*managedForwardPla
 	if err := json.Unmarshal(row.PlanJSON, &document); err != nil {
 		return nil, false, fmt.Errorf("decode managed forwarding recovery state: %w", err)
 	}
+	if document.Entries == nil {
+		return nil, false, errors.New("managed forwarding recovery state is missing its rule list")
+	}
 	plan := &managedForwardPlan{entries: make([]managedForwardPlanEntry, 0, len(document.Entries))}
+	seen := make(map[string]struct{}, len(document.Entries))
 	for _, entry := range document.Entries {
 		if strings.TrimSpace(entry.Scope) == "" || strings.TrimSpace(entry.Tag) == "" {
 			return nil, false, errors.New("managed forwarding recovery state has an empty scope or tag")
@@ -84,7 +89,7 @@ func loadManagedForwardPlanState(tx *gorm.DB, hostID string) (*managedForwardPla
 		if entry.ListenPort < 1 || entry.ListenPort > 65535 {
 			return nil, false, fmt.Errorf("managed forwarding recovery state has invalid listen port %d for %s", entry.ListenPort, entry.Tag)
 		}
-		if len(entry.PortRanges) == 0 || len(entry.PortRanges) > 128 {
+		if len(entry.PortRanges) == 0 || len(entry.PortRanges) > maxManagedPortRangeSegments {
 			return nil, false, fmt.Errorf("managed forwarding recovery state has invalid range count %d for %s", len(entry.PortRanges), entry.Tag)
 		}
 		ranges := make([]managedPortRange, 0, len(entry.PortRanges))
@@ -110,11 +115,10 @@ func loadManagedForwardPlanState(tx *gorm.DB, hostID string) (*managedForwardPla
 		if !spec.active {
 			return nil, false, fmt.Errorf("managed forwarding recovery state has an inactive rule for %s", entry.Tag)
 		}
-		for _, existing := range plan.entries {
-			if existing.spec.tag == spec.tag {
-				return nil, false, fmt.Errorf("managed forwarding recovery state repeats tag %q", spec.tag)
-			}
+		if _, duplicate := seen[spec.tag]; duplicate {
+			return nil, false, fmt.Errorf("managed forwarding recovery state repeats tag %q", spec.tag)
 		}
+		seen[spec.tag] = struct{}{}
 		plan.entries = append(plan.entries, managedForwardPlanEntry{scope: entry.Scope, spec: spec})
 	}
 	return plan, true, nil
@@ -166,19 +170,19 @@ func saveManagedForwardPlanState(tx *gorm.DB, hostID string, plan *managedForwar
 // Persist a live single-object change only after a full-plan checkpoint exists.
 // Incremental updates before first startup reconciliation must not masquerade
 // as a complete recovery plan.
-func updateManagedForwardPlanState(changes ...managedForwardSpec) (bool, error) {
+func updateManagedForwardPlanState(changes ...managedForwardSpec) error {
+	if config.IsDevelopmentSafeMode() {
+		return nil
+	}
 	db := database.GetDB()
 	hostID := currentManagedForwardHostID()
 	if db == nil || hostID == "" {
-		return false, nil
+		return nil
 	}
-	updated := false
-	err := db.Transaction(func(tx *gorm.DB) error {
-		var err error
-		updated, err = updateManagedForwardPlanStateIn(tx, hostID, changes...)
+	return db.Transaction(func(tx *gorm.DB) error {
+		_, err := updateManagedForwardPlanStateIn(tx, hostID, changes...)
 		return err
 	})
-	return updated, err
 }
 
 func updateManagedForwardPlanStateIn(tx *gorm.DB, hostID string, changes ...managedForwardSpec) (bool, error) {
@@ -192,7 +196,7 @@ func updateManagedForwardPlanStateIn(tx *gorm.DB, hostID string, changes ...mana
 	for i := 0; i+1 < len(changes); i += 2 {
 		oldSpec := changes[i].normalized()
 		newSpec := changes[i+1].normalized()
-		if strings.TrimSpace(oldSpec.tag) != "" {
+		if oldSpec.active && strings.TrimSpace(oldSpec.tag) != "" {
 			kept := plan.entries[:0]
 			for _, entry := range plan.entries {
 				if entry.spec.tag != oldSpec.tag {

@@ -105,6 +105,47 @@ func TestClashMalformedOptionalTransportDoesNotPanic(t *testing.T) {
 	}
 }
 
+func TestClashECHExportsConfigAndDNSQueryName(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		ech                   map[string]interface{}
+		wantConfig, wantQuery string
+		wantError             bool
+	}{
+		{"dns", map[string]interface{}{"enabled": true, "query_server_name": "edge.example"}, "", "edge.example", false},
+		{"inline", map[string]interface{}{"enabled": true, "config": []interface{}{"-----BEGIN ECH CONFIGS-----", "YWJj", "-----END ECH CONFIGS-----"}}, "YWJj", "", false},
+		{"bad pem", map[string]interface{}{"enabled": true, "config": []interface{}{"invalid"}}, "", "", true},
+		{"server path", map[string]interface{}{"enabled": true, "config_path": "/tmp/ech.pem"}, "", "", true},
+		{"empty inline and server path", map[string]interface{}{"enabled": true, "config": []interface{}{}, "config_path": "/tmp/ech.pem"}, "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := []map[string]interface{}{{"type": "vless", "tag": "edge", "server": "edge.example", "server_port": 443, "uuid": "id", "tls": map[string]interface{}{"enabled": true, "ech": tc.ech}}}
+			out, err := (&ClashService{}).ConvertToClashMeta(&nodes, basicClashConfig)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("error=%v", err)
+			}
+			if err != nil {
+				return
+			}
+			var parsed struct {
+				Proxies []struct {
+					ECH struct {
+						Enable bool   `yaml:"enable"`
+						Config string `yaml:"config"`
+						Query  string `yaml:"query-server-name"`
+					} `yaml:"ech-opts"`
+				} `yaml:"proxies"`
+			}
+			if err := yaml.Unmarshal([]byte(out), &parsed); err != nil {
+				t.Fatal(err)
+			}
+			if len(parsed.Proxies) != 1 || !parsed.Proxies[0].ECH.Enable || parsed.Proxies[0].ECH.Config != tc.wantConfig || parsed.Proxies[0].ECH.Query != tc.wantQuery {
+				t.Fatalf("unexpected ECH output: %s", out)
+			}
+		})
+	}
+}
+
 func TestLegacyIPv6LinksNormalizeLocalOnly(t *testing.T) {
 	links := json.RawMessage(`[{"type":"local","uri":"vless://id@2001:db8::1:8443?security=tls#local"},{"type":"external","uri":"vless://id@2001:db8::1:8443?security=tls#external"},{"type":"local","uri":"vless://id@[2001:db8::2]:8443#valid"},{"type":"local","uri":"vless://id@example.com:8443#domain"}]`)
 	got, err := (&LinkService{}).GetLinksContext(context.Background(), &links, "all", "")

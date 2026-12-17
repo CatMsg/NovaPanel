@@ -136,6 +136,9 @@ func addTls(out *map[string]interface{}, tls *model.Tls) {
 	if err != nil {
 		return
 	}
+	if tlsConfig == nil {
+		tlsConfig = make(map[string]interface{})
+	}
 
 	if enabled, ok := tlsServer["enabled"]; ok {
 		tlsConfig["enabled"] = enabled
@@ -166,11 +169,12 @@ func addTls(out *map[string]interface{}, tls *model.Tls) {
 		}
 		tlsConfig["reality"] = realityConfig
 	}
-	if ech, ok := tlsServer["ech"].(map[string]interface{}); ok && ech["enabled"].(bool) {
-		echConfig := tlsConfig["ech"].(map[string]interface{})
+	if ech, ok := tlsServer["ech"].(map[string]interface{}); ok && ech["enabled"] == true {
+		echConfig, _ := tlsConfig["ech"].(map[string]interface{})
+		if echConfig == nil {
+			echConfig = make(map[string]interface{})
+		}
 		echConfig["enabled"] = true
-		echConfig["pq_signature_schemes_enabled"] = ech["pq_signature_schemes_enabled"]
-		echConfig["dynamic_record_sizing_disabled"] = ech["dynamic_record_sizing_disabled"]
 		tlsConfig["ech"] = echConfig
 	}
 

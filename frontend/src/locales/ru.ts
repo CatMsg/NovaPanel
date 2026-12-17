@@ -281,6 +281,7 @@ export default {
     order: "Порядок",
     random: "Случайный",
     changeLimits: "Изменить лимиты",
+    enableIfEligible: "Включить пользователей с действующим сроком и доступным трафиком",
     addInbounds: "Добавить входящие",
     removeInbounds: "Удалить входящие",
     addDays: "Добавить дни",

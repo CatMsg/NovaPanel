@@ -609,6 +609,40 @@ func TestRoutePathPrefixesRejectUnsafeGinAndURLSyntax(t *testing.T) {
 	}
 }
 
+func TestSettingsRejectInvalidRequiredNumbersBeforeCommit(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "required-numbers.db")); err != nil {
+		t.Fatal(err)
+	}
+	settings := &SettingService{}
+	before, err := settings.GetAllSetting()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ key, value string }{
+		{"webPort", ""}, {"subPort", ""}, {"sessionMaxAge", ""}, {"subUpdates", ""}, {"subUpdates", "not-a-number"},
+	} {
+		update := map[string]string{test.key: test.value, "webPath": "/uncommitted/"}
+		data, err := json.Marshal(update)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report, err := (&ConfigService{}).PreflightSave("settings", "set", data, "", "localhost"); err == nil || report.Valid {
+			t.Errorf("preflight accepted %s=%q", test.key, test.value)
+		}
+		if err := settings.SaveValuesAtomic(update); err == nil {
+			t.Errorf("save accepted %s=%q", test.key, test.value)
+		}
+		for key := range update {
+			if got, err := settings.getString(key); err != nil || got != (*before)[key] {
+				t.Fatalf("invalid update changed %s=%q, err=%v", key, got, err)
+			}
+		}
+	}
+	if err := settings.SaveValuesAtomic(map[string]string{"subUpdates": "0", "sessionMaxAge": "0"}); err != nil {
+		t.Fatalf("zero defaults rejected: %v", err)
+	}
+}
+
 func TestSessionMaxAgeValidationPreventsCookieSecondsOverflow(t *testing.T) {
 	svc := &SettingService{}
 	maxMinutes := int(^uint(0)>>1) / 60
@@ -619,7 +653,7 @@ func TestSessionMaxAgeValidationPreventsCookieSecondsOverflow(t *testing.T) {
 		}
 	}
 
-	invalid := []string{"-1", "not-a-number", strconv.Itoa(maxMinutes + 1)}
+	invalid := []string{"", "-1", "not-a-number", strconv.Itoa(maxMinutes + 1)}
 	for _, value := range invalid {
 		if err := svc.validateSettingValue("sessionMaxAge", value); err == nil {
 			t.Errorf("invalid sessionMaxAge %q accepted", value)
@@ -724,6 +758,49 @@ func TestChangingTimeLocationReschedulesMonthlyClientsWithoutResettingUsage(t *t
 		}
 		if got.Up != want.Up || got.Down != want.Down || got.TotalUp != want.TotalUp || got.TotalDown != want.TotalDown {
 			t.Fatalf("timezone change altered usage for %q: up/down=%d/%d total=%d/%d", got.Name, got.Up, got.Down, got.TotalUp, got.TotalDown)
+		}
+	}
+}
+
+func TestRestorePanelRestartSettingsRestoresMonthlyTimezoneUnlessEdited(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "rollback-monthly-timezone.db")); err != nil {
+		t.Fatal(err)
+	}
+	settings := &SettingService{}
+	before, err := settings.GetPanelRestartSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	client := model.Client{Enable: true, Name: "monthly", AutoReset: true, Up: 12, Down: 34}
+	if err := db.Create(&client).Error; err != nil {
+		t.Fatal(err)
+	}
+	attempt := map[string]string{"timeLocation": "UTC"}
+	for _, newerZone := range []string{"", "Asia/Tokyo"} {
+		if err := settings.SaveValuesAtomic(attempt); err != nil {
+			t.Fatal(err)
+		}
+		wantZone := before["timeLocation"]
+		if newerZone != "" {
+			if err := settings.SaveValuesAtomic(map[string]string{"timeLocation": newerZone}); err != nil {
+				t.Fatal(err)
+			}
+			wantZone = newerZone
+		}
+		if err := settings.RestorePanelRestartSettingsIfUnchanged(attempt, before); err != nil {
+			t.Fatal(err)
+		}
+		zone, err := settings.GetTimeLocation()
+		if err != nil || zone.String() != wantZone {
+			t.Fatalf("restored timezone = %v, err=%v, want %s", zone, err, wantZone)
+		}
+		var saved model.Client
+		if err := db.First(&saved, client.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if !isClientMonthlyReset(saved.NextReset, zone) || saved.Up != client.Up || saved.Down != client.Down {
+			t.Fatalf("restored monthly client in %s has next reset %v, usage %d/%d", zone, time.Unix(saved.NextReset, 0).In(zone), saved.Up, saved.Down)
 		}
 	}
 }

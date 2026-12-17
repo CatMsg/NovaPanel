@@ -280,6 +280,7 @@ export default {
     order: "Sắp xếp",
     random: "Ngẫu nhiên",
     changeLimits: "Thay đổi giới hạn",
+    enableIfEligible: "Bật lại người dùng còn hạn và còn lưu lượng",
     addInbounds: "Thêm inbound",
     removeInbounds: "Xóa inbound",
     addDays: "Thêm ngày",

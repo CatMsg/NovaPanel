@@ -280,6 +280,7 @@ export default {
     order: "ترتیب",
     random: "تصادفی",
     changeLimits: "تغییر محدودیت‌ها",
+    enableIfEligible: "فعال‌سازی دوباره کاربران دارای اعتبار زمانی و حجم باقی‌مانده",
     addInbounds: "افزودن اینباندها",
     removeInbounds: "حذف اینباندها",
     addDays: "افزودن روز",

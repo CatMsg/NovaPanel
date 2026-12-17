@@ -114,31 +114,48 @@ func (s *MaintenanceService) ImportDatabase(file multipart.File) error {
 	s.transitionMu.Lock()
 	defer s.transitionMu.Unlock()
 
-	return database.ImportDBWithMaintenanceAndValidator(
+	if err := database.ImportDBWithMaintenanceAndValidator(
 		file,
 		IsMaintenanceMode(),
 		database.RestoreSnapshotConfigValidator(ValidateRestoreSnapshotConfig),
-	)
+	); err != nil {
+		return err
+	}
+
+	// The scheduled SIGHUP restarts listeners without running Initialize.
+	// Enforce a pause from the replacement DB now, including on read failure.
+	paused, err := s.SettingService.getBool(maintenanceModeSetting)
+	if err == nil && !paused {
+		return nil
+	}
+	s.beginPauseLocked()
+	return s.stopForPauseLocked(err)
 }
 
-func (s *MaintenanceService) pauseLocked() error {
+func (s *MaintenanceService) beginPauseLocked() {
 	maintenanceTransitioning.Store(true)
 	maintenanceModeEnabled.Store(true)
 	s.setStatus(true, true, "")
+}
 
-	var errs []error
-	if err := s.SettingService.setString(maintenanceModeSetting, "true"); err != nil {
-		errs = append(errs, common.NewErrorf("persist maintenance mode: %v", err))
+func (s *MaintenanceService) pauseLocked() error {
+	s.beginPauseLocked()
+	err := s.SettingService.setString(maintenanceModeSetting, "true")
+	if err != nil {
+		err = common.NewErrorf("persist maintenance mode: %v", err)
 	}
+	return s.stopForPauseLocked(err)
+}
+
+func (s *MaintenanceService) stopForPauseLocked(settingErr error) error {
 	if s.hooks.stopFailover != nil {
 		s.hooks.stopFailover()
 	}
+	var stopErr error
 	if s.hooks.stopProxyPlanes != nil {
-		if err := s.hooks.stopProxyPlanes(); err != nil {
-			errs = append(errs, err)
-		}
+		stopErr = s.hooks.stopProxyPlanes()
 	}
-	return s.finishTransition(true, errors.Join(errs...))
+	return s.finishTransition(true, errors.Join(settingErr, stopErr))
 }
 
 func (s *MaintenanceService) resumeLocked() error {

@@ -111,6 +111,12 @@ func CreateDBBackupContext(ctx context.Context, exclude string) (string, func(),
 		closeAndCleanup()
 		return "", nil, err
 	}
+	// The recovery journal describes this host's applied firewall rules.
+	// Remove it from the private copy before VACUUM, including for remote backups.
+	if err := clearBackupForwardingState(backupDb); err != nil {
+		closeAndCleanup()
+		return "", nil, err
+	}
 	if exclude_stats {
 		if err := backupDb.Exec("DELETE FROM stats").Error; err != nil {
 			closeAndCleanup()
@@ -138,6 +144,20 @@ func CreateDBBackupContext(ctx context.Context, exclude string) (string, func(),
 		return "", nil, err
 	}
 	return dbPath, cleanup, nil
+}
+
+func clearBackupForwardingState(db *gorm.DB) error {
+	// Older snapshots predate the optional recovery table.
+	var count int64
+	if err := db.Raw("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE", "managed_forward_plan_states").Scan(&count).Error; err != nil {
+		return fmt.Errorf("inspect firewall recovery state in backup: %w", err)
+	}
+	if count != 0 {
+		if err := db.Where("1 = 1").Delete(&model.ManagedForwardPlanState{}).Error; err != nil {
+			return fmt.Errorf("clear host-specific firewall recovery state in backup: %w", err)
+		}
+	}
+	return nil
 }
 
 // RehearseDB opens only the caller's isolated snapshot, read-only and immutable.
@@ -311,7 +331,17 @@ func RehearseDB(ctx context.Context, path string) (map[string]int64, error) {
 	if strings.TrimSpace(settingValues["secret"]) == "" {
 		return nil, errors.New("backup session signing secret is empty")
 	}
-	if _, err := time.LoadLocation(strings.TrimSpace(settingValues["timeLocation"])); err != nil {
+	if _, err := strconv.ParseBool(settingValues["maintenanceMode"]); err != nil {
+		return nil, errors.New("backup maintenance mode is invalid")
+	}
+	if err := config.ValidateSessionMaxAge(settingValues["sessionMaxAge"]); err != nil {
+		return nil, fmt.Errorf("backup settings: %w", err)
+	}
+	if err := config.ValidateSubUpdates(settingValues["subUpdates"]); err != nil {
+		return nil, fmt.Errorf("backup settings: %w", err)
+	}
+	zone := settingValues["timeLocation"]
+	if _, err := time.LoadLocation(zone); zone == "" || err != nil {
 		return nil, errors.New("backup time zone setting is invalid")
 	}
 	webPort, webPortErr := strconv.Atoi(settingValues["webPort"])
@@ -832,10 +862,8 @@ func sanitizeAndValidateRestoreDBSnapshot(path string) error {
 		return err
 	}
 	conn = conn.WithContext(ctx)
-	if conn.Migrator().HasTable(&model.ManagedForwardPlanState{}) {
-		if err := conn.Where("1 = 1").Delete(&model.ManagedForwardPlanState{}).Error; err != nil {
-			return fmt.Errorf("invalidate host-specific firewall recovery state in backup: %w", err)
-		}
+	if err := clearBackupForwardingState(conn); err != nil {
+		return err
 	}
 
 	var settings []model.Setting

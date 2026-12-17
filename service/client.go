@@ -292,21 +292,25 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			return nil, err
 		}
 	case "editbulk":
-		var clients []*model.Client
-		err = json.Unmarshal(data, &clients)
+		var edits []struct {
+			*model.Client
+			EnableIfEligible *bool `json:"enableIfEligible"`
+		}
+		err = json.Unmarshal(data, &edits)
 		if err != nil {
 			return nil, err
 		}
-		for _, client := range clients {
+		clients := make([]*model.Client, 0, len(edits))
+		now := time.Now().Unix()
+		for _, edit := range edits {
+			client := edit.Client
 			if err = validateClientRateLimits(client); err != nil {
 				return nil, err
 			}
-			if err = s.preserveClientTrafficState(tx, client); err != nil {
+			if err = s.preserveBulkClientState(tx, client, edit.EnableIfEligible, now); err != nil {
 				return nil, err
 			}
-			if err = s.preserveClientDisableState(tx, client); err != nil {
-				return nil, err
-			}
+			clients = append(clients, client)
 			err = s.preserveClientHistory(tx, client)
 			if err != nil {
 				return nil, err
@@ -444,13 +448,13 @@ func isClientMonthlyReset(timestamp int64, location *time.Location) bool {
 	return local.Day() == 1 && local.Hour() == 0 && local.Minute() == 0 && local.Second() == 0
 }
 
-func (s *ClientService) preserveClientTrafficState(tx *gorm.DB, client *model.Client) error {
+func (s *ClientService) preserveBulkClientState(tx *gorm.DB, client *model.Client, enableIfEligible *bool, now int64) error {
 	if client == nil || client.Id == 0 {
 		return nil
 	}
 	var current model.Client
 	if err := tx.Model(model.Client{}).
-		Select("up", "down", "total_up", "total_down", "delay_start", "auto_reset", "reset_days", "next_reset").
+		Select("up", "down", "total_up", "total_down", "delay_start", "auto_reset", "reset_days", "next_reset", "enable", "manual_disabled").
 		Where("id = ?", client.Id).
 		First(&current).Error; err != nil {
 		return err
@@ -463,6 +467,22 @@ func (s *ClientService) preserveClientTrafficState(tx *gorm.DB, client *model.Cl
 	client.AutoReset = current.AutoReset
 	client.ResetDays = current.ResetDays
 	client.NextReset = current.NextReset
+	if enableIfEligible == nil {
+		// Older API clients specify the desired enable state directly.
+		applyClientDisableTransition(client, current.Enable, current.ManualDisabled)
+		return nil
+	}
+	// The list in an open bulk editor can predate a manual suspension or a
+	// quota update. Use the saved state and counters, not the browser snapshot.
+	client.Enable = current.Enable
+	client.ManualDisabled = current.ManualDisabled
+	if (client.Volume > 0 && client.Up+client.Down >= client.Volume) || (client.Expiry > 0 && client.Expiry <= now) {
+		// Applying a stricter limit is automatic depletion, not a manual ban.
+		client.Enable = false
+	} else if *enableIfEligible {
+		client.Enable = true
+		client.ManualDisabled = false
+	}
 	return nil
 }
 
@@ -477,15 +497,19 @@ func (s *ClientService) preserveClientDisableState(tx *gorm.DB, client *model.Cl
 	if err := tx.Table("clients").Select("enable", "manual_disabled").Where("id = ?", client.Id).First(&current).Error; err != nil {
 		return err
 	}
+	applyClientDisableTransition(client, current.Enable, current.ManualDisabled)
+	return nil
+}
+
+func applyClientDisableTransition(client *model.Client, wasEnabled, wasManuallyDisabled bool) {
 	switch {
-	case current.Enable && !client.Enable:
+	case wasEnabled && !client.Enable:
 		client.ManualDisabled = true
-	case !current.Enable && client.Enable:
+	case !wasEnabled && client.Enable:
 		client.ManualDisabled = false
 	default:
-		client.ManualDisabled = current.ManualDisabled
+		client.ManualDisabled = wasManuallyDisabled
 	}
-	return nil
 }
 
 func (s *ClientService) preserveClientResetSchedule(tx *gorm.DB, client *model.Client) error {
@@ -749,15 +773,19 @@ func sliceClientPointers(clients []model.Client) []*model.Client {
 }
 
 func (s *ClientService) DepleteClients() ([]uint, error) {
-	var clients []model.Client
-	var changes []model.Changes
-	var users []string
-	var inboundIds []uint
-	var resetChanged bool
+	return s.depleteClientsAt(time.Now().Unix())
+}
 
-	dt := time.Now().Unix()
+func (s *ClientService) depleteClientsAt(dt int64) ([]uint, error) {
+	const depleted = "enable = true AND ((volume > 0 AND up + down >= volume) OR (expiry > 0 AND expiry <= ?))"
+	var inboundIds []uint
+	var changed bool
+
 	err := retryWriteTx(func(tx *gorm.DB) error {
 		var err error
+		var clients []model.Client
+		var changes []model.Changes
+		var resetChanged bool
 
 		// Reset clients
 		inboundIds, resetChanged, err = s.ResetClients(tx, dt)
@@ -766,14 +794,13 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 		}
 
 		// Deplete clients
-		err = tx.Model(model.Client{}).Where("enable = true AND ((volume >0 AND up+down > volume) OR (expiry > 0 AND expiry < ?))", dt).Scan(&clients).Error
+		err = tx.Model(model.Client{}).Where(depleted, dt).Scan(&clients).Error
 		if err != nil {
 			return err
 		}
 
 		for _, client := range clients {
 			logger.Debug("Client ", client.Name, " is going to be disabled")
-			users = append(users, client.Name)
 			userInbounds, err := decodeClientInboundIDs(client.Inbounds)
 			if err != nil {
 				return err
@@ -789,7 +816,7 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 		}
 
 		if len(changes) > 0 {
-			err = tx.Model(model.Client{}).Where("enable = true AND ((volume >0 AND up+down > volume) OR (expiry > 0 AND expiry < ?))", dt).Update("enable", false).Error
+			err = tx.Model(model.Client{}).Where(depleted, dt).Update("enable", false).Error
 			if err != nil {
 				return err
 			}
@@ -799,12 +826,13 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 			}
 		}
 
+		changed = resetChanged || len(changes) > 0
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if resetChanged || len(changes) > 0 {
+	if changed {
 		markDataUpdated()
 	}
 
