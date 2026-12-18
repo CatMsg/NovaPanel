@@ -82,7 +82,7 @@ test('TLS cards show explicit enabled states instead of yes/no action labels', a
         id: 1,
         name: 'VLESS-Reality',
         server: { server_name: 'gateway.icloud.com', ech: { enabled: false }, reality: { enabled: true } },
-        client: {},
+        client: { ech: { enabled: true } },
       }],
     }),
   }))
@@ -91,8 +91,15 @@ test('TLS cards show explicit enabled states instead of yes/no action labels', a
 
   const card = page.locator('.resource-card').filter({ hasText: 'VLESS-Reality' })
   await expect(card).toBeVisible()
-  await expect(card.getByText('已启用', { exact: true })).toBeVisible()
-  await expect(card.getByText('未启用', { exact: true })).toHaveCount(2)
+  for (const [label, state] of [
+    ['证书提供方', '未启用'],
+    ['服务端 ECH', '未启用'],
+    ['客户端 ECH（CDN）', '已启用'],
+    ['Reality', '已启用'],
+  ]) {
+    const row = card.getByText(label, { exact: true }).locator('..')
+    await expect(row.getByText(state, { exact: true })).toBeVisible()
+  }
   await expect(card.getByText('确认', { exact: true })).toHaveCount(0)
   await expect(card.getByText('取消', { exact: true })).toHaveCount(0)
 })
