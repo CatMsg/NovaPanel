@@ -768,6 +768,9 @@ export default {
     kernelTx: "ارسال",
     kernelRx: "دریافت",
     queryServerName: "نام سرور ECH برای جستجو",
+    echServer: "ECH سرور",
+    echClient: "ECH کارخواه (CDN)",
+    echClientHint: "برای CDN فقط ECH کارخواه را فعال کنید. برای دریافت تنظیمات از DNS، پیکربندی را خالی بگذارید و نام پرس‌وجو را تنها در صورت تفاوت وارد کنید.",
     certificateProvider: "ارائه‌دهنده گواهی",
     acme: {
       options: "گزینه‌های ACME",

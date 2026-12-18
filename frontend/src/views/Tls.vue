@@ -76,10 +76,18 @@
             </v-col>
           </v-row>
           <v-row>
-            <v-col>ECH</v-col>
+            <v-col>{{ $t('tls.echServer') }}</v-col>
             <v-col>
               <v-chip size="small" :color="item.server?.ech?.enabled ? 'success' : 'default'">
                 {{ $t(item.server?.ech?.enabled ? 'enabled' : 'disabled') }}
+              </v-chip>
+            </v-col>
+          </v-row>
+          <v-row>
+            <v-col>{{ $t('tls.echClient') }}</v-col>
+            <v-col>
+              <v-chip size="small" :color="item.client?.ech?.enabled ? 'success' : 'default'">
+                {{ $t(item.client?.ech?.enabled ? 'enabled' : 'disabled') }}
               </v-chip>
             </v-col>
           </v-row>

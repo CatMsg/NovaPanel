@@ -769,6 +769,9 @@ export default {
     kernelTx: "TX",
     kernelRx: "RX",
     queryServerName: "ECH имя сервера для запроса",
+    echServer: "ECH сервера",
+    echClient: "ECH клиента (CDN)",
+    echClientHint: "Для CDN включите только ECH клиента. Пустая конфигурация запрашивается через DNS по имени TLS; другое имя укажите при необходимости.",
     certificateProvider: "Поставщик сертификата",
     acme: {
       options: "Параметры ACME",

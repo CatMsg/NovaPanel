@@ -768,6 +768,9 @@ export default {
     kernelTx: "發送",
     kernelRx: "接收",
     queryServerName: "ECH 查詢伺服器名稱",
+    echServer: "伺服器 ECH",
+    echClient: "用戶端 ECH（CDN）",
+    echClientHint: "使用 CDN 的 ECH 時只啟用用戶端 ECH。設定留空會透過 DNS 查詢 TLS 伺服器名稱；僅在查詢網域不同時填寫。",
     certificateProvider: "憑證提供者",
     acme: {
       options: "ACME 選項",

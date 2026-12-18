@@ -2,7 +2,10 @@
   <v-card subtitle="ECH" style="background-color: inherit;">
     <v-row>
       <v-col cols="12" sm="6" md="4">
-        <v-switch color="primary" :label="$t('enable')" v-model="enabled" hide-details></v-switch>
+        <v-switch color="primary" :label="$t('tls.echServer')" v-model="enabled" hide-details></v-switch>
+      </v-col>
+      <v-col cols="12" sm="6" md="4">
+        <v-switch color="primary" :label="$t('tls.echClient')" v-model="clientEnabled" :disabled="enabled" hide-details></v-switch>
       </v-col>
     </v-row>
     <template v-if="enabled">
@@ -55,8 +58,11 @@
           </v-textarea>
         </v-col>
       </v-row>
+    </template>
+    <template v-if="clientEnabled && oTls.ech">
+      <v-alert type="info" variant="tonal" density="compact">{{ $t('tls.echClientHint') }}</v-alert>
       <v-row>
-        <v-col cols="12" sm="6" v-if="oTls.ech">
+        <v-col cols="12" sm="6">
           <v-text-field
             :label="$t('tls.queryServerName')"
             hide-details
@@ -90,6 +96,17 @@ export default {
     return {
       useEchPath: this.$props.iTls?.ech?.key? 1:0,
       loading: false,
+    }
+  },
+  watch: {
+    'iTls.ech.enabled': {
+      immediate: true,
+      handler(enabled: boolean) {
+        if (enabled) {
+          if (!this.$props.oTls.ech) this.$props.oTls.ech = { enabled: true }
+          else this.$props.oTls.ech.enabled = true
+        }
+      }
     }
   },
   methods: {
@@ -149,8 +166,15 @@ export default {
       get() { return this.ech?.enabled?? false },
       set(v: boolean) { 
         this.$props.iTls.ech = v ? { enabled: true } : undefined
-        this.$props.oTls.ech = v ? {} : undefined
+        if (v) {
+          if (!this.$props.oTls.ech) this.$props.oTls.ech = { enabled: true }
+          else this.$props.oTls.ech.enabled = true
+        }
       }
+    },
+    clientEnabled: {
+      get(): boolean { return this.$props.oTls.ech?.enabled === true || this.enabled },
+      set(v: boolean) { this.$props.oTls.ech = v ? { enabled: true } : undefined }
     },
     echKeyText: {
       get(): string { return this.ech?.key ? this.ech.key.join('\n') : '' },

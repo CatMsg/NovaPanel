@@ -798,6 +798,9 @@ export default {
     kernelTx: "TX",
     kernelRx: "RX",
     queryServerName: "ECH Query Server Name",
+    echServer: "Server ECH",
+    echClient: "Client ECH (CDN)",
+    echClientHint: "For CDN ECH, enable client ECH only. Leave the config empty to query DNS using the TLS server name; set a query name only if different.",
     certificateProvider: "Certificate Provider",
     acme: {
       options: "ACME Options",

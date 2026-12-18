@@ -768,6 +768,9 @@ export default {
     kernelTx: "TX",
     kernelRx: "RX",
     queryServerName: "Tên máy chủ truy vấn ECH",
+    echServer: "ECH máy chủ",
+    echClient: "ECH máy khách (CDN)",
+    echClientHint: "Với CDN, chỉ bật ECH máy khách. Để trống cấu hình để tra DNS theo tên TLS; chỉ nhập tên truy vấn nếu khác.",
     certificateProvider: "Nhà cung cấp chứng chỉ",
     acme: {
       options: "Tùy chọn ACME",

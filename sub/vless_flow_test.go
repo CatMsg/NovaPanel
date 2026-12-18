@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -12,8 +14,89 @@ import (
 
 	"github.com/CatMsg/NovaPanel/database"
 	"github.com/CatMsg/NovaPanel/database/model"
+	"github.com/CatMsg/NovaPanel/util"
 	"gopkg.in/yaml.v3"
 )
+
+func TestMihomoCDNECHSubscription(t *testing.T) {
+	inbound := &model.Inbound{
+		Type: "vless", Tag: "cdn-ech", TlsId: 1,
+		Options: json.RawMessage(`{"listen_port":443,"transport":{"type":"ws","path":"/ws","headers":{"Host":"node.example"}}}`),
+		Addrs:   json.RawMessage(`[{"server":"192.0.2.1","server_port":443}]`),
+		OutJson: json.RawMessage(`{}`),
+		Tls: &model.Tls{Server: json.RawMessage(`{"enabled":true,"server_name":"node.example"}`),
+			Client: json.RawMessage(`{"utls":{"enabled":true,"fingerprint":"safari"},"ech":{"enabled":true,"query_server_name":"node.example"}}`)},
+	}
+	if err := util.FillOutJson(inbound, "node.example"); err != nil {
+		t.Fatal(err)
+	}
+	nodes, _, err := (&JsonService{}).getOutbounds(json.RawMessage(`{"vless":{"uuid":"a2cdc14a-4c54-4781-9c14-3736bc1e8945"}}`), []*model.Inbound{inbound}, "clash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := (&ClashService{}).ConvertToClashMeta(nodes, "mode: rule\nrules:\n  - MATCH,cdn-ech\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("format") != "clash" {
+			http.Error(w, "expected Clash format", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(profile))
+	}))
+	defer source.Close()
+	svc := &AggregateService{}
+	proxies, usage, err := svc.collectAggregateClashProxiesSnapshot(context.Background(), aggregateLocalSnapshot{
+		sources: []string{testInternalSourceURL(source.URL) + "/sub"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	combined, _, err := svc.buildAggregateClashProxies(proxies, usage, "mode: rule\nrules:\n  - MATCH,cdn-ech\n", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{"ordinary": profile, "aggregate": *combined} {
+		t.Run(name, func(t *testing.T) { checkMihomoCDNECH(t, data) })
+	}
+}
+
+func checkMihomoCDNECH(t *testing.T, profile string) {
+	t.Helper()
+	var parsed struct {
+		Proxies []struct {
+			Fingerprint string `yaml:"client-fingerprint"`
+			Server      string `yaml:"server"`
+			SNI         string `yaml:"servername"`
+			ECH         struct {
+				Enable bool   `yaml:"enable"`
+				Query  string `yaml:"query-server-name"`
+				Config string `yaml:"config"`
+			} `yaml:"ech-opts"`
+		} `yaml:"proxies"`
+	}
+	if err := yaml.Unmarshal([]byte(profile), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Proxies) != 1 {
+		t.Fatalf("unexpected proxies: %s", profile)
+	}
+	p := parsed.Proxies[0]
+	if p.Fingerprint != "safari" || p.Server != "192.0.2.1" || p.SNI != "node.example" || !p.ECH.Enable || p.ECH.Query != "node.example" || p.ECH.Config != "" {
+		t.Fatalf("incorrect CDN ECH profile: %s", profile)
+	}
+	if binary := os.Getenv("NOVAPANEL_MIHOMO_TEST_BINARY"); binary != "" {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "clash.yaml")
+		if err := os.WriteFile(path, []byte(profile), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := exec.Command(binary, "-t", "-d", dir, "-f", path).CombinedOutput(); err != nil {
+			t.Fatalf("Mihomo rejected CDN ECH config: %v: %s", err, output)
+		}
+	}
+}
 
 func TestMihomoVLESSIPv6GeneratedNodeAcceptedByBinary(t *testing.T) {
 	binary := os.Getenv("NOVAPANEL_MIHOMO_TEST_BINARY")
