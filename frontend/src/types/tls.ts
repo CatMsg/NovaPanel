@@ -100,12 +100,12 @@ export interface reality {
   max_time_difference?: string
 }
 
-export const defaultInTls: iTls = {
+export const createInTlsDefaults = (): iTls => ({
   alpn: ['h3', 'h2', 'http/1.1'],
   min_version: "1.2",
   max_version: "1.3",
   cipher_suites: [],
-}
+})
 
 export interface oTls {
   enabled?: boolean
@@ -146,7 +146,7 @@ export interface oTls {
   }
 }
 
-export const defaultOutTls: oTls = {
+export const createOutTlsDefaults = (): oTls => ({
   alpn: ['h3', 'h2', 'http/1.1'],
   min_version: "1.2",
   max_version: "1.3",
@@ -166,4 +166,4 @@ export const defaultOutTls: oTls = {
     dynamic_record_sizing_disabled: false,
     config_path: "",
   }
-}
+})

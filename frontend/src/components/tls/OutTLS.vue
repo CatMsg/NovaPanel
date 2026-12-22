@@ -148,7 +148,7 @@
         <v-row v-if="useEchPath == 0">
           <v-col cols="12" sm="6">
             <v-text-field
-              :label="$t('tls.certPath')"
+              :label="$t('tls.echConfigPath')"
               hide-details
               v-model="tls.ech.config_path">
             </v-text-field>
@@ -165,8 +165,9 @@
         <v-row v-else>
           <v-col cols="12" sm="6">
             <v-textarea
-              :label="$t('tls.cert')"
-              hide-details
+              :label="$t('tls.echConfig')"
+              :hint="$t('tls.echConfigHint')"
+              persistent-hint
               v-model="echConfigText">
             </v-textarea>
           </v-col>
@@ -245,7 +246,7 @@
 </template>
 
 <script lang="ts">
-import { oTls, defaultOutTls } from '@/types/tls'
+import { oTls, createOutTlsDefaults } from '@/types/tls'
 export default {
   props: ['outbound'],
   data() {
@@ -253,7 +254,6 @@ export default {
       menu: false,
       usePath: this.$props.outbound?.tls?.certificate? 1:0,
       useEchPath: this.$props.outbound?.tls.ech?.config? 1:0,
-      defaults: defaultOutTls,
       alpn: [
         { title: "H3", value: 'h3' },
         { title: "H2", value: 'h2' },
@@ -334,31 +334,31 @@ export default {
     },
     optionALPN: {
       get(): boolean { return this.tls.alpn != undefined },
-      set(v:boolean) { this.$props.outbound.tls.alpn = v ? defaultOutTls.alpn : undefined }
+      set(v:boolean) { this.$props.outbound.tls.alpn = v ? createOutTlsDefaults().alpn : undefined }
     },
     optionMinV: {
       get(): boolean { return this.tls.min_version != undefined },
-      set(v:boolean) { this.$props.outbound.tls.min_version = v ? defaultOutTls.min_version : undefined }
+      set(v:boolean) { this.$props.outbound.tls.min_version = v ? createOutTlsDefaults().min_version : undefined }
     },
     optionMaxV: {
       get(): boolean { return this.tls.max_version != undefined },
-      set(v:boolean) { this.$props.outbound.tls.max_version = v ? defaultOutTls.max_version : undefined }
+      set(v:boolean) { this.$props.outbound.tls.max_version = v ? createOutTlsDefaults().max_version : undefined }
     },
     optionCS: {
       get(): boolean { return this.tls.cipher_suites != undefined },
-      set(v:boolean) { this.$props.outbound.tls.cipher_suites = v ? defaultOutTls.cipher_suites : undefined }
+      set(v:boolean) { this.$props.outbound.tls.cipher_suites = v ? createOutTlsDefaults().cipher_suites : undefined }
     },
     optionFP: {
       get(): boolean { return this.tls.utls != undefined },
-      set(v:boolean) { this.$props.outbound.tls.utls = v ? defaultOutTls.utls : undefined }
+      set(v:boolean) { this.$props.outbound.tls.utls = v ? createOutTlsDefaults().utls : undefined }
     },
     optionReality: {
       get(): boolean { return this.tls.reality != undefined },
-      set(v:boolean) { this.$props.outbound.tls.reality = v ? defaultOutTls.reality : undefined }
+      set(v:boolean) { this.$props.outbound.tls.reality = v ? createOutTlsDefaults().reality : undefined }
     },
     optionEch: {
       get(): boolean { return this.tls.ech != undefined },
-      set(v:boolean) { this.$props.outbound.tls.ech = v ? defaultOutTls.ech : undefined }
+      set(v:boolean) { this.$props.outbound.tls.ech = v ? createOutTlsDefaults().ech : undefined }
     },
     optionFragment: {
       get(): boolean { return this.tls.fragment != undefined },

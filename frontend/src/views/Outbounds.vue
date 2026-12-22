@@ -311,6 +311,7 @@ import type {
   FailoverStatus,
   OutboundHealthSnapshot,
 } from '@/types/outboundHealth'
+import { createPoller } from '@/utils/polling'
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import EmptyState from '@/components/EmptyState.vue'
 import OutboundHealthDashboard from '@/components/outbounds/OutboundHealthDashboard.vue'
@@ -343,7 +344,8 @@ const healthCheckLoading = computed(() => Object.fromEntries(
 ))
 const healthSnapshots = ref<OutboundHealthSnapshot[]>([])
 const healthLoading = ref(false)
-let healthPollTimer: ReturnType<typeof setInterval> | undefined
+let disposed = false
+let healthRequest = 0
 let identityRefreshTimer: ReturnType<typeof setTimeout> | undefined
 
 const emptyHealth = (tag: string): OutboundHealthSnapshot => ({
@@ -364,10 +366,12 @@ function healthFor(tag: string): OutboundHealthSnapshot {
 }
 
 async function loadOutboundHealth(silent = false) {
+  if (disposed) return
+  const version = ++healthRequest
   if (!silent) healthLoading.value = true
   try {
     const response = await HttpUtils.get('api/outbound-health')
-    if (response.success && Array.isArray(response.obj)) {
+    if (!disposed && version === healthRequest && response.success && Array.isArray(response.obj)) {
       healthSnapshots.value = response.obj as OutboundHealthSnapshot[]
     }
   } finally {
@@ -376,6 +380,7 @@ async function loadOutboundHealth(silent = false) {
 }
 
 function scheduleIdentityHealthRefresh() {
+  if (disposed) return
   if (identityRefreshTimer) clearTimeout(identityRefreshTimer)
   identityRefreshTimer = setTimeout(() => loadOutboundHealth(true), 1800)
 }
@@ -551,13 +556,20 @@ function formatMemberProbe(status: FailoverStatus, member: string) {
   return formatDelay(health.latestDelay, health.status)
 }
 
-onMounted(async () => {
-  await refreshDashboard()
-  healthPollTimer = setInterval(() => loadOutboundHealth(true), 15_000)
+let initialHealthLoad = true
+const healthPoll = createPoller(async () => {
+  await loadOutboundHealth(!initialHealthLoad)
+  initialHealthLoad = false
+}, 15_000)
+
+onMounted(() => {
+  void loadFailoverStatus()
+  healthPoll.start()
 })
 
 onBeforeUnmount(() => {
-  if (healthPollTimer) clearInterval(healthPollTimer)
+  disposed = true
+  healthPoll.stop()
   if (identityRefreshTimer) clearTimeout(identityRefreshTimer)
 })
 

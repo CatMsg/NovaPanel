@@ -25,3 +25,9 @@ export const formatSystemStartupTime = (bootTime: unknown, locale?: string): str
   const boot = validBootTime(bootTime)
   return boot === undefined ? '-' : new Date(boot * 1000).toLocaleString(locale)
 }
+
+// After the initial load, dashboard polls omit sys but replace the live metrics.
+export const mergeDashboardStatus = (previous: { sys?: unknown }, update: Record<string, unknown>) => ({
+  ...update,
+  sys: update.sys ?? previous.sys,
+})

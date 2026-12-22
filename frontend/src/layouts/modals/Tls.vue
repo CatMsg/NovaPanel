@@ -314,7 +314,7 @@
 </template>
 
 <script lang="ts">
-import { tls, iTls, defaultInTls, oTls, defaultOutTls, normalizeLegacyAcme } from '@/types/tls'
+import { tls, iTls, createInTlsDefaults, oTls, createOutTlsDefaults, normalizeLegacyAcme } from '@/types/tls'
 import AcmeVue from '@/components/tls/Acme.vue'
 import EchVue from '@/components/tls/Ech.vue'
 import HttpUtils from '@/plugins/httputil'
@@ -424,7 +424,7 @@ export default {
           },
           server_name: ""
         }
-        this.tls.client = <oTls>{ reality: { public_key: "" }, utls: defaultOutTls.utls }
+        this.tls.client = <oTls>{ reality: { public_key: "" }, utls: createOutTlsDefaults().utls }
       } else {
         this.tls.server = <iTls>{ enabled: true }
         this.tls.client = <oTls>{}
@@ -572,23 +572,23 @@ export default {
     },
     optionALPN: {
       get(): boolean { return this.inTls.alpn != undefined },
-      set(v:boolean) { this.inTls.alpn = v ? defaultInTls.alpn : undefined }
+      set(v:boolean) { this.inTls.alpn = v ? createInTlsDefaults().alpn : undefined }
     },
     optionMinV: {
       get(): boolean { return this.inTls.min_version != undefined },
-      set(v:boolean) { this.inTls.min_version = v ? defaultInTls.min_version : undefined }
+      set(v:boolean) { this.inTls.min_version = v ? createInTlsDefaults().min_version : undefined }
     },
     optionMaxV: {
       get(): boolean { return this.inTls.max_version != undefined },
-      set(v:boolean) { this.inTls.max_version = v ? defaultInTls.max_version : undefined }
+      set(v:boolean) { this.inTls.max_version = v ? createInTlsDefaults().max_version : undefined }
     },
     optionCS: {
       get(): boolean { return this.inTls.cipher_suites != undefined },
-      set(v:boolean) { this.inTls.cipher_suites = v ? defaultInTls.cipher_suites : undefined }
+      set(v:boolean) { this.inTls.cipher_suites = v ? createInTlsDefaults().cipher_suites : undefined }
     },
     optionFP: {
       get(): boolean { return this.outTls.utls != undefined },
-      set(v:boolean) { this.outTls.utls = v ? defaultOutTls.utls : undefined }
+      set(v:boolean) { this.outTls.utls = v ? createOutTlsDefaults().utls : undefined }
     },
     optionStore: {
       get(): boolean { return this.inTls.store != undefined },
@@ -608,7 +608,7 @@ export default {
     },
     optionEch: {
       get(): boolean { return this.outTls.ech != undefined },
-      set(v:boolean) { this.outTls.ech = v ? defaultOutTls.ech : undefined }
+      set(v:boolean) { this.outTls.ech = v ? createOutTlsDefaults().ech : undefined }
     },
     optionTime: {
       get(): boolean { return this.inTls?.reality?.max_time_difference != undefined },

@@ -1,10 +1,13 @@
 <template>
   <v-card subtitle="ECH" style="background-color: inherit;">
+    <v-alert type="info" variant="tonal" density="compact" class="mb-3">
+      {{ $t(enabled ? 'tls.echServerHint' : 'tls.echClientHint') }}
+    </v-alert>
     <v-row>
-      <v-col cols="12" sm="6" md="4">
+      <v-col cols="12" sm="6">
         <v-switch color="primary" :label="$t('tls.echServer')" v-model="enabled" hide-details></v-switch>
       </v-col>
-      <v-col cols="12" sm="6" md="4">
+      <v-col cols="12" sm="6">
         <v-switch color="primary" :label="$t('tls.echClient')" v-model="clientEnabled" :disabled="enabled" hide-details></v-switch>
       </v-col>
     </v-row>
@@ -43,7 +46,7 @@
       <v-row v-if="useEchPath == 0">
         <v-col cols="12">
           <v-text-field
-            :label="$t('tls.keyPath')"
+            :label="$t('tls.echKeyPath')"
             hide-details
             v-model="ech.key_path">
           </v-text-field>
@@ -52,7 +55,7 @@
       <v-row v-else>
         <v-col cols="12">
           <v-textarea
-            :label="$t('tls.key')"
+            :label="$t('tls.echKey')"
             hide-details
             v-model="echKeyText">
           </v-textarea>
@@ -60,9 +63,8 @@
       </v-row>
     </template>
     <template v-if="clientEnabled && oTls.ech">
-      <v-alert type="info" variant="tonal" density="compact">{{ $t('tls.echClientHint') }}</v-alert>
       <v-row>
-        <v-col cols="12" sm="6">
+        <v-col cols="12">
           <v-text-field
             :label="$t('tls.queryServerName')"
             hide-details
@@ -74,8 +76,9 @@
       <v-row>
         <v-col cols="12">
           <v-textarea
-            :label="$t('tls.cert')"
-            hide-details
+            :label="$t('tls.echConfig')"
+            :hint="$t('tls.echConfigHint')"
+            persistent-hint
             v-model="echConfigText">
           </v-textarea>
         </v-col>

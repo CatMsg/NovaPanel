@@ -51,3 +51,19 @@ describe('normalizeLegacyAcme', () => {
     expect(conflict.certificate_provider).toEqual(provider)
   })
 })
+
+it('isolates TLS settings across profiles and option toggles', async () => {
+  const { createOutTlsDefaults, createInTlsDefaults } = await import('./tls')
+  const first = createOutTlsDefaults()
+  first.ech!.query_server_name = 'first.example'
+  first.reality!.public_key = 'first'
+  first.utls!.fingerprint = 'safari'
+  first.alpn!.push('extra')
+  const next = createOutTlsDefaults()
+  expect(next.ech?.query_server_name).toBeUndefined()
+  expect(next.reality?.public_key).toBe('')
+  expect(next.utls?.fingerprint).toBe('chrome')
+  expect(next.alpn).not.toContain('extra')
+  createInTlsDefaults().cipher_suites!.push('first')
+  expect(createInTlsDefaults().cipher_suites).toEqual([])
+})

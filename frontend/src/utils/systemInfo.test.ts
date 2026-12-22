@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { formatSystemStartupTime, formatSystemUptime, formatSystemValue } from './systemInfo'
+import { formatSystemStartupTime, formatSystemUptime, formatSystemValue, mergeDashboardStatus } from './systemInfo'
 
 vi.mock('@/plugins/utils', () => ({
   HumanReadable: { formatSecond: (seconds: number) => `${seconds}s` },
@@ -44,5 +44,25 @@ describe('formatSystemValue', () => {
     expect(formatSystemValue('UFW')).toBe('UFW')
     expect(formatSystemValue(8)).toBe('8')
     expect(formatSystemValue('unknown', 'None')).toBe('None')
+  })
+})
+
+describe('mergeDashboardStatus', () => {
+  it('keeps the system card across repeated polls while replacing live metrics', () => {
+    const sys = {
+      hostName: 'test', cpuCount: 4, firewallBackend: 'ufw',
+      ipv4: ['192.0.2.1'], appVersion: '1.0', bootTime: 940,
+    }
+    const initial = mergeDashboardStatus({}, { sys, cpu: 10, net: { recv: 42 } })
+    const next = mergeDashboardStatus(initial, { cpu: 25 })
+    expect(next).toEqual({ sys, cpu: 25 })
+    expect(mergeDashboardStatus(next, { cpu: 0 })).toEqual({ sys, cpu: 0 })
+  })
+
+  it('preserves a manual refresh during a poll and accepts a new system snapshot', () => {
+    const current = { sys: { hostName: 'updated' } }
+    const poll = mergeDashboardStatus(current, { sys: null, cpu: 20 })
+    expect(poll.sys).toEqual(current.sys)
+    expect(mergeDashboardStatus(poll, { sys: { hostName: 'new' } }).sys).toEqual({ hostName: 'new' })
   })
 })

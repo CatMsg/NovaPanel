@@ -67,7 +67,7 @@ async function fulfillJson(route: Route, obj: unknown, msg = '', success = true)
 }
 
 async function installAppBase(page: Page, getLoadData: () => unknown) {
-  await page.addInitScript(() => localStorage.setItem('reloadItems:v2', 'i-sbd'))
+  await page.addInitScript(() => localStorage.setItem('reloadItems:v2', 'i-sys,i-sbd'))
   await installBaseMocks(page)
   await page.route('**/api/load**', route => fulfillJson(route, getLoadData()))
 }
@@ -91,6 +91,31 @@ async function expectDialogInsideViewport(page: Page, dialog: Locator) {
   expect(bounds.x + bounds.width).toBeLessThanOrEqual(viewport.width + 1)
   expect(bounds.y + bounds.height).toBeLessThanOrEqual(viewport.height + 1)
 }
+
+test('home keeps all six system values after a metrics-only refresh', async ({ page }) => {
+  await installAppBase(page, () => loadData())
+  let polls = 0
+  await page.route('**/api/status**', async route => {
+    const items = new URL(route.request().url()).searchParams.get('r')?.split(',')
+    if (items?.includes('sys')) {
+      await fulfillJson(route, {
+        ...runtimeStatus,
+        sys: { ...runtimeStatus.sys, hostName: 'panel.example', cpuCount: 4, firewallBackend: 'ufw', ipv4: ['192.0.2.1'] },
+      })
+    } else {
+      await fulfillJson(route, { sbd: { running: false } })
+      polls++
+    }
+  })
+  await page.route('**/api/maintenance-status', route => fulfillJson(route, { enabled: false, transitioning: false }))
+  await page.goto('/app/')
+  await expect(page.locator('.main-tile')).toHaveCount(2)
+  const values = page.locator('.main-tile').filter({ hasText: '系统信息' }).locator('.main-info-grid__value')
+  await expect(values.first()).toHaveText('panel.example')
+  await expect.poll(() => polls, { timeout: 10000 }).toBeGreaterThan(0)
+  await expect(page.locator('.main-hero__status-row').filter({ hasText: '运行状态' })).toContainText('已停止')
+  await expect(values).toHaveText(['panel.example', /4/, 'ufw', 'IPv4', 'v1.6.130', /[0-9]/])
+})
 
 test('home uses clear placeholders when system metadata is unavailable', async ({ page }) => {
   await installAppBase(page, () => loadData())

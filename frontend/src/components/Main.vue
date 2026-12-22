@@ -113,15 +113,18 @@ import MainRuntimeCard from '@/components/dashboard/MainRuntimeCard.vue'
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import { i18n } from '@/locales'
 import logoUrl from '@/assets/logo.png'
+import { createPoller } from '@/utils/polling'
 import { isPageVisible, onPageVisibilityChange } from '@/utils/pageVisibility'
-import { formatSystemUptime, formatSystemValue } from '@/utils/systemInfo'
+import { formatSystemUptime, formatSystemValue, mergeDashboardStatus } from '@/utils/systemInfo'
 
 const LogVue = defineAsyncComponent(() => import('@/layouts/modals/Logs.vue'))
 const Backup = defineAsyncComponent(() => import('@/layouts/modals/Backup.vue'))
 const UsageStats = defineAsyncComponent(() => import('@/layouts/modals/UsageStats.vue'))
 const History = defineAsyncComponent(() => import('@/components/tiles/History.vue'))
 
-const loading = ref(false)
+const initialLoad = ref(true)
+const restarting = ref(false)
+const loading = computed(() => initialLoad.value || restarting.value)
 const menu = ref(false)
 type MaintenanceStatus = {
   enabled: boolean
@@ -198,8 +201,7 @@ const reloadItems = computed({
   get() { return Data().reloadItems },
   set(v:string[]) {
     Data().reloadItems = v
-    v.length>0 ? localStorage.setItem(reloadItemsStorageKey,v.join(',')) : localStorage.removeItem(reloadItemsStorageKey)
-    syncPollingState()
+    localStorage.setItem(reloadItemsStorageKey, v.join(','))
   }
 })
 
@@ -241,23 +243,31 @@ const heroStackItems = computed(() => [
   },
 ])
 
-const reloadData = async () => {
-  if (!isPageVisible()) {
-    return
+let systemRequest = 0
+let nextSystemRefresh = 0
+const reloadData = async (current: () => boolean) => {
+  // The header needs runtime and system data even if both cards are hidden.
+  const request = new Set(reloadItems.value.map(item => item.split('-')[1]))
+  request.add('sbd')
+  if (Date.now() < nextSystemRefresh) request.delete('sys')
+  else request.add('sys')
+  const version = systemRequest
+  const data = await HttpUtils.get('api/status', { r: [...request].join(',') })
+  if (!current()) return
+  if (data.success && data.obj) {
+    const next = mergeDashboardStatus(tilesData.value, data.obj)
+    if (version !== systemRequest) next.sys = tilesData.value.sys
+    if (version === systemRequest && data.obj.sys?.appVersion) nextSystemRefresh = Date.now() + 60_000
+    tilesData.value = next
   }
-  let request = [...new Set(reloadItems.value.map(r => r.split('-')[1]))]
-  if (tilesData.value?.sys?.appVersion) {
-    request = request.filter(r => r != 'sys')
-  }
-  const data = await HttpUtils.get('api/status',{ r: request.join(',')})
-  if (data.success) {
-    tilesData.value = data.obj
-  }
+  initialLoad.value = false
 }
 
 const reloadSys = async () => {
-  const data = await HttpUtils.get('api/status',{ r: 'sys'})
-  if (data.success) {
+  const version = ++systemRequest
+  const data = await HttpUtils.get('api/status', { r: 'sys' })
+  if (version === systemRequest && data.success && data.obj?.sys) {
+    nextSystemRefresh = Date.now() + 60_000
     tilesData.value.sys = data.obj.sys
   }
 }
@@ -325,92 +335,30 @@ const confirmPauseMaintenance = () => {
   void changeMaintenance(true)
 }
 
-let timerId: ReturnType<typeof setTimeout> | null = null
-let pollingActive = false
-let stopVisibilityListener: (() => void) | null = null
-let maintenanceTimerId: ReturnType<typeof setTimeout> | null = null
+const statusPoll = createPoller(reloadData, 2000)
+const maintenancePoll = createPoller(refreshMaintenanceStatus, 15000)
+let stopVisibilityListener: (() => void) | undefined
 
-const scheduleTick = () => {
-  timerId = setTimeout(async () => {
-    if (!pollingActive) {
-      return
-    }
-    await reloadData()
-    if (pollingActive) {
-      scheduleTick()
-    }
-  }, 2000)
-}
-
-const startTimer = () => {
-  if (pollingActive || reloadItems.value.length === 0 || !isPageVisible()) return
-  pollingActive = true
-  scheduleTick()
-}
-
-const stopTimer = () => {
-  pollingActive = false
-  if (timerId) {
-    clearTimeout(timerId)
-    timerId = null
+function syncPollingState(visible: boolean) {
+  if (visible) {
+    statusPoll.start()
+    maintenancePoll.start()
+  } else {
+    statusPoll.stop()
+    maintenancePoll.stop()
+    maintenanceStatusRequestId++
+    systemRequest++
   }
 }
 
-const syncPollingState = () => {
-  if (reloadItems.value.length === 0 || !isPageVisible()) {
-    stopTimer()
-    return
-  }
-  if (!pollingActive) {
-    void reloadData().then(() => {
-      startTimer()
-    })
-  }
-}
-
-const stopMaintenanceTimer = () => {
-  if (maintenanceTimerId) {
-    clearTimeout(maintenanceTimerId)
-    maintenanceTimerId = null
-  }
-}
-
-const scheduleMaintenancePoll = () => {
-  if (maintenanceTimerId || !isPageVisible()) return
-  maintenanceTimerId = setTimeout(async () => {
-    maintenanceTimerId = null
-    if (!isPageVisible()) return
-    await refreshMaintenanceStatus()
-    scheduleMaintenancePoll()
-  }, 15000)
-}
-
-onMounted(async () => {
-  loading.value = true
-  void refreshMaintenanceStatus()
-  scheduleMaintenancePoll()
-  if (Data().reloadItems.length != 0) {
-    await reloadData()
-    startTimer()
-  }
-  stopVisibilityListener = onPageVisibilityChange((visible) => {
-    if (!visible) {
-      stopTimer()
-      stopMaintenanceTimer()
-      return
-    }
-    syncPollingState()
-    void refreshMaintenanceStatus()
-    scheduleMaintenancePoll()
-  })
-  loading.value = false
+onMounted(() => {
+  stopVisibilityListener = onPageVisibilityChange(syncPollingState)
+  syncPollingState(isPageVisible())
 })
 
 onBeforeUnmount(() => {
-  stopTimer()
-  stopMaintenanceTimer()
   stopVisibilityListener?.()
-  stopVisibilityListener = null
+  syncPollingState(false)
 })
 
 const logModal = ref({ visible: false })
@@ -420,9 +368,13 @@ const backupModal = ref({ visible: false })
 const usageStatsModal = ref({ visible: false })
 
 const restartSingbox = async () => {
-  loading.value = true
-  await HttpUtils.post('api/restartSb',{})
-  loading.value = false
+  if (restarting.value) return
+  restarting.value = true
+  try {
+    await HttpUtils.post('api/restartSb', {})
+  } finally {
+    restarting.value = false
+  }
 }
 </script>
 

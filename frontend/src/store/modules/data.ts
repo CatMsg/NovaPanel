@@ -48,15 +48,12 @@ export const defaultReloadItems = [
 ]
 export const reloadItemsStorageKey = 'reloadItems:v2'
 
-const parseReloadItems = (value: string | null) => {
-  if (!value) return []
-  return value.split(',').map((item) => item.trim()).filter(Boolean)
+export const dashboardTiles = (saved: string | null) => {
+  if (saved === '') return []
+  const selected = new Set(saved?.split(',').map(item => item.trim()))
+  const tiles = defaultReloadItems.filter(item => selected.has(item))
+  return tiles.length ? tiles : [...defaultReloadItems]
 }
-
-const normalizeReloadItems = (items: string[]) => Array.from(new Set([
-  ...defaultReloadItems,
-  ...items,
-]))
 
 interface LoadLifecycle {
   requestVersion: number
@@ -75,17 +72,10 @@ const getLoadLifecycle = (store: object): LoadLifecycle => {
   return lifecycle
 }
 
-const storedReloadItems = parseReloadItems(
-  localStorage.getItem(reloadItemsStorageKey)
-)
-const initialReloadItems = normalizeReloadItems(storedReloadItems)
-
-localStorage.setItem(reloadItemsStorageKey, initialReloadItems.join(','))
-
 const Data = defineStore('Data', {
   state: () => ({
     lastLoad: 0,
-    reloadItems: initialReloadItems,
+    reloadItems: dashboardTiles(localStorage.getItem(reloadItemsStorageKey)),
     subURI: "",
     subMode: "slave",
     subAggregateURI: "",

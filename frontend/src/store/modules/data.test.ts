@@ -248,3 +248,11 @@ describe('data store load lifecycle', () => {
     await expect(store.loadClients(17)).rejects.toThrow('Client 17 was not returned by the API')
   })
 })
+
+it('restores dashboard selections, including intentionally hidden cards', async () => {
+  const { dashboardTiles, defaultReloadItems } = await import('./data')
+  expect(dashboardTiles(null)).toEqual(defaultReloadItems)
+  expect(dashboardTiles('obsolete')).toEqual(defaultReloadItems)
+  expect(dashboardTiles('i-sys, i-sys,obsolete')).toEqual(['i-sys'])
+  expect(dashboardTiles('')).toEqual([])
+})
