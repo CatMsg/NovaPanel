@@ -597,3 +597,31 @@ func masqueManagedTestTLS(t *testing.T) model.Tls {
 	client, _ := json.Marshal(map[string]any{"server_name": "localhost", "certificate": []string{certPEM}})
 	return model.Tls{Name: "native-local-test", Server: server, Client: client}
 }
+
+func TestSavedMasqueGrantsReserveInactiveRoutes(t *testing.T) {
+	db, in := masqueManagedConfigFixture(t)
+	if err := prepareMasqueInbound(db, &in, nil, "localhost"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&in).Error; err != nil {
+		t.Fatal(err)
+	}
+	ids := []uint{in.Id}
+	for _, name := range []string{"active", "inactive"} {
+		c := model.Client{Enable: name == "active", Name: name, Inbounds: json.RawMessage(fmt.Sprintf("[%d]", in.Id)), Config: json.RawMessage(fmt.Sprintf(`{"masque":{"username":%q,"password":"test","allowed_routes":["192.0.2.0/24"]}}`, name))}
+		if err := db.Create(&c).Error; err != nil {
+			t.Fatal(err)
+		}
+		if name == "active" {
+			if err := validateSavedMasqueGrants(db, ids); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := validateSavedMasqueGrants(db, ids); err == nil || !strings.Contains(err.Error(), "overlapping") {
+		t.Fatal(err)
+	}
+	if users, err := loadMasqueUsers(db, &in); err != nil || len(users) != 1 || users[0].Username != "active" {
+		t.Fatal("inactive grant reached runtime", err)
+	}
+}

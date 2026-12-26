@@ -52,6 +52,7 @@ type masqueRouter struct {
 	adapter.Router
 	mu            sync.Mutex
 	users         map[string]struct{}
+	allowedRoutes map[string][]netip.Prefix
 	leases        map[netip.Addr][]*masqueLease
 	flows         map[masqueFlowKey]masqueFlowEntry
 	compatibility *masqueCompatibility
@@ -95,19 +96,51 @@ func registerMASQUEEndpoints(registry *endpoint.Registry) {
 	endpoint.Register[managedMASQUEServerOptions](registry, "masque-server", newMASQUEServerEndpoint)
 }
 
+// ValidateMASQUEUsers checks the same route ownership rules during config generation and startup.
+func ValidateMASQUEUsers(users []option.MASQUEServerUser, pools []netip.Prefix) error {
+	return (&masqueRouter{}).configureUsers(users, pools)
+}
+
+func (wrapped *masqueRouter) configureUsers(users []option.MASQUEServerUser, pools []netip.Prefix) error {
+	wrapped.users = make(map[string]struct{})
+	wrapped.allowedRoutes = make(map[string][]netip.Prefix)
+	for _, user := range users {
+		if user.Username == "" || user.Password == "" {
+			return errors.New("MASQUE username and password are required")
+		}
+		if _, exists := wrapped.users[user.Username]; exists {
+			return errors.New("duplicate MASQUE username")
+		}
+		wrapped.users[user.Username] = struct{}{}
+		for _, prefix := range user.AllowedRoutes {
+			if !prefix.IsValid() || prefix.Bits() == 0 || prefix != prefix.Masked() || prefix.Addr().Is4In6() {
+				return errors.New("MASQUE allowed_routes requires canonical, non-default prefixes")
+			}
+			for _, pool := range pools {
+				if prefix.Overlaps(pool) {
+					return errors.New("MASQUE allowed_routes overlaps the tunnel pool")
+				}
+			}
+			for _, existing := range wrapped.allowedRoutes {
+				for _, other := range existing {
+					if prefix.Overlaps(other) {
+						return errors.New("overlapping MASQUE user routes")
+					}
+				}
+			}
+			wrapped.allowedRoutes[user.Username] = append(wrapped.allowedRoutes[user.Username], prefix)
+		}
+	}
+	return nil
+}
+
 func newMASQUEServerEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options managedMASQUEServerOptions) (adapter.Endpoint, error) {
 	if options.System || len(options.Users) == 0 {
 		return nil, errors.New("managed MASQUE requires system:false and at least one authenticated user")
 	}
-	wrapped := &masqueRouter{Router: router, users: make(map[string]struct{}), leases: make(map[netip.Addr][]*masqueLease), flows: make(map[masqueFlowKey]masqueFlowEntry)}
-	for _, user := range options.Users {
-		if user.Username == "" || user.Password == "" {
-			return nil, errors.New("MASQUE username and password are required")
-		}
-		if _, exists := wrapped.users[user.Username]; exists {
-			return nil, errors.New("duplicate MASQUE username")
-		}
-		wrapped.users[user.Username] = struct{}{}
+	wrapped := &masqueRouter{Router: router, leases: make(map[netip.Addr][]*masqueLease), flows: make(map[masqueFlowKey]masqueFlowEntry)}
+	if err := wrapped.configureUsers(options.Users, options.Address); err != nil {
+		return nil, err
 	}
 	compatibility, err := newMASQUECompatibility(options)
 	if err != nil {
@@ -242,9 +275,11 @@ func (r *masqueRouter) OnSessionPacket(ctx context.Context, user string, _ M.Soc
 	r.flows[key] = masqueFlowEntry{lease: lease, lastSeen: now}
 }
 
-func (*masqueRouter) AllowPeerRoutes(_ context.Context, _ string, routes []transport.AddressRange) error {
-	if len(routes) != 0 {
-		return errors.New("client route advertisements are disabled for managed MASQUE")
+func (r *masqueRouter) AllowPeerRoutes(_ context.Context, user string, routes []transport.AddressRange) error {
+	for _, route := range routes {
+		if route.Start.Compare(route.End) > 0 || !slices.ContainsFunc(r.allowedRoutes[user], func(p netip.Prefix) bool { return p.Contains(route.Start) && p.Contains(route.End) }) {
+			return errors.New("MASQUE client route is outside the user's allowed_routes")
+		}
 	}
 	return nil
 }

@@ -155,6 +155,12 @@
                   <v-btn variant="tonal" @click="shuffle()">{{ $t('reset') + ' - ' + $t('all') }}<v-icon icon="mdi-refresh" /></v-btn>
                 </v-col>
               </v-row>
+              <v-row v-if="hasMasque">
+                <v-col cols="12">
+                  <v-combobox v-model="masqueRoutes" multiple chips closable-chips :label="$t('sb6.allowedRoutes')"
+                    :hint="$t('sb6.routesHint')" persistent-hint placeholder="192.0.2.0/24" />
+                </v-col>
+              </v-row>
               <v-row v-for="key in Object.keys(clientConfig).filter(key => key != 'masque')" :key="key">
                 <v-col cols="12" md="3" align="end" align-self="center">
                     {{ key }}
@@ -342,6 +348,16 @@ export default {
     },
   },
   computed: {
+    hasMasque(): boolean {
+      return Data().inbounds?.some(i => i.type === 'masque' && this.client.inbounds.includes(i.id)) ?? false
+    },
+    masqueRoutes: {
+      get(): string[] { return this.clientConfig.masque?.allowed_routes ?? [] },
+      set(routes: string[]) {
+        this.clientConfig.masque ??= {}
+        this.clientConfig.masque.allowed_routes = routes.map(v => v.trim()).filter(Boolean)
+      },
+    },
     clientInbounds: {
       get() { return this.client.inbounds.length>0 ? this.client.inbounds.sort() : [] },
       set(v:number[]) { this.client.inbounds = v.length == 0 ?  [] : v.sort() }

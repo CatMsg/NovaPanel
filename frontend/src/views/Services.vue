@@ -59,6 +59,7 @@
             <v-col>{{ item.type }}</v-col>
           </v-row>
         </v-card-subtitle>
+        <v-alert v-if="['ocm', 'ccm'].includes(item.type)" type="warning" variant="tonal">{{ $t('sb6.retired') }}</v-alert>
         <v-card-text>
           <v-row>
             <v-col>{{ $t('in.addr') }}</v-col>
@@ -81,7 +82,7 @@
         </v-card-text>
         <v-divider></v-divider>
         <v-card-actions class="resource-card__actions">
-          <v-btn class="np-card-action" variant="text" @click="showModal(item.id)">
+          <v-btn v-if="!['ocm', 'ccm'].includes(item.type)" class="np-card-action" variant="text" @click="showModal(item.id)">
             <v-icon icon="mdi-file-edit" /><span>{{ $t('actions.edit') }}</span>
             <v-tooltip activator="parent" location="top" :text="$t('actions.edit')"></v-tooltip>
           </v-btn>

@@ -50,6 +50,9 @@ func (s *ServicesService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 		return nil, err
 	}
 	for _, srv := range services {
+		if removedService(srv.Type) {
+			continue
+		}
 		srvJson, err := srv.MarshalJSON()
 		if err != nil {
 			return nil, err
@@ -70,6 +73,9 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) (f
 			return nil, err
 		}
 
+		if removedService(srv.Type) {
+			return nil, common.NewErrorf("sing-box no longer supports %s services", srv.Type)
+		}
 		if srv.TlsId > 0 {
 			err = tx.Model(model.Tls{}).Where("id = ?", srv.TlsId).Find(&srv.Tls).Error
 			if err != nil {
@@ -124,11 +130,15 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) (f
 		if err != nil {
 			return nil, err
 		}
+		var existing model.Service
+		if err := tx.Select("type").Where("tag = ?", tag).First(&existing).Error; err != nil {
+			return nil, err
+		}
 		err = tx.Where("tag = ?", tag).Delete(model.Service{}).Error
 		if err != nil {
 			return nil, err
 		}
-		if !corePtr.IsRunning() {
+		if removedService(existing.Type) || !corePtr.IsRunning() {
 			return nil, nil
 		}
 		return buildCoreReplaceAction([]coreReplaceSnapshot{{
@@ -151,6 +161,9 @@ func (s *ServicesService) BuildRestartServicesAction(tx *gorm.DB, ids []uint) (f
 
 	restartConfigs := make([]taggedConfig, 0, len(services))
 	for _, srv := range services {
+		if removedService(srv.Type) {
+			continue
+		}
 		srvConfig, err := srv.MarshalJSON()
 		if err != nil {
 			return nil, err

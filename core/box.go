@@ -218,7 +218,10 @@ func NewBox(options Options) (result *Box, err error) {
 	dnsOptions := sbCommon.PtrValueOrDefault(options.DNS)
 	endpointManager := &endpointManager{componentSet: newComponentSet[adapter.Endpoint]("endpoint", logFactory.NewLogger("endpoint")), registry: endpointRegistry}
 	inboundManager := &inboundManager{componentSet: newComponentSet[adapter.Inbound]("inbound", logFactory.NewLogger("inbound")), registry: inboundRegistry, endpoint: endpointManager}
-	outboundManager := &outboundManager{componentSet: newComponentSet[adapter.Outbound]("outbound", logFactory.NewLogger("outbound")), registry: outboundRegistry, endpoint: endpointManager, defaultTag: routeOptions.Final}
+	outboundManager := &outboundManager{componentSet: newComponentSet[adapter.Outbound]("outbound", logFactory.NewLogger("outbound")), registry: outboundRegistry, endpoint: endpointManager, defaultTag: routeOptions.Final.Tag}
+	if err := outboundManager.BindReference(routeOptions.Final, &outboundManager.defaultTag); err != nil {
+		return nil, err
+	}
 	endpointManager.outbound = outboundManager
 	dnsTransportManager := dns.NewTransportManager(dnsTransportRegistry, outboundManager, dnsOptions.Final)
 	serviceManager := &serviceManager{componentSet: newComponentSet[adapter.Service]("service", logFactory.NewLogger("service")), registry: serviceRegistry}
@@ -252,6 +255,21 @@ func NewBox(options Options) (result *Box, err error) {
 		return nil, common.NewError("initialize network manager", err)
 	}
 	service.MustRegister[adapter.NetworkManager](ctx, networkManager)
+	for _, detour := range []option.OutboundReference{
+		sbCommon.PtrValueOrDefault(routeOptions.GeoIP).DownloadDetour,
+		sbCommon.PtrValueOrDefault(routeOptions.Geosite).DownloadDetour,
+	} {
+		err = outboundManager.BindReference(detour, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, client := range options.HTTPClients {
+		err = outboundManager.BindReference(client.Detour, nil)
+		if err != nil {
+			return nil, common.NewError("http_client ", client.Tag, err)
+		}
+	}
 	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
 	httpClientService := adapter.LifecycleService(httpClientManager)
@@ -406,6 +424,9 @@ func NewBox(options Options) (result *Box, err error) {
 		if err != nil {
 			return nil, common.NewError("initialize certificate provider[", i, "]", err)
 		}
+	}
+	if err := outboundManager.resolveReferences(ctx); err != nil {
+		return nil, err
 	}
 	outboundManager.Initialize(func(ctx context.Context) (adapter.Outbound, error) {
 		return direct.NewOutbound(

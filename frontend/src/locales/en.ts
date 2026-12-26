@@ -1,4 +1,16 @@
 export default {
+  sb6: {
+    routeOnly: "Use resolved IPs for routing and forward the domain",
+    peer: "Peer tag (optional)",
+    peerHint: "Clear allowed IPs on all peers of this endpoint before using tags.",
+    rotation: "Connection rotation interval",
+    region: "DERP region ID",
+    derp: "Custom DERP servers (press Enter to add)",
+    disableDerp: "Disable control-plane DERP servers",
+    allowedRoutes: "Allowed MASQUE route advertisements (CIDR)",
+    routesHint: "Empty denies all. Allow only networks owned by this user. Avoid overlaps with tunnel pools or other users.",
+    retired: "Removed from sing-box. Configuration retained, service inactive.",
+  },
   success: "success",
   failed: "failed",
   enable: "Enable",

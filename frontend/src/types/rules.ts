@@ -1,9 +1,10 @@
+import type { OutboundRef } from './outboundReference'
 import type { DnsTagConditionMap } from './dnsConditions'
 
 interface generalRule {
   invert: boolean
   action: 'route' | 'route-options' | 'reject' | 'hijack-dns' | 'sniff' | 'resolve' | 'bypass'
-  outbound?: string
+  outbound?: OutboundRef
   override_address?: string
   override_port?: number
   udp_disable_domain_unmapping?: boolean
@@ -13,6 +14,7 @@ interface generalRule {
   no_drop?: boolean
   sniffer: string[]
   timeout: string
+  route_only?: boolean
   strategy: string
   server: string
 }
@@ -30,6 +32,7 @@ export const actionKeys = [
   'no_drop',
   'sniffer',
   'timeout',
+  'route_only',
   'strategy',
   'server'
 ]

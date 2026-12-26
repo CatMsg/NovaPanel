@@ -274,6 +274,9 @@ func (m *endpointManager) Get(tag string) (adapter.Endpoint, bool) { return m.ge
 func (m *endpointManager) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag, kind string, options any) error {
 	m.outbound.graph.Lock()
 	defer m.outbound.graph.Unlock()
+	if m.outbound.referenced(tag) {
+		return fmt.Errorf("endpoint %s has active parameterized references; restart required", tag)
+	}
 	if _, exists := m.outbound.get(tag); exists {
 		return fmt.Errorf("duplicate outbound/endpoint tag: %s", tag)
 	}
@@ -326,6 +329,10 @@ type outboundManager struct {
 	*componentSet[adapter.Outbound]
 	registry    adapter.OutboundRegistry
 	endpoint    adapter.EndpointManager
+	references  map[referenceKey]*referenceBinding
+	pending     []*referenceBinding
+	refsMu      sync.Mutex
+	resolved    bool
 	defaultTag  string
 	selectedTag string
 	graph       sync.Mutex
@@ -441,6 +448,9 @@ func (m *outboundManager) validateDependencies(value adapter.Outbound) error {
 	return visit(value)
 }
 func (m *outboundManager) validateRemoval(tag string) error {
+	if m.referenced(tag) {
+		return fmt.Errorf("outbound %s has active parameterized references; restart required", tag)
+	}
 	values := m.values()
 	for _, endpoint := range m.endpoint.Endpoints() {
 		values = append(values, endpoint)
@@ -455,6 +465,9 @@ func (m *outboundManager) validateRemoval(tag string) error {
 func (m *outboundManager) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag, kind string, options any) error {
 	m.graph.Lock()
 	defer m.graph.Unlock()
+	if m.referenced(tag) {
+		return fmt.Errorf("outbound %s has active parameterized references; restart required", tag)
+	}
 	if tag == "" {
 		return os.ErrInvalid
 	}

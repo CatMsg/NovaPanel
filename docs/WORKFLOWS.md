@@ -85,7 +85,7 @@ iMac/macOS 本地开发沿用 `sh runNovas.sh`、原有 `db/novas.db` 和 2095 �
 
 ### 原生 sing-box MASQUE
 
-- 基于仓库固定的官方 sing-box `v1.15.0-beta.1` MASQUE 实现，包含经过审查的身份和规则诊断补丁；上游已通过原子变量处理测速组选择状态。来源、补丁重放与验收细节见 [beta 集成说明](SING_BOX_BETA1_INTEGRATION.md)。
+- 基于仓库固定的官方 sing-box `v1.15.0-beta.6` MASQUE 实现，包含经过审查的身份和规则诊断补丁；上游已通过原子变量处理测速组选择状态。来源、补丁重放与验收细节见 [beta 集成说明](SING_BOX_BETA6_INTEGRATION.md)。
 - 客户端 endpoint 使用 HTTP/3、`system: false`、TLS 与用户名/密码。sing-box JSON 输出 `endpoints`。入站可额外开启 Mihomo 密钥认证（ECDSA 证书），Clash 订阅同步生成 `type: masque`、独立用户密钥、固定地址和原生路径；未开启时 Clash 省略此项。不创建自研系统 TUN/NAT，也不伪造通用单节点 URI。
 - 同一套 Mihomo 密钥仅支持一个同时在线隧道，多台独立客户端请使用不同用户。原生动态地址避开固定地址；正常保存不换密钥，分享页撤销会同时轮换两种认证。Mihomo 的默认路由通告只被丢弃，不获得路由权限；其他 peer route、forward 和 ICMP 功能仍禁用。证书公钥更换后需刷新订阅。
 - `scripts/test-mihomo-masque.sh` 使用官方固定摘要的 Mihomo 1.19.31 验证聚合后的 XHTTP 配置可解析，以及双客户端 MASQUE TCP/UDP、地址隔离、认证/撤销及实际导出配置；CI 和发布均必须执行，不能以跳过代替通过。
@@ -112,7 +112,7 @@ iMac/macOS 本地开发沿用 `sh runNovas.sh`、原有 `db/novas.db` 和 2095 �
 
 ## 2026-10-30 Sing-box alpha.13 本地验收
 
-- 当前工作树已从官方 `v1.15.0-beta.1` 模块归档导入 `third_party/sing-box`，保留两份经过审查、覆盖 6 个 vendor 源文件的独立补丁及固定回归测试。来源、校验和、ZIP 摘要、补丁重放和每个文件指纹由 `scripts/verify-sing-box.go` 锁定；细节见 `SING_BOX_BETA1_INTEGRATION.md`。
+- 当前工作树已从官方 `v1.15.0-beta.6` 模块归档导入 `third_party/sing-box`，保留两份经过审查、覆盖 6 个 vendor 源文件的独立补丁及固定回归测试。来源、校验和、ZIP 摘要、补丁重放和每个文件指纹由 `scripts/verify-sing-box.go` 锁定；细节见 `SING_BOX_BETA6_INTEGRATION.md`。
 - 配置兼容层已适配 alpha.13 移除的 `route.action: direct`：生成独立 direct outbound 并保留旧 UDP 分片默认行为。发布工作流的 Cronet Go commit 与官方源码锁定值一致。
 - 本地通过：Go 全包测试脚本、全项目 vet/staticcheck/build、Sing-box 特性和 race 验收、真实 Mihomo 1.19.31 TCP/UDP 互通验收；前端 npm audit、61 个单测、lint、typecheck、生产构建和 57 个 Playwright E2E 全通过。macOS 构建仅出现重复 `-lobjc` 警告。
 - `govulncheck` 未发现项目可达漏洞；另报告一个项目代码未调用的模块级漏洞，不能据此声称所有依赖均无公告。

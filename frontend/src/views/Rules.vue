@@ -103,8 +103,7 @@
     <v-col cols="12">
       <v-row>
         <v-col cols="12" sm="6" md="3" lg="2">
-          <v-select hide-details :label="$t('basic.routing.defaultOut')" clearable
-            @click:clear="delete route.final" :items="outboundTags" v-model="route.final"></v-select>
+          <OutboundRef v-model="route.final" :label="$t('basic.routing.defaultOut')" clearable :items="outboundTags" />
         </v-col>
         <v-col cols="12" sm="6" md="3" lg="2">
           <v-text-field v-model="route.default_interface" hide-details clearable
@@ -296,6 +295,8 @@
 </template>
 
 <script lang="ts" setup>
+import OutboundRef from '@/components/OutboundRef.vue'
+import { describeRef } from '@/types/outboundReference'
 import Data from '@/store/modules/data'
 import { computed, defineAsyncComponent, ref, onBeforeMount } from 'vue'
 import { Config } from '@/types/config'
@@ -603,7 +604,7 @@ function ruleMatchLabel(rule: any): string {
 }
 
 function ruleTargetLabel(rule: any): string {
-  if (rule?.action === 'route') return rule.outbound || route.value.final || '默认出口'
+  if (rule?.action === 'route') return describeRef(rule.outbound || route.value.final) || '默认出口'
   return ''
 }
 

@@ -138,7 +138,7 @@
             />
           </v-card-title>
           <v-card-text>
-            <Peer :data="p" :ext="data.ext" @refreshPeerKey="$emit('refreshPeerKey', index)" />
+            <Peer :data="p" :peers="data.peers" :ext="data.ext" @refreshPeerKey="$emit('refreshPeerKey', index)" />
           </v-card-text>
         </v-card>
       </v-card-text>

@@ -32,6 +32,9 @@ func ValidateSingBoxConfig(raw []byte) ([]byte, error) {
 	if config == nil {
 		return nil, errors.New("sing-box config must be a JSON object")
 	}
+	if err := migrateBeta6(config); err != nil {
+		return nil, err
+	}
 	if err := migrateLegacyTLSACME(config, ""); err != nil {
 		return nil, err
 	}
@@ -207,8 +210,8 @@ func migrateSingBox116Config(config map[string]interface{}) error {
 		defaultHTTPClient = ""
 	}
 	if value, exists := route["final"]; exists && value != nil {
-		if _, ok := value.(string); !ok {
-			return errors.New("route.final must be a string")
+		if _, ok := value.(string); !ok && outboundTag(value) == "" {
+			return errors.New("route.final must be a string or a tagged outbound reference")
 		}
 	}
 	if defaultHTTPClient != "" && !hasHTTPClientTag(config["http_clients"], defaultHTTPClient) {
@@ -364,7 +367,7 @@ func ensureDefaultRuleSetHTTPClient(config, route map[string]interface{}, defaul
 	const tag = "novapanel-default"
 	client := map[string]interface{}{"tag": tag}
 	if outboundTag := defaultOutboundTag(route); outboundTag != "" && defaultOutboundNeedsDetour(config, outboundTag) {
-		client["detour"] = outboundTag
+		client["detour"] = route["final"]
 	}
 	config["http_clients"] = []interface{}{client}
 	route["default_http_client"] = tag
@@ -372,7 +375,7 @@ func ensureDefaultRuleSetHTTPClient(config, route map[string]interface{}, defaul
 }
 
 func defaultOutboundTag(route map[string]interface{}) string {
-	return stringValue(route["final"])
+	return outboundTag(route["final"])
 }
 
 func defaultOutboundNeedsDetour(config map[string]interface{}, tag string) bool {

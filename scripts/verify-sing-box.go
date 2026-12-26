@@ -27,16 +27,16 @@ import (
 
 const (
 	singBoxModule   = "github.com/sagernet/sing-box"
-	singBoxVersion  = "v1.15.0-beta.1"
-	singBoxSum      = "h1:kBRYNCY4aPsi150mlONmqf0p2orfcmz3t/RGQRJcDmc="
-	singBoxModSum   = "h1:weTD5lhAF/DgdW+jkNkFUX0U1DMMBaZoELT95AAOK9E="
-	singBoxZipSHA   = "ce6e213410995e7f4b8db0363c1d515e81a91bbf5d7707ec908729a17cbad20a"
+	singBoxVersion  = "v1.15.0-beta.6"
+	singBoxSum      = "h1:q1jIKoRpbUxQ68qkr0TfDBOXitOQpsjkxLn4lvlalgM="
+	singBoxModSum   = "h1:TZqVZBpJ2GL7zz3eCOJwtvkrRMtqsEh1O4WXZEtEMco="
+	singBoxZipSHA   = "e2cb705650137ded6c59c77039c909415be7cbef52c85fd909254762db97fe15"
 	singBoxTest     = "route/network_started_test.go"
 	singBoxTestSHA  = "2f7b8eb0aa76ccc1348dca086e1ee8bd4eb68d360041a030fc8592b58898c0c2"
-	masquePatch     = "docs/patches/sing-box-v1.15.0-beta.1-masque-integration.patch"
-	masquePatchSHA  = "5d3f522abdb7d7fbdb94ff2109359147bb12db8d6f251ad02c2c4ff6ba7537e8"
-	ruleSetPatch    = "docs/patches/sing-box-v1.15.0-beta.1-rule-set-diagnostics.patch"
-	ruleSetPatchSHA = "6bcaa4e51a0681a46d86a67be3787d62e16ad606755beed238940be45d29c459"
+	masquePatch     = "docs/patches/sing-box-v1.15.0-beta.6-masque-integration.patch"
+	masquePatchSHA  = "bf452c3dbc6e54f741cb99374cde971b90aa777ef6a484687f16e3f6926f66d5"
+	ruleSetPatch    = "docs/patches/sing-box-v1.15.0-beta.6-rule-set-diagnostics.patch"
+	ruleSetPatchSHA = "60b920f2004c75a924f3bab19d28588904342c21ddcd39a527238a5c995e8aeb"
 )
 
 type sourcePatchPin struct {
@@ -45,15 +45,15 @@ type sourcePatchPin struct {
 
 // URLTest selection uses upstream atomic values; only the MASQUE hooks differ.
 var masquePatchPins = [2]sourcePatchPin{
-	{"protocol/masque/server.go", "e4cd6b95256bfeaae61b8be911e0e69ccdabf6f8f1273dcf6a552fecb25966e7", "1036a96e46b56975cad66cb9a4b434dac5fd27ba0793ccb9fade59c669f4237a"},
-	{"transport/masque/server.go", "eedbba857ea834f38ca5873b039c7ae7a8d7034c37ea70525fbcfb0da197ddbc", "9d293dc4e545292e6995a858f5185453b6f8cda2870f66987e49540b02cc2c04"},
+	{"protocol/masque/server.go", "c0c448c5dcc99cf07317e19e60e4e02f64f638b5ff26ee5300463cf5cc83d425", "2ced684e6e26fe89d2e79f878a9abc8ff64c70c687a70b07f73beff1214c1825"},
+	{"transport/masque/server.go", "5cdb155b0e043baf922dc08b3c6314614e429b62bc0ca74d8474a731313897f8", "47bb7640039c2c357c2eb93c5074ea07b1d2eda891a59ad5665305e7badf39c1"},
 }
 
 var ruleSetDiagnosticsPins = [4]sourcePatchPin{
 	{"adapter/router.go", "87e3cca829387b5d9848757b9d1f5982e92e44f394448e9d3da2a775499d1ce1", "ce48fe03af53f1c9abe9a7afca69012f923e1c36c0efb53b35281cc5decda675"},
 	{"route/rule/rule_set.go", "6d089241ee645c8161b374d7f54677cc071212cb35869f8a2304381f653dc25d", "872e91b7315d02d126607d57ea76b57394c3adda4c0d6795d45d3eb4fe6232f8"},
 	{"route/rule/rule_set_local.go", "c0fd717705262162ab9f9dcc3e343c54e6a2ce3a4b3c05647bf877e224085334", "062b287c815016a2161d045abc2679cd26a87c0a2ae6823006f00bf164e03fcd"},
-	{"route/rule/rule_set_remote.go", "c1d064c0c53ad32ea8ac5975cb5b2c08363b2071bda5c1c25074e637a59558dd", "b1db7312af6ff14e60d607b6369ebfe41e93d79f6603dfcbd7ae6c52e78ad7f6"},
+	{"route/rule/rule_set_remote.go", "3c68a272b15fa9dd0f218f1752c20ad5218b7d7e648be4b843170bb658ab99ee", "cdb2a943db2657717771aafe3d5d5e368f1809f4fa47f27660176c8f16dddad4"},
 }
 
 type moduleInfo struct {

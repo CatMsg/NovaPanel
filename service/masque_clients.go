@@ -5,18 +5,21 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
+	"github.com/CatMsg/NovaPanel/core"
 	"github.com/CatMsg/NovaPanel/database/model"
-	"github.com/sagernet/sing/common/auth"
+	"github.com/sagernet/sing-box/option"
 	"gorm.io/gorm"
 )
 
 type masqueClientCredential struct {
-	Username string                            `json:"username"`
-	Password string                            `json:"password"`
-	Mihomo   map[string]masqueMihomoCredential `json:"mihomo,omitempty"`
+	AllowedRoutes []netip.Prefix                    `json:"allowed_routes,omitempty"`
+	Username      string                            `json:"username"`
+	Password      string                            `json:"password"`
+	Mihomo        map[string]masqueMihomoCredential `json:"mihomo,omitempty"`
 }
 
 func decodeMasqueCredential(raw json.RawMessage) (masqueClientCredential, map[string]json.RawMessage, error) {
@@ -78,12 +81,12 @@ func normalizeMasqueClientConfigs(tx *gorm.DB, clients []*model.Client) error {
 	return normalizeMasqueMihomo(tx, clients)
 }
 
-func loadMasqueUsers(tx *gorm.DB, inbound *model.Inbound) ([]auth.User, error) {
+func loadMasqueUsers(tx *gorm.DB, inbound *model.Inbound) ([]option.MASQUEServerUser, error) {
 	var clients []model.Client
 	if err := tx.Where("enable = true AND ? IN (SELECT json_each.value FROM json_each(clients.inbounds))", inbound.Id).Order("id").Find(&clients).Error; err != nil {
 		return nil, err
 	}
-	users := make([]auth.User, 0, len(clients))
+	users := make([]option.MASQUEServerUser, 0, len(clients))
 	now := time.Now().Unix()
 	for _, client := range clients {
 		if (client.Volume > 0 && client.Up+client.Down >= client.Volume) || (client.Expiry > 0 && client.Expiry <= now) {
@@ -96,7 +99,45 @@ func loadMasqueUsers(tx *gorm.DB, inbound *model.Inbound) ([]auth.User, error) {
 		if credential.Username != client.Name || credential.Password == "" {
 			return nil, fmt.Errorf("MASQUE credentials missing or mismatched for client %s", client.Name)
 		}
-		users = append(users, auth.User{Username: client.Name, Password: credential.Password})
+		users = append(users, option.MASQUEServerUser{VPNServerUser: option.VPNServerUser{Username: client.Name, Password: credential.Password}, AllowedRoutes: credential.AllowedRoutes})
 	}
 	return users, nil
+}
+
+// Saved grants remain reserved when a client is temporarily inactive. Run this
+// only on writes so legacy inactive rows cannot block startup or revocation.
+func validateSavedMasqueGrants(tx *gorm.DB, ids []uint) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	var inbounds []model.Inbound
+	if err := tx.Where("id IN ? AND type = ?", ids, "masque").Find(&inbounds).Error; err != nil {
+		return err
+	}
+	for i := range inbounds {
+		inbound := &inbounds[i]
+		var clients []model.Client
+		if err := tx.Select("name", "config").Where("? IN (SELECT json_each.value FROM json_each(clients.inbounds)) AND json_array_length(config, '$.masque.allowed_routes') > 0", inbound.Id).Find(&clients).Error; err != nil {
+			return err
+		}
+		if len(clients) == 0 {
+			continue
+		}
+		cfg, err := parseMasqueInbound(inbound)
+		if err != nil {
+			return err
+		}
+		users := make([]option.MASQUEServerUser, 0, len(clients))
+		for _, client := range clients {
+			cred, _, err := decodeMasqueCredential(client.Config)
+			if err != nil {
+				return err
+			}
+			users = append(users, option.MASQUEServerUser{VPNServerUser: option.VPNServerUser{Username: client.Name, Password: cred.Password}, AllowedRoutes: cred.AllowedRoutes})
+		}
+		if err := core.ValidateMASQUEUsers(users, []netip.Prefix{cfg.Address}); err != nil {
+			return fmt.Errorf("MASQUE %s: %w", inbound.Tag, err)
+		}
+	}
+	return nil
 }

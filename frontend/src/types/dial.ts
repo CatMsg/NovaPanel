@@ -1,5 +1,6 @@
+import type { OutboundRef } from './outboundReference'
 export interface Dial {
-  detour?: string
+  detour?: OutboundRef
   bind_interface?: string
   inet4_bind_address?: string
   inet6_bind_address?: string

@@ -1,3 +1,4 @@
+import type { OutboundRef } from './outboundReference'
 import { oTls } from "./tls"
 import { oMultiplex } from "./multiplex"
 import { Transport } from "./transport"
@@ -112,6 +113,9 @@ export interface Naive extends OutboundBasics, Dial {
   server_port: number
   username?: string
   password?: string
+  connection_rotation_interval?: string
+  stream_receive_window?: string | number
+  connection_receive_window?: string | number
   insecure_concurrency?: number
   extra_headers?: { [key: string]: string }
   udp_over_tcp?: false | { enabled?: boolean; version?: number }
@@ -232,13 +236,13 @@ export interface SSH extends OutboundBasics, Dial  {
 }
 
 export interface Selector extends OutboundBasics {
-  outbounds: string[]
-  default?: string
+  outbounds: OutboundRef[]
+  default?: OutboundRef
   interrupt_exist_connections?: boolean
 }
 
 export interface URLTest extends OutboundBasics {
-  outbounds: string[]
+  outbounds: OutboundRef[]
   url?: string
   interval?: string
   tolerance?: number

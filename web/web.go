@@ -266,11 +266,13 @@ func (s *Server) Stop() error {
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
 		err = s.httpServer.Shutdown(shutdownCtx)
 		cancelShutdown()
+		// Shutdown only closes listeners already registered by Serve.
+		// An immediate restart may run before the Serve goroutine starts.
+		if s.listener != nil {
+			_ = s.listener.Close()
+		}
 		if err != nil {
 			s.cancel()
-			if s.listener != nil {
-				_ = s.listener.Close()
-			}
 			return err
 		}
 	} else if s.listener != nil {

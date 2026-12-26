@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
 	transport "github.com/sagernet/sing-box/transport/masque"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -155,4 +156,37 @@ func TestManagedMASQUEHTTP3Loopback(t *testing.T) {
 	waitHTTPProxyCondition(t, 5*time.Second, func() bool {
 		return len(server.GetInstance().ConnTracker().Sessions()) == 0
 	})
+}
+
+func TestManagedMasqueAllowedRoutes(t *testing.T) {
+	r := &masqueRouter{allowedRoutes: map[string][]netip.Prefix{"alice": {netip.MustParsePrefix("192.0.2.0/24")}}}
+	routes := []transport.AddressRange{{Start: netip.MustParseAddr("192.0.2.0"), End: netip.MustParseAddr("192.0.2.127")}}
+	if err := r.AllowPeerRoutes(context.Background(), "alice", routes); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.AllowPeerRoutes(context.Background(), "bob", routes); err == nil {
+		t.Fatal("cross-user route grant")
+	}
+	routes[0].End = netip.MustParseAddr("192.0.3.1")
+	if err := r.AllowPeerRoutes(context.Background(), "alice", routes); err == nil {
+		t.Fatal("out-of-range grant")
+	}
+}
+
+func TestValidateMASQUEUsersRouteOwnership(t *testing.T) {
+	users := make([]option.MASQUEServerUser, 2)
+	users[0].Username, users[1].Username = "alice", "bob"
+	users[0].Password, users[1].Password = "a", "b"
+	users[0].AllowedRoutes = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	pools := []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}
+	for _, prefix := range []string{"0.0.0.0/0", "10.0.0.128/25", "192.0.2.0/25", "198.51.100.1/24", "::ffff:192.0.2.0/120"} {
+		users[1].AllowedRoutes = []netip.Prefix{netip.MustParsePrefix(prefix)}
+		if ValidateMASQUEUsers(users, pools) == nil {
+			t.Errorf("accepted invalid route %s", prefix)
+		}
+	}
+	users[1].AllowedRoutes = []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}
+	if err := ValidateMASQUEUsers(users, pools); err != nil {
+		t.Fatal(err)
+	}
 }

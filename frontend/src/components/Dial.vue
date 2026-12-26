@@ -2,12 +2,7 @@
   <v-card :subtitle="$t('objects.dial')" style="background-color: inherit;">
     <v-row>
       <v-col cols="12" sm="6" md="4" v-if="optionDetour">
-        <v-select
-          hide-details
-          :label="$t('dial.detourText')"
-          :items="outTags"
-          v-model="dial.detour">
-        </v-select>
+        <OutboundRef v-model="dial.detour" :label="$t('dial.detourText')" :items="outTags" />
       </v-col>
       <v-col cols="12" sm="6" md="4" v-if="optionBind">
         <v-text-field
@@ -141,9 +136,11 @@
 </template>
 
 <script lang="ts">
+import OutboundRef from '@/components/OutboundRef.vue'
 import Data from '@/store/modules/data'
 
 export default {
+  components: { OutboundRef },
   props: ['dial', 'mode', 'excludeTag'],
   data() {
     return {

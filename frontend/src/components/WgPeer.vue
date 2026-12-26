@@ -53,8 +53,10 @@
   </v-row>
   <v-row>
     <v-col cols="12" sm="6">
+      <v-text-field :model-value="data.tag" :disabled="!data.tag && peers.some((p: any) => p.allowed_ips?.length)"
+        @update:model-value="data.tag = $event?.trim() || undefined" :label="$t('sb6.peer')" :hint="$t('sb6.peerHint')" persistent-hint />
       <v-text-field
-        v-model="allowed_ips"
+        v-model="allowed_ips" :disabled="!data.allowed_ips?.length && peers.some((p: any) => p.tag)"
         :label="$t('types.wg.clientTunnelIp')"
         :hint="$t('types.wg.allowedIpHint')"
         placeholder="10.10.0.2/32"
@@ -68,7 +70,7 @@
 
 <script lang="ts">
 export default {
-  props: ['data', 'ext'],
+  props: ['data', 'ext', 'peers'],
   emits: ['refreshPeerKey'],
   data() {
     return {}
@@ -81,7 +83,10 @@ export default {
   computed: {
     allowed_ips: {
       get() { return this.$props.data.allowed_ips?.join(',') },
-      set(v:string) { this.$props.data.allowed_ips = v.length > 0 ? v.split(',') : undefined }
+      set(v: string | null) {
+        const ips = v?.split(',').map(ip => ip.trim()).filter(Boolean)
+        this.$props.data.allowed_ips = ips?.length ? ips : undefined
+      }
     },
     reserved: {
       get() { return this.$props.data.reserved?.join(',') },

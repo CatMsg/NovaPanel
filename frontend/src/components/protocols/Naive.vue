@@ -31,6 +31,15 @@
     <!-- Outbound -->
     <template v-if="['out', 'out_json'].includes(direction)">
       <v-row v-if="direction === 'out'">
+        <v-col cols="12" sm="4">
+          <v-text-field :model-value="data.connection_rotation_interval" :label="$t('sb6.rotation')" placeholder="30m"
+            @update:model-value="data.connection_rotation_interval = $event || undefined" />
+        </v-col>
+        <v-col v-for="key in ['stream_receive_window', 'connection_receive_window']" :key="key" cols="12" sm="4">
+          <v-text-field :model-value="data[key]" :label="key" placeholder="4 MiB" @update:model-value="data[key] = $event || undefined" />
+        </v-col>
+      </v-row>
+      <v-row v-if="direction === 'out'">
         <v-col cols="12" sm="6" md="4">
           <v-text-field
             :label="$t('types.un')"

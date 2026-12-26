@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -30,8 +31,8 @@ import (
 )
 
 // These tests exercise the native endpoint's default behavior without a session
-// observer, a panel database or a host TUN. They document the identity gap that
-// the managed observer must close, not an unmodified upstream source tree.
+// observer, a panel database or a host TUN. Beta.6 attributes native users
+// and rejects route advertisements outside their explicit grants.
 func TestMASQUENativeCONNECTIP(t *testing.T) {
 	observed := make(chan adapter.InboundContext, 8)
 	port := masqueNativeFreePort(t)
@@ -50,7 +51,7 @@ func TestMASQUENativeCONNECTIP(t *testing.T) {
 	for _, network := range []string{"tcp", "udp"} {
 		select {
 		case metadata := <-observed:
-			if metadata.Inbound != "native-server" || metadata.User != "" || !netip.MustParsePrefix("172.29.0.0/29").Contains(metadata.Source.Addr) {
+			if metadata.Inbound != "native-server" || metadata.User != "alice" || !netip.MustParsePrefix("172.29.0.0/29").Contains(metadata.Source.Addr) {
 				t.Fatalf("%s unexpected upstream metadata: %+v", network, metadata)
 			}
 		case <-time.After(5 * time.Second):
@@ -67,7 +68,7 @@ func TestMASQUENativeCONNECTIP(t *testing.T) {
 	}
 }
 
-func TestMASQUENativePeerRouteCanSpoofAssignedSource(t *testing.T) {
+func TestMASQUENativePeerRouteRejectsUnassignedSource(t *testing.T) {
 	observed := make(chan adapter.InboundContext, 8)
 	port := masqueNativeFreePort(t)
 	masqueNativeBox(t, []map[string]any{{
@@ -102,22 +103,20 @@ func TestMASQUENativePeerRouteCanSpoofAssignedSource(t *testing.T) {
 	if err := bob.(*native.ClientEndpoint).WritePackets([][]byte{packet}); err != nil {
 		t.Fatal(err)
 	}
-	listener.SetReadDeadline(time.Now().Add(5 * time.Second))
-	buffer := make([]byte, 128)
-	n, _, err := listener.ReadFrom(buffer)
-	if err != nil {
-		t.Fatalf("spoofed source did not reach local native destination: %v", err)
+	if err := listener.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
 	}
-	if !bytes.Equal(buffer[:n], payload) {
-		t.Fatalf("unexpected payload: %q", buffer[:n])
+	if _, _, err := listener.ReadFrom(make([]byte, 128)); !os.IsTimeout(err) {
+		t.Fatalf("expected unauthorized packet to be dropped, got %v", err)
 	}
 	select {
 	case metadata := <-observed:
-		if metadata.Source.Addr != victim || metadata.User != "" {
-			t.Fatalf("unexpected spoofed native metadata: %+v", metadata)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("missing spoofed native router metadata")
+		t.Fatalf("unauthorized packet reached router: %+v", metadata)
+	default:
+	}
+	masqueNativeRoundTrip(t, bob, "udp")
+	if metadata := <-observed; metadata.User != "bob" || metadata.Source.Addr != bobSource {
+		t.Fatal("authorized traffic lost its identity")
 	}
 }
 

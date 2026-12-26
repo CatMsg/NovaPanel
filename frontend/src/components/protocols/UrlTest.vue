@@ -2,14 +2,7 @@
   <v-card subtitle="URL Test">
     <v-row>
       <v-col cols="12" sm="6">
-        <v-combobox
-          v-model="data.outbounds"
-          :items="tags"
-          :label="$t('pages.outbounds')"
-          multiple
-          chips
-          hide-details
-        ></v-combobox>
+        <OutboundMembers :data="data" :tags="tags" />
       </v-col>
     </v-row>
     <v-row>
@@ -80,7 +73,9 @@
 
 <script lang="ts">
 
+import OutboundMembers from '@/components/OutboundMembers.vue'
 export default {
+  components: { OutboundMembers },
   props: ['data', 'tags'],
   data() {
     return {

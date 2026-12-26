@@ -379,6 +379,11 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		return nil, common.NewErrorf("unknown action: %s", act)
 	}
 
+	if act != "del" && act != "delbulk" {
+		if err := validateSavedMasqueGrants(tx, inboundIds); err != nil {
+			return nil, err
+		}
+	}
 	return inboundIds, nil
 }
 

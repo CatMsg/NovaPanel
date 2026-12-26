@@ -196,7 +196,7 @@ export default {
       this.endpoint.ext.keys.push(newKeys)
       this.endpoint.peers.push({
         public_key: newKeys.public_key,
-        allowed_ips: [this.findFreeIP()]
+        ...(this.endpoint.peers.some((peer: any) => peer.tag) ? {} : { allowed_ips: [this.findFreeIP()] })
       })
       this.loading = false
     },

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/CatMsg/NovaPanel/core"
 	"github.com/CatMsg/NovaPanel/database/model"
 	"github.com/CatMsg/NovaPanel/util"
 	"gorm.io/gorm"
@@ -165,6 +166,9 @@ func buildMasqueEndpointConfig(tx *gorm.DB, inbound *model.Inbound) (json.RawMes
 	}
 	config, err := parseMasqueInbound(inbound)
 	if err != nil {
+		return nil, err
+	}
+	if err := core.ValidateMASQUEUsers(users, []netip.Prefix{config.Address}); err != nil {
 		return nil, err
 	}
 	raw, err := inbound.MarshalJSON()

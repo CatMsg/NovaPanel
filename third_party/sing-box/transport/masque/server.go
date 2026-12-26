@@ -56,14 +56,16 @@ type ServerSessionRoutePolicy interface {
 }
 
 type ServerOptions struct {
-	Context         context.Context
-	Logger          logger.ContextLogger
-	Path            string
-	Address         []netip.Prefix
-	AdvertiseRoutes []netip.Prefix
-	Resolve         func(ctx context.Context, domain string) ([]netip.Addr, error)
-	Handler         ServerHandler
-	SessionObserver ServerSessionObserver
+	Context           context.Context
+	Logger            logger.ContextLogger
+	Path              string
+	Address           []netip.Prefix
+	UserAddressPools  map[string][]netip.Prefix
+	UserAllowedRoutes map[string][]netip.Prefix
+	AdvertiseRoutes   []netip.Prefix
+	Resolve           func(ctx context.Context, domain string) ([]netip.Addr, error)
+	Handler           ServerHandler
+	SessionObserver   ServerSessionObserver
 }
 
 type Server struct {
@@ -73,6 +75,7 @@ type Server struct {
 	pools             []*addressPool
 	inet4Address      netip.Addr
 	inet6Address      netip.Addr
+	allowedRoutes     map[string][]AddressRange
 	advertiseRoutes   *netipx.IPSet
 	resolve           func(ctx context.Context, domain string) ([]netip.Addr, error)
 	handler           ServerHandler
@@ -128,6 +131,17 @@ func NewServer(options ServerOptions) (*Server, error) {
 		addresses:         make(map[netip.Addr][]*serverSession),
 		sharedAddressRefs: make(map[netip.Addr]int),
 		flows:             make(map[packetFlowKey]packetFlowEntry),
+		allowedRoutes:     make(map[string][]AddressRange),
+	}
+	var reservedBuilder netipx.IPSetBuilder
+	for _, prefixes := range options.UserAddressPools {
+		for _, prefix := range prefixes {
+			reservedBuilder.AddPrefix(prefix)
+		}
+	}
+	reserved, err := reservedBuilder.IPSet()
+	if err != nil {
+		return nil, E.Cause(err, "build user address pools")
 	}
 	var builder netipx.IPSetBuilder
 	for _, address := range options.Address {
@@ -143,14 +157,27 @@ func NewServer(options ServerOptions) (*Server, error) {
 			}
 			server.inet6Address = address.Addr()
 		}
-		pool := newAddressPool(address)
-		probe, allocated := pool.allocate()
-		if !allocated {
-			return nil, E.New("address ", address, " leaves no addresses to assign")
+		pool, poolErr := newAddressPool(address, options.UserAddressPools, reserved)
+		if poolErr != nil {
+			return nil, poolErr
 		}
-		pool.release(probe)
-		pool.next = pool.prefix.Addr()
 		server.pools = append(server.pools, pool)
+	}
+	for username, prefixes := range options.UserAllowedRoutes {
+		var allowedBuilder netipx.IPSetBuilder
+		for _, prefix := range prefixes {
+			allowedBuilder.AddPrefix(prefix)
+		}
+		for _, address := range options.Address {
+			allowedBuilder.RemovePrefix(address.Masked())
+		}
+		allowedSet, allowedErr := allowedBuilder.IPSet()
+		if allowedErr != nil {
+			return nil, E.Cause(allowedErr, "build allowed routes for user ", username)
+		}
+		server.allowedRoutes[username] = common.Map(allowedSet.Ranges(), func(it netipx.IPRange) AddressRange {
+			return AddressRange{Start: it.From(), End: it.To()}
+		})
 	}
 	if len(options.AdvertiseRoutes) == 0 {
 		builder.AddPrefix(netip.PrefixFrom(netip.IPv4Unspecified(), 0))
@@ -216,7 +243,11 @@ func (s *Server) NewTunnelRequest(ctx context.Context, request transportHTTP.Tun
 			s.access.Lock()
 			pool.access.Lock()
 			_, inUse := pool.allocated[address]
-			if pool.prefix.Contains(address) && pool.usable(address) && (!inUse || shared) {
+			cursor := pool.users[current.user]
+			if cursor == nil {
+				cursor = &pool.shared
+			}
+			if slices.ContainsFunc(cursor.ranges, func(r netipx.IPRange) bool { return r.Contains(address) }) && (!inUse || shared) {
 				if !inUse {
 					pool.allocated[address] = struct{}{}
 				}
@@ -229,7 +260,7 @@ func (s *Server) NewTunnelRequest(ctx context.Context, request transportHTTP.Tun
 		} else {
 			var firstSkipped netip.Addr
 			for attempts := 0; attempts < 65536; attempts++ {
-				address, allocated = pool.allocate()
+				address, allocated = pool.allocate(current.user)
 				if !allocated || addressPolicy == nil || !addressPolicy.ReservedSessionAddress(address) {
 					break
 				}
@@ -391,9 +422,6 @@ func (s *Server) lookup(destination netip.Addr, protocol uint8) *serverSession {
 	if len(current) > 1 {
 		return nil
 	}
-	if destination == s.inet4Address || destination == s.inet6Address {
-		return nil
-	}
 	for _, advertisement := range slices.Backward(s.advertisements) {
 		if RoutesContain(advertisement.peerRoutes, destination, protocol) {
 			return advertisement
@@ -429,6 +457,24 @@ func (s *Server) Contains(address netip.Addr) bool {
 	return loaded || slices.ContainsFunc(s.advertisements, func(it *serverSession) bool {
 		return rangesContain(it.peerRoutes, address)
 	})
+}
+
+func (s *Server) AuthenticatedUsername(sourceAddress netip.Addr) string {
+	s.access.RLock()
+	defer s.access.RUnlock()
+	current, loaded := s.addresses[sourceAddress]
+	if loaded {
+		if len(current) == 1 {
+			return current[0].user
+		}
+		return ""
+	}
+	for _, advertisement := range slices.Backward(s.advertisements) {
+		if rangesContain(advertisement.peerRoutes, sourceAddress) {
+			return advertisement.user
+		}
+	}
+	return ""
 }
 
 func (s *Server) WritePacketBuffers(packetBuffers []*buf.Buffer, forwarded bool) error {
@@ -642,16 +688,20 @@ func (s *serverSession) handleRouteAdvertisement(routes []AddressRange) error {
 			return err
 		}
 	}
+	acceptedRoutes := intersectRoutes(routes, s.server.allowedRoutes[s.user])
 	s.server.access.Lock()
-	s.peerRoutes = routes
+	s.peerRoutes = acceptedRoutes
 	s.server.advertisements = slices.DeleteFunc(s.server.advertisements, func(it *serverSession) bool {
 		return it == s
 	})
-	if len(routes) > 0 {
+	if len(acceptedRoutes) > 0 {
 		s.server.advertisements = append(s.server.advertisements, s)
 	}
 	s.server.access.Unlock()
-	s.server.logger.InfoContext(s.ctx, "peer advertised ", len(routes), " routes")
+	if !slices.Equal(acceptedRoutes, routes) {
+		s.server.logger.WarnContext(s.ctx, "ignored advertised routes outside of the allowed routes of the user")
+	}
+	s.server.logger.InfoContext(s.ctx, "accepted ", len(acceptedRoutes), " advertised routes")
 	return nil
 }
 

@@ -80,7 +80,11 @@ func newMASQUECompatibility(options managedMASQUEServerOptions) (*masqueCompatib
 	if options.TLS == nil || options.TLS.ClientAuthentication != 0 {
 		return nil, errors.New("compatibility with Mihomo requires TLS without a conflicting client-auth policy")
 	}
-	result := &masqueCompatibility{keys: make(map[string]MihomoMASQUEUser), addresses: make(map[netip.Addr]struct{}), authenticator: auth.NewAuthenticator(options.Users)}
+	credentials := make([]auth.User, 0, len(options.Users))
+	for _, u := range options.Users {
+		credentials = append(credentials, auth.User{Username: u.Username, Password: u.Password})
+	}
+	result := &masqueCompatibility{keys: make(map[string]MihomoMASQUEUser), addresses: make(map[netip.Addr]struct{}), authenticator: auth.NewAuthenticator(credentials)}
 	users := make(map[string]bool)
 	for _, user := range options.Users {
 		users[user.Username] = true

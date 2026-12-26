@@ -66,12 +66,7 @@
         <v-card :subtitle="$t('ui.rules.actionRoute')" v-if="ruleData.action == 'route'">
           <v-row>
             <v-col cols="12" sm="6" md="4">
-              <v-select
-                v-model="ruleData.outbound"
-                :items="outTags"
-                :label="$t('objects.outbound')"
-                hide-details
-              ></v-select>
+              <OutboundRef v-model="ruleData.outbound" :items="outTags" :label="$t('objects.outbound')" />
             </v-col>
           </v-row>
         </v-card>
@@ -138,6 +133,7 @@
         <v-card :subtitle="$t('ui.rules.actionResolve')" v-if="ruleData.action == 'resolve'">
           <v-row>
             <v-col cols="12" sm="6" md="4">
+              <v-switch v-model="ruleData.route_only" color="primary" :label="$t('sb6.routeOnly')" hide-details />
               <v-select
                 v-model="ruleData.strategy"
                 :items="strategies"
@@ -177,6 +173,7 @@
 
 <script lang="ts">
 import { logicalRule, rule, actionKeys } from '@/types/rules'
+import OutboundRef from '@/components/OutboundRef.vue'
 import RuleOptions from '@/components/Rule.vue'
 export default {
   props: ['visible', 'data', 'index', 'clients', 'inTags', 'outTags', 'rsTags', 'dnsServers'],
@@ -196,6 +193,8 @@ export default {
       sniffers: [
         { title: 'HTTP', value: 'http' },
         { title: 'TLS', value: 'tls' },
+        { title: 'WireGuard', value: 'wireguard' },
+        { title: 'Tailscale', value: 'tailscale' },
         { title: 'QUIC', value: 'quic' },
         { title: 'STUN', value: 'stun' },
         { title: 'DNS', value: 'dns' },
@@ -284,6 +283,7 @@ export default {
           newRule.timeout = this.ruleData.timeout?.length > 0 ? this.ruleData.timeout : undefined
           break
         case 'resolve':
+          if (this.ruleData.route_only) newRule.route_only = true
           newRule.strategy = this.ruleData.strategy?.length > 0 ? this.ruleData.strategy : undefined
           newRule.server = this.ruleData.server?.length > 0 ? this.ruleData.server : undefined
           break
@@ -330,7 +330,7 @@ export default {
       }
     },
   },
-  components: { RuleOptions }
+  components: { RuleOptions, OutboundRef }
 }
 
 </script>

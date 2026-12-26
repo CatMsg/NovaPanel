@@ -17,6 +17,7 @@ interface EndpointBasics {
 export interface WgPeer {
   address: string
   port: number
+  tag?: string
   public_key: string
   pre_shared_key?: string
   allowed_ips?: string[]
@@ -46,6 +47,11 @@ export interface Tailscale extends EndpointBasics, Dial {
   ephemeral?: boolean
   hostname?: string
   accept_routes?: boolean
+  derp_region?: number
+  derp_servers?: (string | { server: string; server_port?: number; tls?: object })[]
+  disable_control_derp_servers?: boolean
+  derp_dialer?: Dial
+  wireguard_dialer?: Dial
   exit_node?: string
   exit_node_allow_lan_access?: boolean
   advertise_routes?: string[]

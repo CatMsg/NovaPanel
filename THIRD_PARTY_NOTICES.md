@@ -2,13 +2,13 @@
 
 ## Sing-Box
 
-NovaPanel includes `github.com/sagernet/sing-box v1.15.0-beta.1`, official
-commit `f2f39e661e5cdc0afa08e5b5a35a2b8a0b736798`, with narrowly scoped,
+NovaPanel includes `github.com/sagernet/sing-box v1.15.0-beta.6`, official
+commit `ad93cbc1c4088f025dcc57842f66e76cb8c29085`, with narrowly scoped,
 hash-pinned local integration patches. They add optional MASQUE identity,
 address and peer-route policy hooks and rule-set diagnostic metadata.
 The official archive, exact patches, regression test, checksums,
 provenance, license, and verification instructions are included in
-`third_party/sing-box` and `docs/SING_BOX_BETA1_INTEGRATION.md`.
+`third_party/sing-box` and `docs/SING_BOX_BETA6_INTEGRATION.md`.
 
 Copyright (C) 2022 by nekohasekai. Sing-Box is licensed under GPL-3.0-or-later,
 without warranty. Its license additionally prohibits using the application's

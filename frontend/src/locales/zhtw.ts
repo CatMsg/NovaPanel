@@ -1,4 +1,16 @@
 export default {
+  sb6: {
+    routeOnly: "僅用解析結果比對路由，轉送時保留網域",
+    peer: "對端標籤（選填）",
+    peerHint: "使用標籤前，請先清空此端點所有對端的允許 IP。",
+    rotation: "連線輪替間隔",
+    region: "DERP 區域編號",
+    derp: "自訂 DERP 伺服器（按 Enter 新增）",
+    disableDerp: "停用控制端提供的 DERP 伺服器",
+    allowedRoutes: "允許此使用者宣告的網段（CIDR）",
+    routesHint: "留空拒絕所有宣告。不得與通道位址池或其他使用者重疊。",
+    retired: "核心已移除此服務，保留原設定且不啟動。",
+  },
   success: "成功",
   failed: "失敗",
   enable: "啟用",

@@ -351,8 +351,8 @@ func TestOfficialArchiveIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 1585 {
-		t.Fatalf("official archive file count = %d, want 1585", len(files))
+	if len(files) != 1348 {
+		t.Fatalf("official archive file count = %d, want 1348", len(files))
 	}
 	for _, pin := range masquePatchPins {
 		if sha256Hex(files[pin.path]) != pin.baselineSHA {

@@ -6,7 +6,6 @@ import (
 	"reflect"
 
 	"github.com/sagernet/sing-box/schema"
-	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badjson"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -34,13 +33,12 @@ type _MASQUEClientEndpointOptions struct {
 	Version                 int                              `json:"version,omitempty" enum:"0,1,2,3"`
 	DisableVersionFallback  bool                             `json:"disable_version_fallback,omitempty"`
 	HTTP2ConnectMode        string                           `json:"http2_connect_mode,omitempty" enum:"extended,plain"`
-	CapsuleIncludeContextID *bool                            `json:"capsule_include_context_id,omitempty"`
+	DisableCapsuleContextID bool                             `json:"disable_capsule_context_id,omitempty"`
 	Address                 badoption.Listable[netip.Prefix] `json:"address,omitempty"`
-	AdvertiseRoutes         []netip.Prefix                   `json:"advertise_routes,omitempty"`
+	AdvertiseRoutes         badoption.Listable[netip.Prefix] `json:"advertise_routes,omitempty"`
 	UDPTimeout              badoption.Duration               `json:"udp_timeout,omitempty"`
 	OnDemand                bool                             `json:"on_demand,omitempty"`
-	HTTP2Options            HTTP2Options                     `json:"-"`
-	HTTP3Options            QUICOptions                      `json:"-"`
+	HTTPClientTransportOptions
 }
 
 type MASQUEClientEndpointOptions _MASQUEClientEndpointOptions
@@ -53,7 +51,7 @@ func (o MASQUEClientEndpointOptions) ResolvedVersion() int {
 }
 
 func (o MASQUEClientEndpointOptions) MarshalJSON() ([]byte, error) {
-	return badjson.MarshallObjects(_MASQUEClientEndpointOptions(o), httpVersionVariant(o.ResolvedVersion(), o.HTTP2Options, o.HTTP3Options))
+	return badjson.MarshallObjects(_MASQUEClientEndpointOptions(o), o.versionOptions(o.ResolvedVersion()))
 }
 
 func (o *MASQUEClientEndpointOptions) UnmarshalJSONContext(ctx context.Context, content []byte) error {
@@ -61,7 +59,7 @@ func (o *MASQUEClientEndpointOptions) UnmarshalJSONContext(ctx context.Context, 
 	if err != nil {
 		return err
 	}
-	return unmarshalHTTPVersionOptions(ctx, content, (*_MASQUEClientEndpointOptions)(o), o.ResolvedVersion(), &o.HTTP2Options, &o.HTTP3Options)
+	return o.unmarshalVersionOptions(ctx, content, (*_MASQUEClientEndpointOptions)(o), o.ResolvedVersion())
 }
 
 func (o MASQUEClientEndpointOptions) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
@@ -77,15 +75,20 @@ func (o MASQUEClientEndpointOptions) DescribeSchema(builder schema.Builder) (*sc
 	return node, nil
 }
 
+type MASQUEServerUser struct {
+	VPNServerUser
+	AllowedRoutes badoption.Listable[netip.Prefix] `json:"allowed_routes,omitempty"`
+}
+
 type _MASQUEServerEndpointOptions struct {
 	ListenOptions
 	MASQUEEndpointOptions
-	Users   []auth.User             `json:"users,omitempty"`
+	Users   []MASQUEServerUser      `json:"users,omitempty"`
 	Version badoption.Listable[int] `json:"version,omitempty" enum:"1,2,3"`
 	InboundTLSOptionsContainer
 	Path            string                           `json:"path,omitempty"`
 	Address         badoption.Listable[netip.Prefix] `json:"address"`
-	AdvertiseRoutes []netip.Prefix                   `json:"advertise_routes,omitempty"`
+	AdvertiseRoutes badoption.Listable[netip.Prefix] `json:"advertise_routes,omitempty"`
 	HTTP2Options    HTTP2Options                     `json:"-"`
 	HTTP3Options    QUICOptions                      `json:"-"`
 }

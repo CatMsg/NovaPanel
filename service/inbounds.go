@@ -329,6 +329,11 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			return nil, err
 		}
 
+		if inbound.Type == "masque" {
+			if err := validateSavedMasqueGrants(tx, []uint{inbound.Id}); err != nil {
+				return nil, err
+			}
+		}
 		var inboundConfig []byte
 		if corePtr.IsRunning() && inbound.Type != "masque" {
 			if inbound.Type == "mieru" {

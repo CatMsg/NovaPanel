@@ -117,7 +117,10 @@ func ValidateConfig(sbConfig []byte) error {
 		ctx = newConfigContext()
 	}
 	var opt option.Options
-	return opt.UnmarshalJSONContext(ctx, sbConfig)
+	if err := opt.UnmarshalJSONContext(ctx, sbConfig); err != nil {
+		return err
+	}
+	return validateParameterizedTargets(&opt)
 }
 
 func (c *Core) Stop() error {

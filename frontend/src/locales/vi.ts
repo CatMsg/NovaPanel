@@ -1,4 +1,16 @@
 export default {
+  sb6: {
+    routeOnly: "Định tuyến theo IP và chuyển tiếp tên miền",
+    peer: "Nhãn ngang hàng",
+    peerHint: "Xóa IP cho phép của tất cả các máy ngang hàng trước khi dùng nhãn.",
+    rotation: "Chu kỳ đổi kết nối",
+    region: "Mã vùng DERP",
+    derp: "Máy chủ DERP riêng (Enter)",
+    disableDerp: "Tắt DERP do máy chủ điều khiển cấp",
+    allowedRoutes: "Mạng MASQUE được phép quảng bá (CIDR)",
+    routesHint: "Để trống để từ chối tất cả. Tránh trùng với dải IP đường hầm và người dùng khác.",
+    retired: "Dịch vụ đã bị xóa khỏi sing-box. Cấu hình được giữ lại, dịch vụ không chạy.",
+  },
   success: "Thành công",
   failed: "Thất bại",
   enable: "Kích hoạt",

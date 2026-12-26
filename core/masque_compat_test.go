@@ -46,7 +46,7 @@ func TestManagedMASQUEMihomoAuthenticationAndRoutes(t *testing.T) {
 	der, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
 	address := netip.MustParseAddr("172.29.0.2")
 	options := managedMASQUEServerOptions{MihomoUsers: []MihomoMASQUEUser{{Username: "alice", PublicKey: base64.StdEncoding.EncodeToString(der), Address: address}}}
-	options.Users = []auth.User{{Username: "alice", Password: "test-only"}}
+	options.Users = []option.MASQUEServerUser{{VPNServerUser: option.VPNServerUser{Username: "alice", Password: "test-only"}}}
 	options.Address = []netip.Prefix{netip.MustParsePrefix("172.29.0.1/29")}
 	options.TLS = &option.InboundTLSOptions{Enabled: true}
 	compatible, err := newMASQUECompatibility(options)

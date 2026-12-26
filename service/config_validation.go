@@ -108,7 +108,7 @@ func validateConfigReferences(rawConfig []byte) error {
 	ruleSetTags := make(map[string]struct{})
 	refs := make([]configReference, 0)
 	if route != nil {
-		if final := stringValue(route["final"]); final != "" {
+		if final := outboundTag(route["final"]); final != "" {
 			refs = append(refs, configReference{kind: "outbound", tag: final, path: "route.final"})
 		}
 		for index, item := range objectList(route["rule_set"]) {
@@ -143,7 +143,7 @@ func validateConfigReferences(rawConfig []byte) error {
 		if (outboundType == "selector" || outboundType == "urltest") && len(dependencies) == 0 {
 			return fmt.Errorf("outbounds[%d] %s 至少需要一个成员出站", index, outboundType)
 		}
-		if defaultTag := stringValue(item["default"]); defaultTag != "" && !containsString(dependencies, defaultTag) {
+		if defaultTag := outboundTag(item["default"]); defaultTag != "" && !containsString(dependencies, defaultTag) {
 			return fmt.Errorf("outbounds[%d].default 不在成员出站列表中: %s", index, defaultTag)
 		}
 		for _, dependency := range dependencies {
@@ -151,12 +151,27 @@ func validateConfigReferences(rawConfig []byte) error {
 		}
 	}
 	for index, item := range objectList(config["endpoints"]) {
-		if detour := stringValue(item["detour"]); detour != "" {
-			refs = append(refs, configReference{kind: "outbound", tag: detour, path: fmt.Sprintf("endpoints[%d].detour", index)})
+		tag := stringValue(item["tag"])
+		addDetour := func(raw any, path string) {
+			if detour := outboundTag(raw); detour != "" {
+				graph[tag] = append(graph[tag], detour)
+				refs = append(refs, configReference{kind: "outbound", tag: detour, path: fmt.Sprintf("endpoints[%d].%s", index, path)})
+			}
+		}
+		addDetour(item["detour"], "detour")
+		for _, field := range []string{"derp_dialer", "wireguard_dialer"} {
+			if dialer, ok := item[field].(map[string]any); ok {
+				addDetour(dialer["detour"], field+".detour")
+			}
+		}
+	}
+	for index, client := range objectList(config["http_clients"]) {
+		if detour := outboundTag(client["detour"]); detour != "" {
+			refs = append(refs, configReference{kind: "outbound", tag: detour, path: fmt.Sprintf("http_clients[%d].detour", index)})
 		}
 	}
 	if ntp, ok := config["ntp"].(map[string]interface{}); ok {
-		if detour := stringValue(ntp["detour"]); detour != "" {
+		if detour := outboundTag(ntp["detour"]); detour != "" {
 			refs = append(refs, configReference{kind: "outbound", tag: detour, path: "ntp.detour"})
 		}
 	}
@@ -188,7 +203,7 @@ func validateConfigReferences(rawConfig []byte) error {
 					dnsResolverPaths[tag] = ref.path
 				}
 			}
-			if detour := stringValue(server["detour"]); detour != "" {
+			if detour := outboundTag(server["detour"]); detour != "" {
 				refs = append(refs, configReference{kind: "outbound", tag: detour, path: path + ".detour"})
 			}
 		}
@@ -314,7 +329,7 @@ func collectDNSRuleReferences(value interface{}, path string, dnsRule bool, refs
 
 func ruleSetDownloadDetour(ruleSet map[string]interface{}) (string, string) {
 	if httpClient, ok := ruleSet["http_client"].(map[string]interface{}); ok {
-		if detour := stringValue(httpClient["detour"]); detour != "" {
+		if detour := outboundTag(httpClient["detour"]); detour != "" {
 			return detour, "http_client.detour"
 		}
 	}
@@ -347,7 +362,11 @@ func collectNamedReferences(value interface{}, path string, keys map[string]stri
 		for key, item := range typed {
 			itemPath := path + "." + key
 			if kind, exists := keys[key]; exists {
-				for _, tag := range stringList(item) {
+				tags := stringList(item)
+				if kind == "outbound" {
+					tags = outboundTags(item)
+				}
+				for _, tag := range tags {
 					if tag != "" {
 						*refs = append(*refs, configReference{kind: kind, tag: tag, path: itemPath})
 					}
@@ -360,10 +379,10 @@ func collectNamedReferences(value interface{}, path string, keys map[string]stri
 
 func outboundDependencies(item map[string]interface{}) []string {
 	dependencies := make([]string, 0)
-	if detour := stringValue(item["detour"]); detour != "" {
+	if detour := outboundTag(item["detour"]); detour != "" {
 		dependencies = append(dependencies, detour)
 	}
-	dependencies = append(dependencies, stringList(item["outbounds"])...)
+	dependencies = append(dependencies, outboundTags(item["outbounds"])...)
 	return uniqueStrings(dependencies)
 }
 

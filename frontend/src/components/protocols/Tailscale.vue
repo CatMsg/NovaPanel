@@ -1,5 +1,21 @@
 <template>
-  <v-card subtitle="Talescale">
+  <v-card subtitle="Tailscale">
+    <v-row>
+      <v-col cols="12" sm="4">
+        <v-text-field type="number" min="1" :disabled="!!(Array.isArray(data.derp_servers) ? data.derp_servers.length : data.derp_servers) || data.disable_control_derp_servers"
+          :model-value="data.derp_region" :label="$t('sb6.region')" @update:model-value="data.derp_region = Number($event) || undefined" />
+      </v-col>
+      <v-col cols="12" sm="8">
+        <DerpServers v-model="data.derp_servers" :disabled="!!data.derp_region" />
+      </v-col>
+      <v-col cols="12"><v-switch v-model="data.disable_control_derp_servers" :disabled="!!data.derp_region"
+        color="primary" :label="$t('sb6.disableDerp')" hide-details /></v-col>
+    </v-row>
+    <div v-for="key in ['derp_dialer', 'wireguard_dialer']" :key="key">
+      <v-switch :model-value="!!data[key]" color="primary" :label="key" hide-details
+        @update:model-value="data[key] = $event ? {} : undefined" />
+      <Dial v-if="data[key]" :dial="data[key]" :exclude-tag="data.tag" />
+    </div>
     <v-row>
       <v-col cols="12" sm="6" md="4">
         <v-switch color="primary" v-model="data.ephemeral" :label="$t('types.ts.ephemeral')"></v-switch>
@@ -109,7 +125,10 @@
 </template>
 
 <script lang="ts">
+import DerpServers from '@/components/DerpServers.vue'
+import Dial from '@/components/Dial.vue'
 export default {
+  components: { Dial, DerpServers },
   props: ['data'],
   data() {
     return {
