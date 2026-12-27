@@ -336,8 +336,10 @@ func assertSnellV6Session(t *testing.T, server *Box, user, network string) {
 
 func assertSnellV6UserTraffic(t *testing.T, server *Box, user string) {
 	t.Helper()
+	// GetStats commits each snapshot. Upload and download may arrive in
+	// different polls, so keep both observations for this round trip.
+	var uploaded, downloaded bool
 	waitHTTPProxyCondition(t, 5*time.Second, func() bool {
-		var uploaded, downloaded bool
 		for _, stat := range *server.StatsTracker().GetStats() {
 			if stat.Resource == "user" && stat.Tag == user && stat.Traffic > 0 {
 				if stat.Direction {
