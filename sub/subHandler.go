@@ -79,6 +79,8 @@ func (s *SubHandler) initRouter(g *gin.RouterGroup) {
 	})
 	g.GET("/aggregate", s.aggregate)
 	g.HEAD("/aggregate", s.aggregateHeaders)
+	g.GET("/aggregate/:tag", taggedAggregate(s.aggregate))
+	g.HEAD("/aggregate/:tag", taggedAggregate(s.aggregateHeaders))
 	g.GET("/:subid", s.subs)
 	g.HEAD("/:subid", s.subHeaders)
 }

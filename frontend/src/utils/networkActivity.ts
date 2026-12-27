@@ -6,6 +6,27 @@ export interface ActivityRow {
 }
 
 const services: Record<string, string> = {
+  'google.com': 'Google', 'gstatic.com': 'Google', 'googleapis.com': 'Google',
+  'googleusercontent.com': 'Google', 'googleadservices.com': 'Google Ads',
+  'gmail.com': 'Gmail', 'mail.google.com': 'Gmail', 'googlemail.com': 'Gmail',
+  'play.google.com': 'Google Play', 'play.googleapis.com': 'Google Play',
+  'safebrowsing.googleapis.com': 'Google Safe Browsing', 'dns.google': 'Google Public DNS',
+  'mtalk.google.com': 'Google Push', 'android.com': 'Android', 'youtube-nocookie.com': 'YouTube',
+  'hotmail.com': 'Outlook', 'outlook.com': 'Outlook', 'outlook.office365.com': 'Outlook',
+  'microsoftonline.com': 'Microsoft Entra', 'microsoft.com': 'Microsoft', 'office.com': 'Microsoft 365',
+  'office365.com': 'Microsoft 365', 'onedrive.com': 'OneDrive', 'bing.com': 'Bing',
+  'cloudflare-dns.com': 'Cloudflare DNS', 'cloudflare-ech.com': 'Cloudflare ECH',
+  'nel.cloudflare.com': 'Cloudflare NEL', 'one.one.one.one': 'Cloudflare DNS',
+  'tailscale.com': 'Tailscale', 'tailscale.io': 'Tailscale', 'mapbox.com': 'Mapbox',
+  'grafana.com': 'Grafana', 'revenuecat.com': 'RevenueCat', 'golang.org': 'Go',
+  'npmjs.org': 'npm', 'npmjs.com': 'npm', 'pypi.org': 'PyPI', 'pythonhosted.org': 'PyPI',
+  'docker.io': 'Docker', 'docker.com': 'Docker', 'ghcr.io': 'GitHub', 'gitlab.com': 'GitLab',
+  'apple.com': 'Apple', 'apple-dns.net': 'Apple', 'aaplimg.com': 'Apple', 'mzstatic.com': 'Apple',
+  'icloud-content.com': 'iCloud', 'amemv.com': 'Douyin', 'douyinpic.com': 'Douyin',
+  'douyinvod.com': 'Douyin', 'wechat.com': 'WeChat', 'weixin.qq.com': 'WeChat',
+  'steamstatic.com': 'Steam', 'steamcommunity.com': 'Steam', 'facebook.com': 'Facebook',
+  'fbcdn.net': 'Facebook', 'reddit.com': 'Reddit',
+  'redd.it': 'Reddit', 'oculus.com': 'Meta', 'anthropic.com': 'Anthropic',
   'googlevideo.com': 'YouTube', 'youtube.com': 'YouTube', 'ytimg.com': 'YouTube',
   'telegram.org': 'Telegram', 't.me': 'Telegram', 'telegram.me': 'Telegram',
   'chatgpt.com': 'ChatGPT', 'openai.com': 'OpenAI', 'claude.ai': 'Claude',
@@ -26,7 +47,7 @@ export function activityHost(row: Pick<ActivityRow, 'domain' | 'destination'>) {
 }
 
 export function serviceName(host: string) {
-  let suffix = host
+  let suffix = host.toLowerCase().replace(/\.$/, '')
   while (suffix.includes('.')) {
     if (Object.hasOwn(services, suffix)) return services[suffix]
     suffix = suffix.slice(suffix.indexOf('.') + 1)
@@ -34,7 +55,23 @@ export function serviceName(host: string) {
   return ''
 }
 
-export function ranking(rows: ActivityRow[], key: (row: ActivityRow) => string) {
+// Use an observed application protocol only when a service cannot be named.
+// A port, IP address or generic TLS/QUIC transport is not an app identity.
+const protocols = new Set(['ssh', 'stun', 'bittorrent', 'dns', 'ntp', 'rdp', 'smtp', 'imap', 'ftp', 'rtsp'])
+export function classifyActivity(row: Pick<ActivityRow, 'domain' | 'destination' | 'protocol' | 'target' | 'method'>) {
+  const host = activityHost(row)
+  if ((row.method === 'GET' && row.target?.split('?')[0] === '/generate_204') ||
+      host === 'connectivitycheck.android.com' || host === 'connectivitycheck.gstatic.com') {
+    return { kind: 'probe', name: '' } as const
+  }
+  const name = serviceName(host)
+  if (name) return { kind: 'service', name } as const
+  const proto = row.protocol?.toLowerCase() || ''
+  if (protocols.has(proto)) return { kind: 'protocol', name: proto === 'bittorrent' ? 'BitTorrent' : proto.toUpperCase() } as const
+  return { kind: 'unknown', name: '' } as const
+}
+
+export function ranking<T extends ActivityRow>(rows: T[], key: (row: T) => string) {
   const totals = new Map<string, { name: string; bytes: number; count: number }>()
   for (const row of rows) {
     const name = key(row)

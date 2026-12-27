@@ -37,12 +37,6 @@ type httpSummary struct {
 	length                      int64
 }
 
-func (m httpSummary) detail() string {
-	if m.method != "" {
-		return strings.TrimSpace(m.method + " " + m.path)
-	}
-	return strings.TrimSpace(strconv.Itoa(m.status) + " " + m.media)
-}
 func httpHost(host string) string {
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
@@ -62,7 +56,7 @@ func httpMedia(value string) string {
 }
 
 // observe never reads from a socket. Ordinary activity retains only the first
-// transaction. Manual diagnostics can continue across keep-alive exchanges.
+// transaction.
 func (p *activityProbe) observe(data []byte, down bool) {
 	if p == nil || len(data) == 0 || p.owner != nil && p.owner.stopped.Load() {
 		return

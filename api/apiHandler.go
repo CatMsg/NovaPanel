@@ -165,8 +165,6 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.CreateFleetInbound(c)
 	case "fleetInboundDelete":
 		a.ApiService.DeleteFleetInbound(c)
-	case "capture":
-		handleCapture(c, c.PostForm("action"))
 	case "activity-recording":
 		a.ApiService.ActivityRecording(c)
 	case "sessionClose":
@@ -229,6 +227,10 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 			before = n
 		}
 		rows, err := sub.SubscriptionDetailsContext(c.Request.Context(), uint(id), before)
+		if err == nil && id > 0 {
+			c.Header("Cache-Control", "private, no-store")
+			rows.AggregateTag = sub.AggregateTag(uint(id))
+		}
 		jsonObj(c, rows, err)
 	case "aggregate-source-status":
 		jsonObj(c, sub.GetAggregateSourceStatus(), nil)
@@ -286,10 +288,6 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.ApiService.GetFleet(c)
 	case "fleetInboundTargets":
 		a.ApiService.GetFleetInboundTargets(c)
-	case "capture":
-		handleCapture(c, "status")
-	case "capture.pcap":
-		handleCapture(c, "export")
 	case "network-activity":
 		a.ApiService.ActivityHistory(c, true)
 	case "sessions":

@@ -277,11 +277,37 @@ func TestSubscriptionHandlerBrowserAndLegacyFormats(t *testing.T) {
 	if rows, err := SubscriptionAccess(disabled.Id); err != nil || len(rows) != 0 {
 		t.Fatal(rows, err)
 	}
+	tag := AggregateTag(client.Id)
+	if tag == "" || AggregateTag(disabled.Id) != "" {
+		t.Fatal("incorrect aggregate eligibility")
+	}
+	tagged := "/sub/aggregate/" + tag
+	if request(tagged+"?format=raw", "", "Shadowrocket/3").Code != 200 {
+		t.Fatal("tagged pull")
+	}
+	for _, method := range []string{"GET", "HEAD"} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(method, tagged+"x", nil))
+		if w.Code != 404 {
+			t.Fatal("accepted modified tag", method, w.Code)
+		}
+	}
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("HEAD", tagged, nil))
+	if w.Code != 200 {
+		t.Fatal("tagged HEAD", w.Code)
+	}
+	if rows, err := SubscriptionAccess(client.Id); err != nil || len(rows) != 4 {
+		t.Fatal(rows, err)
+	}
 	if err := database.GetDB().Delete(&client).Error; err != nil {
 		t.Fatal(err)
 	}
 	if rows, err := SubscriptionAccess(client.Id); err != nil || len(rows) != 0 {
 		t.Fatal(rows, err)
+	}
+	if request(tagged, "", "").Code != 404 {
+		t.Fatal("accepted deleted account")
 	}
 	aggregateRows, err := SubscriptionAccess(0)
 	if err != nil || len(aggregateRows) != 2 {
@@ -555,4 +581,50 @@ func TestAccessProduct(t *testing.T) {
 			t.Errorf("got %q %q", app, v)
 		}
 	}
+}
+
+func TestAggregateOwnerIsolation(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "owner.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.CloseDB() })
+	seedSubscriptionTestSettings(t, model.Setting{Key: "subMode", Value: "master"})
+	db := database.GetDB()
+	for _, name := range []string{"first", "second"} {
+		if err := db.Create(&model.Client{Name: name, Enable: true, Config: []byte("{}"), Inbounds: []byte("[]"), Links: []byte("[]")}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	one, two := AggregateTag(1), AggregateTag(2)
+	if one == "" || two == "" || one == two {
+		t.Fatal("expected distinct tags")
+	}
+	router := gin.New()
+	router.GET("/:tag", taggedAggregate(func(c *gin.Context) { c.String(200, "test"); recordPull(c, "", "raw", true) }))
+	check := func(tag string, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/"+tag, nil))
+		if w.Code != want {
+			t.Fatalf("got %d, expected %d", w.Code, want)
+		}
+	}
+	check("2"+one[1:], 404)
+	check(one, 200)
+	check(two, 200)
+	check(two, 200)
+	for id, want := range []int64{0, 1, 2} {
+		var n int64
+		if err := db.Table("subscription_events").Where("client_id=?", id).Count(&n).Error; err != nil || n != want {
+			t.Fatal(id, n, err)
+		}
+	}
+	for _, q := range []string{"name='changed'", "name='first',expiry=1", "expiry=0,volume=1,up=1", "volume=0,enable=0"} {
+		if err := db.Exec("UPDATE clients SET " + q + " WHERE id=1").Error; err != nil {
+			t.Fatal(err)
+		}
+		check(one, 404)
+	}
+	seedSubscriptionTestSettings(t, model.Setting{Key: "subMode", Value: "slave"})
+	check(two, 404)
 }

@@ -95,7 +95,7 @@ const en = {
     remoteInboundCreateFailed: 'The create request failed.', remoteInboundVerifyBeforeRetry: 'Refresh each target and verify before retrying; a timeout can happen after a remote save.',
   },
   sessions: {
-    badge: 'Live traffic', title: 'Live sessions', subtitle: 'Inspect active connections across the server fleet without storing destination history.',
+    badge: 'Live traffic', title: 'Live sessions', subtitle: 'View active connections across servers. Network activity shows history for accounts with recording enabled.',
     checkedAt: 'Checked: {time}', autoRefresh: 'Refreshes every 5 seconds while visible', active: 'Active sessions', users: 'Active users',
     upload: 'Upload', download: 'Download', traffic: 'Traffic', server: 'Server', user: 'User', sourceIp: 'Source IP', target: 'Destination', path: 'Route', duration: 'Duration',
     dnsResolver: 'DNS resolver', dnsRuleMatchHint: 'Estimated from the current DNS rules; a cached or earlier lookup may have used a different server.',
@@ -267,7 +267,7 @@ const zhHans = {
     remoteInboundCreateFailed: '创建请求失败。', remoteInboundVerifyBeforeRetry: '重试前请刷新目标机确认状态；请求超时也可能发生在远端保存成功之后。',
   },
   sessions: {
-    badge: '实时数据面', title: '实时连接', subtitle: '集中查看服务器集合中的活动连接，目标记录不会额外持久化保存。',
+    badge: '实时数据面', title: '实时连接', subtitle: '集中查看各服务器的活动连接。已开启记录的账号可在「网络活动」查看历史。',
     checkedAt: '检查时间：{time}', autoRefresh: '页面可见时每 5 秒刷新', active: '活动连接', users: '在线用户',
     upload: '上传', download: '下载', traffic: '流量', server: '服务器', user: '用户', sourceIp: '来源 IP', target: '目标地址', path: '入站 / 出站', duration: '持续时间',
     dnsResolver: 'DNS 解析器', dnsRuleMatchHint: '根据当前 DNS 规则匹配推算；若连接复用了缓存，实际查询时使用的服务器可能不同。',
@@ -355,7 +355,7 @@ const zhHant = {
     trafficCurrentPeriod: '目前計費週期', trafficPeriodRange: '{start} → {end}', trafficBilled: '計費流量', trafficHistoryUnavailable: '此伺服器版本暫不支援流量歷史。',
     trafficMode: { tx: '僅 TX 計費', rx_tx: 'RX + TX 計費', max: '較大方向計費' },
   },
-  sessions: { ...zhHans.sessions, title: '即時連線', badge: '即時資料面', sourceIp: '來源 IP', search: '搜尋使用者、來源 IP、目標位址、入站或出站', disconnect: '中斷連線' },
+  sessions: { ...zhHans.sessions, subtitle: '集中查看各伺服器的連線。已開啟記錄的帳號可在「網路活動」查看歷史。', title: '即時連線', badge: '即時資料面', sourceIp: '來源 IP', search: '搜尋使用者、來源 IP、目標位址、入站或出站', disconnect: '中斷連線' },
   share: {
     ...zhHans.share, title: '分享使用者', pause: '暫停存取', resume: '恢復存取',
     format: '分享格式', formatHint: '選擇接收端支援的格式；下方只顯示目前選取的連結。',
@@ -441,7 +441,7 @@ const ru = {
     targetServers: 'Целевые серверы',
   },
   sessions: {
-    badge: 'Активный трафик', title: 'Активные подключения', subtitle: 'Просматривайте активные соединения по всему парку серверов без хранения истории назначений.',
+    badge: 'Активный трафик', title: 'Активные подключения', subtitle: 'Активные подключения серверов. История доступна в сетевой активности при включённой записи.',
     checkedAt: 'Проверено: {time}', autoRefresh: 'Обновляется каждые 5 секунд, пока страница видима', active: 'Активные подключения', users: 'Активные пользователи',
     upload: 'Отправка', download: 'Получение', traffic: 'Трафик', server: 'Сервер', user: 'Пользователь', sourceIp: 'IP источника', target: 'Назначение', path: 'Маршрут',
     dnsResolver: 'DNS-сервер', dnsRuleMatchHint: 'Оценка по текущим правилам DNS; в кеше или предыдущем запросе мог использоваться другой сервер.',
@@ -540,7 +540,7 @@ const vi = {
     targetServers: 'Máy chủ đích',
   },
   sessions: {
-    badge: 'Lưu lượng trực tiếp', title: 'Kết nối đang hoạt động', subtitle: 'Xem các kết nối đang hoạt động trên toàn cụm mà không lưu lịch sử đích.',
+    badge: 'Lưu lượng trực tiếp', title: 'Kết nối đang hoạt động', subtitle: 'Xem kết nối trên các máy chủ. Lịch sử có trong hoạt động mạng khi bật ghi.',
     checkedAt: 'Kiểm tra: {time}', autoRefresh: 'Tự làm mới mỗi 5 giây khi đang hiển thị', active: 'Kết nối hoạt động', users: 'Người dùng hoạt động',
     upload: 'Tải lên', download: 'Tải xuống', traffic: 'Lưu lượng', server: 'Máy chủ', user: 'Người dùng', sourceIp: 'IP nguồn', target: 'Đích', path: 'Tuyến',
     dnsResolver: 'Máy chủ DNS', dnsRuleMatchHint: 'Ước tính theo quy tắc DNS hiện tại; truy vấn trước đó hoặc dùng bộ nhớ đệm có thể đã dùng máy chủ khác.',
@@ -639,7 +639,7 @@ const fa = {
     targetServers: 'سرورهای مقصد',
   },
   sessions: {
-    badge: 'ترافیک زنده', title: 'اتصال‌های فعال', subtitle: 'اتصال‌های فعال را در کل مجموعه سرورها بدون ذخیره تاریخچه مقصد مشاهده کنید.',
+    badge: 'ترافیک زنده', title: 'اتصال‌های فعال', subtitle: 'اتصال‌های فعال سرورها و سابقه حساب‌های دارای ثبت فعالیت را ببینید.',
     checkedAt: 'بررسی: {time}', autoRefresh: 'هنگام نمایش صفحه هر ۵ ثانیه تازه می‌شود', active: 'اتصال‌های فعال', users: 'کاربران فعال',
     upload: 'آپلود', download: 'دانلود', traffic: 'ترافیک', server: 'سرور', user: 'کاربر', sourceIp: 'IP مبدأ', target: 'مقصد', path: 'مسیر',
     dnsResolver: 'سرور DNS', dnsRuleMatchHint: 'برآورد بر اساس قوانین فعلی DNS است؛ درخواست قبلی یا پاسخ cache ممکن است از سرور دیگری استفاده کرده باشد.',

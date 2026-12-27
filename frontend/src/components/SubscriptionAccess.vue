@@ -2,12 +2,12 @@
   <v-dialog v-model="open" max-width="760" scrollable>
     <template v-if="aggregate" #activator="{ props: trigger }">
       <v-btn v-bind="trigger" variant="tonal" size="small" color="primary" prepend-icon="mdi-download-outline">
-        {{ $t('pulls.title') }}
+        {{ $t(aggregate ? 'pulls.sharedTitle' : 'pulls.title') }}
       </v-btn>
     </template>
     <v-card :loading="loading">
       <v-card-title class="d-flex align-center">
-        <span class="text-truncate">{{ $t('pulls.title') }}<template v-if="name"> · {{ name }}</template></span>
+        <span class="text-truncate">{{ $t(aggregate ? 'pulls.sharedTitle' : 'pulls.title') }}<template v-if="name"> · {{ name }}</template></span>
         <v-spacer />
         <v-btn icon="mdi-refresh" variant="text" :disabled="loading || saving" :aria-label="$t('ui.common.refresh')" @click="load()" />
         <v-btn icon="mdi-close" variant="text" :aria-label="$t('actions.close')" @click="open = false" />
@@ -16,6 +16,10 @@
         <p class="text-body-2 text-medium-emphasis mb-3">{{ $t('pulls.hint') }}</p>
         <p v-if="details?.auto" class="text-caption mb-2">{{ $t('pulls.auto') }}</p>
         <v-alert v-if="aggregate" type="info" variant="tonal" density="compact" class="mb-3">{{ $t('pulls.shared') }}</v-alert>
+        <div v-if="aggregateURL" class="mb-3">
+          <v-btn color="primary" variant="tonal" size="small" prepend-icon="mdi-content-copy" @click="$emit('copy', aggregateURL)">{{ $t('pulls.copyAggregate') }}</v-btn>
+          <p class="text-caption mt-1">{{ $t('pulls.aggregateHint') }}</p>
+        </div>
         <v-alert v-if="failed" type="error" variant="tonal">{{ $t('failed') }}</v-alert>
         <v-card v-if="activity" variant="tonal" color="primary" class="pa-3 mb-3">
           <div class="d-flex ga-3 flex-wrap">
@@ -82,6 +86,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import HttpUtils from '@/plugins/httputil'
+import Data from '@/store/modules/data'
+import { appendUrlPathSegment } from '@/utils/url'
 import { locale } from '@/locales'
 
 interface Pull {
@@ -102,12 +108,17 @@ interface PullEvent extends Pick<Pull, 'app' | 'version' | 'ip' | 'format'> {
   id: number; at: number; os: string; viaCF: boolean; geo: string
   ipChanged: boolean; versionChanged: boolean; osChanged: boolean
 }
+defineEmits<{ copy: [url: string] }>()
 interface Details {
+  aggregateTag?: string
   auto: boolean; summary: Pull[]; events: PullEvent[]; next: number; cityDB: boolean; asnDB: boolean; dbip: boolean
   activity?: { recording: boolean; up: number; down: number; connections: number; sources: Record<string, number> }
 }
 const tab = ref('summary')
 const details = ref<Details>()
+const aggregateURL = computed(() => props.id && details.value?.aggregateTag && Data().subMode === 'master'
+  ? appendUrlPathSegment(Data().subAggregateURI ?? '', details.value.aggregateTag)
+  : '')
 const rows = computed(() => details.value?.summary ?? [])
 const events = computed(() => details.value?.events ?? [])
 const next = computed(() => details.value?.next ?? 0)

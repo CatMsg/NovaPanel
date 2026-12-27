@@ -139,9 +139,6 @@ func TestActivityHTTPProxyLoopback(t *testing.T) {
 	if !server.ConnTracker().ActivityEnabled(user.Id, user.Name) {
 		t.Fatal("existing account disabled by default")
 	}
-	if err := server.ConnTracker().StartCapture(user.Name, 30, 64); err != nil {
-		t.Fatal(err)
-	}
 	version := 1
 	client := startHTTPProxyTestBox(t, httpProxyClientConfig(port, &version, user.Name, httpProxyTestPassword, tlsFiles))
 	proxy, ok := client.Outbound().Outbound("proxy")
@@ -167,7 +164,7 @@ func TestActivityHTTPProxyLoopback(t *testing.T) {
 	if err != nil || resp.StatusCode != 202 || string(body) != "response-body" {
 		t.Fatal(resp.StatusCode, string(body), err)
 	}
-	checkCaptureProxy(t, server.ConnTracker(), func(ctx context.Context, _, addr string) (net.Conn, error) {
+	checkHTTP2Proxy(t, user.Id, func(ctx context.Context, _, addr string) (net.Conn, error) {
 		return proxy.DialContext(ctx, "tcp", socksaddrForTest(t, addr))
 	})
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {

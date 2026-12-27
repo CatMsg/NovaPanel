@@ -17,7 +17,6 @@ import (
 )
 
 type ConnectionInfo struct {
-	flow        *captureFlow
 	probe       *activityProbe
 	ID          string
 	Conn        net.Conn
@@ -62,7 +61,6 @@ type ResourceSnapshot struct {
 }
 
 type ConnTracker struct {
-	capture        *capture
 	activityConfig sync.Mutex
 	owners         map[string]*activityOwner
 	activityDrops  atomic.Uint64
@@ -112,7 +110,6 @@ func (c *ConnTracker) RoutedConnection(ctx context.Context, conn net.Conn, metad
 	c.trackConnection(connID, connInfo)
 
 	w := c.createWrappedConn(conn, connID)
-	w.flow = connInfo.flow
 	w.probe = connInfo.probe
 	return w
 }
@@ -136,9 +133,7 @@ func (c *ConnTracker) RoutedPacketConnection(ctx context.Context, conn network.P
 
 	c.trackConnection(connID, connInfo)
 
-	w := c.createWrappedPacketConn(conn, connID)
-	w.flow = connInfo.flow
-	return w
+	return c.createWrappedPacketConn(conn, connID)
 }
 
 func (c *ConnTracker) RoutedFlow(context.Context, adapter.InboundContext, adapter.Rule, adapter.Outbound) tun.FlowTracker {
@@ -182,9 +177,6 @@ func (c *ConnTracker) trackConnection(connID string, connInfo *ConnectionInfo) {
 	defer c.access.Unlock()
 	if o := c.owners[connInfo.User]; o != nil {
 		connInfo.probe = &activityProbe{owner: o}
-		if s := c.capture; s != nil && s.owner == o && s.active() {
-			connInfo.flow = &captureFlow{session: s, event: captureEvent{ID: connID, Network: connInfo.Type, Source: connInfo.Source, Destination: connInfo.Destination, Domain: connInfo.Domain, Hint: connInfo.Protocol}}
-		}
 	}
 	c.connections[connID] = connInfo
 }
@@ -273,7 +265,6 @@ type wrappedConn struct {
 	// Never block Close on a socket write. The final writer completes accounting.
 	writes  atomic.Int64
 	closing atomic.Bool
-	flow    *captureFlow
 	probe   *activityProbe
 	net.Conn
 	tracker     *ConnTracker
@@ -294,7 +285,6 @@ func (w *wrappedConn) doUntrack() {
 func (w *wrappedConn) Read(b []byte) (int, error) {
 	n, err := w.Conn.Read(b)
 	if n > 0 {
-		w.flow.observe(b[:n], false, "")
 		w.probe.observe(b[:n], false)
 		w.tracker.addUpload(w.connID, uint64(n))
 	}
@@ -313,7 +303,6 @@ func (w *wrappedConn) Write(b []byte) (int, error) {
 	}()
 	n, err := w.Conn.Write(b)
 	if n > 0 {
-		w.flow.observe(b[:n], true, "")
 		w.probe.observe(b[:n], true)
 		w.tracker.addDownload(w.connID, uint64(n))
 	}
@@ -333,7 +322,6 @@ func (w *wrappedConn) Upstream() any {
 }
 
 type wrappedPacketConn struct {
-	flow *captureFlow
 	network.PacketConn
 	tracker     *ConnTracker
 	connID      string
@@ -349,9 +337,6 @@ func (w *wrappedPacketConn) doUntrack() {
 func (w *wrappedPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
 	dest, err := w.PacketConn.ReadPacket(buffer)
 	if err == nil && buffer != nil && buffer.Len() > 0 {
-		if w.flow != nil {
-			w.flow.observe(buffer.Bytes(), false, dest.String())
-		}
 		w.tracker.addUpload(w.connID, uint64(buffer.Len()))
 	}
 	if shouldUntrackIOErr(err) {
@@ -364,9 +349,6 @@ func (w *wrappedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksa
 	size := 0
 	if buffer != nil {
 		size = buffer.Len()
-		if w.flow != nil {
-			w.flow.observe(buffer.Bytes(), true, destination.String())
-		}
 	}
 	err := w.PacketConn.WritePacket(buffer, destination)
 	if err == nil && size > 0 {

@@ -39,14 +39,15 @@ type AccountActivity struct {
 	Sources     map[string]int `json:"sources"`
 }
 type AccessDetails struct {
-	Auto     bool             `json:"auto"`
-	Summary  []AccessSummary  `json:"summary"`
-	Events   []AccessEvent    `json:"events"`
-	Next     int64            `json:"next"`
-	Activity *AccountActivity `json:"activity,omitempty"`
-	CityDB   bool             `json:"cityDB"`
-	DBIP     bool             `json:"dbip"`
-	ASNDB    bool             `json:"asnDB"`
+	AggregateTag string           `json:"aggregateTag,omitempty"`
+	Auto         bool             `json:"auto"`
+	Summary      []AccessSummary  `json:"summary"`
+	Events       []AccessEvent    `json:"events"`
+	Next         int64            `json:"next"`
+	Activity     *AccountActivity `json:"activity,omitempty"`
+	CityDB       bool             `json:"cityDB"`
+	DBIP         bool             `json:"dbip"`
+	ASNDB        bool             `json:"asnDB"`
 }
 
 func SubscriptionDetails(id uint, before int64) (AccessDetails, error) {

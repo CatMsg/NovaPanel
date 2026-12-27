@@ -17,7 +17,6 @@
         </div>
       </div>
       <div class="d-flex flex-wrap ga-2">
-        <DiagnosticCapture :live="sessions" />
         <NetworkActivity :live="sessions" :failures="errorMessages" :format="formatBytes" @refresh="loadSessions" />
         <v-btn color="primary" variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadSessions">
           {{ $t('ui.common.refresh') }}
@@ -132,7 +131,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useDisplay } from 'vuetify'
-import DiagnosticCapture from '@/components/DiagnosticCapture.vue'
 import NetworkActivity from '@/components/NetworkActivity.vue'
 import HttpUtils from '@/plugins/httputil'
 import { i18n } from '@/locales'

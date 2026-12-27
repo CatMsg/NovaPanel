@@ -42,7 +42,7 @@
         <p v-if="!loading && !filtered.length">{{ $t('noData') }}</p>
         <article v-for="row in pageRows" :key="row.serverId + ':' + row.id" class="py-3 border-b">
           <div class="d-flex align-center flex-wrap ga-2">
-            <v-chip size="small" color="primary">{{ row.app }}</v-chip>
+            <v-chip size="small" :color="row.kind === 'service' ? 'primary' : row.kind === 'unknown' ? undefined : 'secondary'">{{ row.app }}</v-chip>
             <strong class="activity-text" dir="ltr">{{ row.host || row.destination }}</strong>
             <span class="text-caption">{{ row.network.toUpperCase() }} {{ row.protocol?.toUpperCase() }}</span>
             <v-spacer /><span class="text-body-2" dir="ltr">↑ {{ format(row.upload) }}　↓ {{ format(row.download) }}</span>
@@ -64,7 +64,7 @@
 import { computed, ref, watch } from 'vue'
 import { i18n } from '@/locales'
 import HttpUtils from '@/plugins/httputil'
-import { activityHost, serviceName, ranking, type ActivityRow } from '@/utils/networkActivity'
+import { activityHost, classifyActivity, ranking, type ActivityRow } from '@/utils/networkActivity'
 
 const props = defineProps<{ live: ActivityRow[]; format: (n: number) => string; failures: string[] }>()
 const emit = defineEmits<{ refresh: [] }>()
@@ -83,12 +83,14 @@ const filtered = computed(() => {
   const text = (query.value || '').trim().toLowerCase()
   return (days.value ? history.value : props.live).map(row => {
     const host = activityHost(row)
-    return { ...row, host, app: serviceName(host) || t('unknown') }
+    const result = classifyActivity(row)
+    const app = result.name || (result.kind === 'probe' ? t('activity.probe') : t('unknown'))
+    return { ...row, host, app, kind: result.kind }
   }).filter(row => !text || [row.app, row.host, row.target, row.destination, row.user, row.serverName, row.protocol, row.network, row.sourceIp, row.method, row.status, row.media].join(' ').toLowerCase().includes(text))
 })
 const groups = computed(() => [
-  { title: t('activity.apps'), items: ranking(filtered.value, row => serviceName(activityHost(row)) || t('unknown')) },
-  { title: t('activity.sites'), items: ranking(filtered.value, row => activityHost(row) || t('unknown')) },
+  { title: t('activity.apps'), items: ranking(filtered.value, row => row.app) },
+  { title: t('activity.sites'), items: ranking(filtered.value, row => row.host || t('unknown')) },
 ])
 const up = computed(() => filtered.value.reduce((v, row) => v + row.upload, 0))
 const down = computed(() => filtered.value.reduce((v, row) => v + row.download, 0))

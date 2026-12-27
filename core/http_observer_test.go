@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/CatMsg/NovaPanel/database"
 	"io"
 	"net"
 	"net/http"
@@ -16,7 +17,7 @@ import (
 	"golang.org/x/net/http2/hpack"
 )
 
-func checkHTTP2Proxy(t *testing.T, c *ConnTracker, dial func(context.Context, string, string) (net.Conn, error)) {
+func checkHTTP2Proxy(t *testing.T, userID uint, dial func(context.Context, string, string) (net.Conn, error)) {
 	t.Helper()
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 2 || r.Header.Get("Cookie") != "private-cookie" {
@@ -48,37 +49,27 @@ func checkHTTP2Proxy(t *testing.T, c *ConnTracker, dial func(context.Context, st
 			t.Fatal("changed response")
 		}
 	}
-	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
-		v, data := c.Capture("export")
-		for _, s := range []string{"hidden-query", "private-cookie", "ok-body"} {
-			if bytes.Contains(data, []byte(s)) {
-				t.Fatal("payload retained")
-			}
+	tr.CloseIdleConnections()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		var rows []string
+		if err := database.GetDB().Table("network_activity").Where("client_id=? AND payload LIKE ?", userID, "%h2.example%").Pluck("payload", &rows).Error; err != nil {
+			t.Fatal(err)
 		}
-		var details []string
-		var id string
-		for _, raw := range v.Events {
-			var e captureEvent
-			if err := json.Unmarshal(raw, &e); err != nil {
-				t.Fatal(err)
+		if len(rows) > 0 {
+			var e Activity
+			if json.Unmarshal([]byte(rows[0]), &e) != nil || e.Protocol != "HTTP/2" || e.Status != 201 || e.Target != "/first" || e.Media != "text/plain" {
+				t.Fatal("missing first HTTP/2 activity")
 			}
-			if e.Protocol == "HTTP/2" && e.Exchange > 0 {
-				if id != "" && id != e.ID {
-					t.Fatal("connection not reused")
+			for _, s := range []string{"hidden-query", "private-cookie", "ok-body", "/second"} {
+				if strings.Contains(rows[0], s) {
+					t.Fatal("unexpected activity data")
 				}
-				id = e.ID
-				if e.Domain != "h2.example" {
-					t.Fatal(e)
-				}
-				details = append(details, e.Detail)
 			}
-		}
-		if strings.Join(details, "|") == "GET /first|201 text/plain|GET /second|201 text/plain" {
 			return
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("missing HTTP/2 exchanges")
+	t.Fatal("missing HTTP/2 activity")
 }
 
 func TestObserverKeepAlive(t *testing.T) {

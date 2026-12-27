@@ -9,7 +9,7 @@ import (
 	"github.com/CatMsg/NovaPanel/database"
 )
 
-func ActivityTracker() *core.ConnTracker {
+func activityTracker() *core.ConnTracker {
 	if corePtr == nil || !corePtr.IsRunning() {
 		return nil
 	}
@@ -20,14 +20,14 @@ func ActivityTracker() *core.ConnTracker {
 	return box.ConnTracker()
 }
 func ActivityEnabled(id uint, name string) bool {
-	tracker := ActivityTracker()
+	tracker := activityTracker()
 	return tracker != nil && tracker.ActivityEnabled(id, name)
 }
 func ConfigureActivity(id uint, enabled bool) error {
 	if id == 0 {
 		return fmt.Errorf("invalid client id")
 	}
-	tracker := ActivityTracker()
+	tracker := activityTracker()
 	if tracker == nil {
 		return fmt.Errorf("core is not running")
 	}

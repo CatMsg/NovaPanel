@@ -207,7 +207,6 @@
               <div v-if="aggregateStatus.skipped.length">{{ $t('ui.aggregateStatus.numbering') }}</div>
             </v-alert>
             <v-alert v-else type="info" variant="tonal" density="comfortable">{{ $t('ui.aggregateStatus.unavailable') }}</v-alert>
-            <SubscriptionAccess aggregate />
             <v-btn class="mt-2" variant="text" size="small" @click="loadAggregateStatus">{{ $t('ui.aggregateStatus.refresh') }}</v-btn>
           </v-col>
         </v-row>
@@ -240,7 +239,6 @@
 </template>
 
 <script lang="ts" setup>
-import SubscriptionAccess from '@/components/SubscriptionAccess.vue'
 import { i18n } from '@/locales'
 import { Ref, computed, defineAsyncComponent, inject, onMounted, ref } from 'vue'
 import HttpUtils from '@/plugins/httputil'

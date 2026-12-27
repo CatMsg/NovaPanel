@@ -35,7 +35,7 @@
     :tag="stats.tag"
     @close="closeStats"
   />
-  <SubscriptionAccess v-if="accessClient" v-model="accessOpen" :id="accessClient.id" :name="accessClient.name" />
+  <SubscriptionAccess v-if="accessClient" v-model="accessOpen" :id="accessClient.id" :name="accessClient.name" @copy="copyLink" />
   <ClientHistory
     :visible="historyModal.visible"
     :id="historyModal.id"
@@ -88,6 +88,7 @@
         </div>
       </v-col>
       <v-col cols="12" lg="5" class="clients-hero__actions">
+        <SubscriptionAccess v-if="Data().subMode === 'master'" aggregate />
         <v-btn color="primary" size="large" class="clients-hero__primary" @click="showModal(0)">
           <v-icon icon="mdi-plus" start />
           {{ $t('actions.add') }}
@@ -259,6 +260,7 @@
         </template>
         <template v-slot:item.actions="{ item }">
           <div class="clients-table__actions">
+            <v-btn size="small" color="primary" variant="tonal" prepend-icon="mdi-download-outline" @click="showAccess(item)">{{ $t('pulls.title') }}</v-btn>
             <v-btn size="small" color="primary" variant="tonal" @click="showModal(item.id ?? 0)">
               <v-icon icon="mdi-pencil" start />{{ $t('actions.edit') }}
             </v-btn>
@@ -270,7 +272,6 @@
                 <v-list-item prepend-icon="mdi-link-variant" :title="$t('ui.sessions.copySubscription')" @click="copySubscription(item.name)" />
                 <v-list-item prepend-icon="mdi-share-variant-outline" :title="$t('ui.share.title')" @click="showQrCode(item.id ?? 0)" />
                 <v-list-item v-if="Data().enableTraffic" prepend-icon="mdi-chart-line" :title="$t('stats.graphTitle')" @click="showStats(item.name)" />
-                <v-list-item prepend-icon="mdi-download-outline" :title="$t('pulls.title')" @click="showAccess(item)" />
                 <v-list-item prepend-icon="mdi-history" :title="$t('client.history')" @click="showHistory(item.id)" />
                 <v-divider />
                 <v-list-item prepend-icon="mdi-delete" base-color="error" :title="$t('actions.del')" @click="requestDelete(item)" />
@@ -307,6 +308,7 @@
         </div>
         <v-progress-linear v-if="item.volume > 0" :model-value="percent(item)" :color="percentColor(item)" rounded />
         <div class="clients-mobile-card__actions">
+          <v-btn color="primary" variant="tonal" prepend-icon="mdi-download-outline" @click="showAccess(item)">{{ $t('pulls.title') }}</v-btn>
           <v-btn color="primary" variant="tonal" @click="showModal(item.id ?? 0)"><v-icon icon="mdi-pencil" start />{{ $t('actions.edit') }}</v-btn>
           <v-menu location="top end">
             <template v-slot:activator="{ props }">
@@ -316,7 +318,6 @@
               <v-list-item prepend-icon="mdi-link-variant" :title="$t('ui.sessions.copySubscription')" @click="copySubscription(item.name)" />
               <v-list-item prepend-icon="mdi-share-variant-outline" :title="$t('ui.share.title')" @click="showQrCode(item.id ?? 0)" />
               <v-list-item v-if="Data().enableTraffic" prepend-icon="mdi-chart-line" :title="$t('stats.graphTitle')" @click="showStats(item.name)" />
-              <v-list-item prepend-icon="mdi-download-outline" :title="$t('pulls.title')" @click="showAccess(item)" />
               <v-list-item prepend-icon="mdi-history" :title="$t('client.history')" @click="showHistory(item.id)" />
               <v-divider />
               <v-list-item prepend-icon="mdi-delete" base-color="error" :title="$t('actions.del')" @click="requestDelete(item)" />
@@ -740,6 +741,10 @@
   flex: 1 1 calc(50% - 4px);
 }
 
+.clients-mobile-card__actions > .v-btn:first-child {
+  flex-basis: 100%;
+}
+
 .clients-table .v-data-table-footer {
   flex-wrap: wrap;
   gap: 6px;
@@ -1012,11 +1017,12 @@ const closeQrCode = () => {
   qrcode.value.visible = false
 }
 
-const copySubscription = (name: string) => {
+const copySubscription = (name: string) => copyLink(`${Data().subURI}${name}?format=clash`)
+const copyLink = (url: string) => {
   const button = document.createElement('button')
   button.className = 'client-subscription-copy'
   document.body.appendChild(button)
-  const clipboard = new Clipboard(button, { text: () => `${Data().subURI}${name}?format=clash` })
+  const clipboard = new Clipboard(button, { text: () => url })
   const cleanup = () => {
     clipboard.destroy()
     button.remove()

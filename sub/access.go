@@ -58,11 +58,12 @@ func recordPull(c *gin.Context, name, format string, aggregate bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	now := time.Now().Unix()
+	ownerID := c.GetUint("aggregateOwner")
 	// Select the owner and increment atomically. Never insert a missing client as aggregate.
 	_ = db.WithContext(ctx).Exec(`INSERT INTO subscription_events(client_id,app,version,ip,format,os,via_cf,at,country)
  SELECT owner,?,?,?,?,?,?,?,? FROM (
- SELECT 0 AS owner WHERE ? UNION ALL SELECT id FROM clients WHERE NOT ? AND id>0 AND enable=1 AND name=? ORDER BY owner LIMIT 1
- )`, app, version, ip, format, osName, viaCF, now, cfCountry(c.Request, viaCF), aggregate, aggregate, name).Error
+ SELECT 0 AS owner WHERE ? UNION ALL SELECT id FROM clients WHERE id>0 AND enable=1 AND ((? AND id=?) OR (NOT ? AND name=?)) ORDER BY owner LIMIT 1
+ )`, app, version, ip, format, osName, viaCF, now, cfCountry(c.Request, viaCF), aggregate && ownerID == 0, aggregate, ownerID, aggregate, name).Error
 }
 
 func SubscriptionAccess(id uint) ([]AccessSummary, error) {
