@@ -236,6 +236,72 @@ func TestSubscriptionHandlerBrowserAndLegacyFormats(t *testing.T) {
 		t.Fatalf("aggregate JSON HEAD response regressed: status=%d headers=%v", aggregateJSONHead.Code, aggregateJSONHead.Header())
 	}
 	assertSensitiveSubscriptionHeaders(t, aggregateJSONHead)
+	// A shared URL is keyed by product, never by untrusted forwarded addresses.
+	for _, agent := range []string{"Mihomo/1.19.34", "Mihomo/1.19.35"} {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/sub/aggregate?format=raw", nil)
+		req.RemoteAddr = "[2001:db8::5]:5443"
+		req.Header.Set("User-Agent", agent)
+		req.Header.Set("X-Forwarded-For", "198.51.100.3")
+		req.Header.Set("CF-Connecting-IP", "198.51.100.4")
+		router.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusOK {
+			t.Fatal(recorder.Code)
+		}
+	}
+	rows, err := SubscriptionAccess(client.Id)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("ordinary: %+v %v", rows, err)
+	}
+	for _, row := range rows {
+		if row.FirstAt == 0 || row.LastAt < row.FirstAt || row.IP != "192.0.2.1" {
+			t.Fatal(row)
+		}
+		switch row.App {
+		case "curl":
+			if row.Version != "8.7.1" || row.Pulls != 2 || row.Format != "clash" {
+				t.Fatal(row)
+			}
+		case "sing-box":
+			if row.Version != "1.13" || row.Format != "json" || row.Pulls != 1 {
+				t.Fatal(row)
+			}
+		case "unknown":
+			if row.Version != "" || row.Pulls != 1 {
+				t.Fatal(row)
+			}
+		default:
+			t.Fatal(row)
+		}
+	}
+	if rows, err := SubscriptionAccess(disabled.Id); err != nil || len(rows) != 0 {
+		t.Fatal(rows, err)
+	}
+	if err := database.GetDB().Delete(&client).Error; err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := SubscriptionAccess(client.Id); err != nil || len(rows) != 0 {
+		t.Fatal(rows, err)
+	}
+	aggregateRows, err := SubscriptionAccess(0)
+	if err != nil || len(aggregateRows) != 2 {
+		t.Fatal(aggregateRows, err)
+	}
+	for _, row := range aggregateRows {
+		switch row.App {
+		case "curl":
+			if row.Pulls != 1 {
+				t.Fatal(row)
+			}
+		case "Mihomo":
+			if row.Pulls != 2 || row.Version != "1.19.35" || row.IP != "2001:db8::5" || row.Format != "raw" {
+				t.Fatal(row)
+			}
+		default:
+			t.Fatal(row)
+		}
+	}
+
 }
 
 func TestSubscriptionHandlerBoundsCacheAcrossUntrustedClashHosts(t *testing.T) {
@@ -474,5 +540,19 @@ func assertSensitiveSubscriptionHeaders(t *testing.T, response *httptest.Respons
 	}
 	if response.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Errorf("subscription response must not expose its URL as a referrer: Referrer-Policy=%q", response.Header().Get("Referrer-Policy"))
+	}
+}
+
+func TestAccessProduct(t *testing.T) {
+	for _, tc := range [][3]string{
+		{"mihomo/1.19.35", "Mihomo", "1.19.35"},
+		{"Shadowrocket/2.2.61 (iPhone; iOS 18)", "Shadowrocket", "2.2.61"},
+		{"Clash.Meta/v1.19.1", "Clash.Meta", "1.19.1"},
+		{"Mihomo/private-token", "Mihomo", ""},
+		{"Mozilla/5.0 secret", "unknown", ""},
+	} {
+		if app, v := accessProduct(tc[0]); app != tc[1] || v != tc[2] {
+			t.Errorf("got %q %q", app, v)
+		}
 	}
 }

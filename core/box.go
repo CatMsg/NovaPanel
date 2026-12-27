@@ -460,6 +460,9 @@ func NewBox(options Options) (result *Box, err error) {
 	}
 	statsTracker := NewStatsTracker()
 	connTracker := NewConnTracker()
+	if err := connTracker.ReloadActivity(); err != nil {
+		return nil, common.NewError(err, "load activity settings")
+	}
 	historyTracker := NewHistoryTracker()
 	rateLimitTracker := NewUserRateLimitTracker()
 	if err := rateLimitTracker.Reload(); err != nil {

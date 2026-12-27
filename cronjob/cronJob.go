@@ -3,6 +3,7 @@ package cronjob
 import (
 	"time"
 
+	"github.com/CatMsg/NovaPanel/database"
 	"github.com/robfig/cron/v3"
 )
 
@@ -37,6 +38,7 @@ func (c *CronJob) Start(loc *time.Location) error {
 		{"@every 5s", NewCheckCoreJob()},
 		{"@every 10m", NewWALCheckpointJob()},
 		{"@every 1m", NewAlertJob()},
+		{"@hourly", cron.FuncJob(database.PruneSubscriptionEvents)},
 		{"@daily", NewDelStatsJob(trafficStatsRetentionDays)},
 	}
 	for _, scheduled := range jobs {

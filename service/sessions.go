@@ -44,27 +44,32 @@ func sourceIPFromSessionSource(source string) string {
 // SessionView is the protocol-neutral view used by the local and fleet APIs.
 // It is generated from live trackers and is never persisted.
 type SessionView struct {
-	ID            string    `json:"id"`
-	ServerID      string    `json:"serverId,omitempty"`
-	ServerName    string    `json:"serverName,omitempty"`
-	Kind          string    `json:"kind"`
-	Inbound       string    `json:"inbound,omitempty"`
-	Outbound      string    `json:"outbound,omitempty"`
-	DNSResolver   string    `json:"dnsResolver,omitempty"`
-	User          string    `json:"user,omitempty"`
-	UserDesc      string    `json:"userDesc,omitempty"`
-	Network       string    `json:"network"`
-	Source        string    `json:"source,omitempty"`
-	SourceIP      string    `json:"sourceIp,omitempty"`
-	SourceIPs     []string  `json:"sourceIps,omitempty"`
-	SourceIPScope string    `json:"sourceIpScope,omitempty"`
-	Destination   string    `json:"destination,omitempty"`
-	Domain        string    `json:"domain,omitempty"`
-	Protocol      string    `json:"protocol,omitempty"`
-	Rule          string    `json:"rule,omitempty"`
-	StartedAt     time.Time `json:"startedAt"`
-	Upload        uint64    `json:"upload"`
-	Download      uint64    `json:"download"`
+	EndedAt       *time.Time `json:"endedAt,omitempty"`
+	Method        string     `json:"method,omitempty"`
+	Target        string     `json:"target,omitempty"`
+	Status        int        `json:"status,omitempty"`
+	Media         string     `json:"media,omitempty"`
+	ID            string     `json:"id"`
+	ServerID      string     `json:"serverId,omitempty"`
+	ServerName    string     `json:"serverName,omitempty"`
+	Kind          string     `json:"kind"`
+	Inbound       string     `json:"inbound,omitempty"`
+	Outbound      string     `json:"outbound,omitempty"`
+	DNSResolver   string     `json:"dnsResolver,omitempty"`
+	User          string     `json:"user,omitempty"`
+	UserDesc      string     `json:"userDesc,omitempty"`
+	Network       string     `json:"network"`
+	Source        string     `json:"source,omitempty"`
+	SourceIP      string     `json:"sourceIp,omitempty"`
+	SourceIPs     []string   `json:"sourceIps,omitempty"`
+	SourceIPScope string     `json:"sourceIpScope,omitempty"`
+	Destination   string     `json:"destination,omitempty"`
+	Domain        string     `json:"domain,omitempty"`
+	Protocol      string     `json:"protocol,omitempty"`
+	Rule          string     `json:"rule,omitempty"`
+	StartedAt     time.Time  `json:"startedAt"`
+	Upload        uint64     `json:"upload"`
+	Download      uint64     `json:"download"`
 }
 
 type FleetSessions struct {
@@ -269,11 +274,14 @@ func (s *MasqueService) sessionViews() []SessionView { return nil }
 func (s *MasqueService) closeSession(value string) bool { return false }
 
 func (s *FleetService) GetFleetSessions() (*FleetSessions, error) {
+	return s.collectSessions(GetLocalSessions(), "sessions", "")
+}
+func (s *FleetService) collectSessions(local []SessionView, action, query string) (*FleetSessions, error) {
 	configs, err := s.loadFleetServers()
 	if err != nil {
 		return nil, err
 	}
-	result := &FleetSessions{Sessions: GetLocalSessions(), Errors: make(map[string]string), CheckedAt: time.Now()}
+	result := &FleetSessions{Sessions: local, Errors: make(map[string]string), CheckedAt: time.Now()}
 	for index := range result.Sessions {
 		result.Sessions[index].ServerID = "local"
 		result.Sessions[index].ServerName = "本机"
@@ -295,7 +303,7 @@ func (s *FleetService) GetFleetSessions() (*FleetSessions, error) {
 				mutex.Unlock()
 				return
 			}
-			response, fetchErr := s.fetchFleetAPI(config.URL, token, "sessions", "")
+			response, fetchErr := s.fetchFleetAPI(config.URL, token, action, query)
 			if fetchErr != nil {
 				mutex.Lock()
 				result.Errors[config.Name] = fetchErr.Error()

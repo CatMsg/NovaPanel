@@ -61,6 +61,7 @@ func ParseCmd() {
 		fmt.Println("Commands:")
 		fmt.Println("    admin          set/reset/show first admin credentials")
 		fmt.Println("    uri            Show panel URI")
+		fmt.Println("    geoip-update   download DB-IP Lite City and ASN databases")
 		fmt.Println("    upgrade-db     apply the supported offline schema upgrade")
 		fmt.Println("    checkdb        validate the offline database")
 		fmt.Println("    healthcheck    check local panel availability")
@@ -157,6 +158,11 @@ func ParseCmd() {
 	case "checkdb":
 		if err := checkRuntimeDatabase(config.GetDBPath()); err != nil {
 			fmt.Fprintln(os.Stderr, "Database check failed:", err)
+			os.Exit(1)
+		}
+	case "geoip-update":
+		if err := updateGeoIP(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 	case "upgrade-db":

@@ -186,6 +186,9 @@ func InitDB(dbPath string) error {
 			if _, err := ensureTLSReferenceTriggers(tx); err != nil {
 				return err
 			}
+			if err := ensureSubscriptionAccess(tx); err != nil {
+				return err
+			}
 			return seedFreshDatabase(tx)
 		}
 		if existingTables != len(schemaModels) {
@@ -198,6 +201,9 @@ func InitDB(dbPath string) error {
 			return err
 		}
 		if err := migrateLegacyAPITokens(tx); err != nil {
+			return err
+		}
+		if err := ensureSubscriptionAccess(tx); err != nil {
 			return err
 		}
 		return ensureManagedForwardPlanStateTable(tx)

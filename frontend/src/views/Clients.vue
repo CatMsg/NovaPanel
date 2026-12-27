@@ -35,6 +35,7 @@
     :tag="stats.tag"
     @close="closeStats"
   />
+  <SubscriptionAccess v-if="accessClient" v-model="accessOpen" :id="accessClient.id" :name="accessClient.name" />
   <ClientHistory
     :visible="historyModal.visible"
     :id="historyModal.id"
@@ -269,6 +270,7 @@
                 <v-list-item prepend-icon="mdi-link-variant" :title="$t('ui.sessions.copySubscription')" @click="copySubscription(item.name)" />
                 <v-list-item prepend-icon="mdi-share-variant-outline" :title="$t('ui.share.title')" @click="showQrCode(item.id ?? 0)" />
                 <v-list-item v-if="Data().enableTraffic" prepend-icon="mdi-chart-line" :title="$t('stats.graphTitle')" @click="showStats(item.name)" />
+                <v-list-item prepend-icon="mdi-download-outline" :title="$t('pulls.title')" @click="showAccess(item)" />
                 <v-list-item prepend-icon="mdi-history" :title="$t('client.history')" @click="showHistory(item.id)" />
                 <v-divider />
                 <v-list-item prepend-icon="mdi-delete" base-color="error" :title="$t('actions.del')" @click="requestDelete(item)" />
@@ -314,6 +316,7 @@
               <v-list-item prepend-icon="mdi-link-variant" :title="$t('ui.sessions.copySubscription')" @click="copySubscription(item.name)" />
               <v-list-item prepend-icon="mdi-share-variant-outline" :title="$t('ui.share.title')" @click="showQrCode(item.id ?? 0)" />
               <v-list-item v-if="Data().enableTraffic" prepend-icon="mdi-chart-line" :title="$t('stats.graphTitle')" @click="showStats(item.name)" />
+              <v-list-item prepend-icon="mdi-download-outline" :title="$t('pulls.title')" @click="showAccess(item)" />
               <v-list-item prepend-icon="mdi-history" :title="$t('client.history')" @click="showHistory(item.id)" />
               <v-divider />
               <v-list-item prepend-icon="mdi-delete" base-color="error" :title="$t('actions.del')" @click="requestDelete(item)" />
@@ -836,6 +839,14 @@ import { getClientInboundOptions } from '@/utils/clientInboundOptions'
 const ClientModal = defineAsyncComponent(() => import('@/layouts/modals/Client.vue'))
 const ClientAddBulk = defineAsyncComponent(() => import('@/layouts/modals/ClientAddBulk.vue'))
 const ClientEditBulk = defineAsyncComponent(() => import('@/layouts/modals/ClientEditBulk.vue'))
+const SubscriptionAccess = defineAsyncComponent(() => import('@/components/SubscriptionAccess.vue'))
+const accessOpen = ref(false)
+const accessClient = ref<{ id: number; name: string }>()
+const showAccess = (client: { id?: number; name: string }) => {
+  if (!client.id) return
+  accessClient.value = { id: client.id, name: client.name }
+  accessOpen.value = true
+}
 const ClientHistory = defineAsyncComponent(() => import('@/layouts/modals/ClientHistory.vue'))
 const QrCode = defineAsyncComponent(() => import('@/layouts/modals/QrCode.vue'))
 const Stats = defineAsyncComponent(() => import('@/layouts/modals/Stats.vue'))

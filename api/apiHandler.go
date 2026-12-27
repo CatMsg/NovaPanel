@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/CatMsg/NovaPanel/logger"
@@ -164,6 +165,10 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.CreateFleetInbound(c)
 	case "fleetInboundDelete":
 		a.ApiService.DeleteFleetInbound(c)
+	case "capture":
+		handleCapture(c, c.PostForm("action"))
+	case "activity-recording":
+		a.ApiService.ActivityRecording(c)
 	case "sessionClose":
 		a.ApiService.CloseSession(c)
 	case "alertSave":
@@ -204,6 +209,27 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.ApiService.GetUsers(c)
 	case "settings":
 		a.ApiService.GetSettings(c)
+	case "subscription-access":
+		var id uint64
+		if c.Query("scope") != "aggregate" {
+			var err error
+			id, err = strconv.ParseUint(c.Query("id"), 10, 63)
+			if err != nil || id == 0 {
+				jsonMsg(c, "failed", common.NewError("invalid client id"))
+				return
+			}
+		}
+		var before int64
+		if value := c.Query("before"); value != "" {
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || n <= 0 {
+				jsonMsg(c, "failed", common.NewError("invalid cursor"))
+				return
+			}
+			before = n
+		}
+		rows, err := sub.SubscriptionDetailsContext(c.Request.Context(), uint(id), before)
+		jsonObj(c, rows, err)
 	case "aggregate-source-status":
 		jsonObj(c, sub.GetAggregateSourceStatus(), nil)
 	case "remote-backup-status":
@@ -260,6 +286,12 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.ApiService.GetFleet(c)
 	case "fleetInboundTargets":
 		a.ApiService.GetFleetInboundTargets(c)
+	case "capture":
+		handleCapture(c, "status")
+	case "capture.pcap":
+		handleCapture(c, "export")
+	case "network-activity":
+		a.ApiService.ActivityHistory(c, true)
 	case "sessions":
 		a.ApiService.GetFleetSessions(c)
 	case "update-status":

@@ -157,6 +157,8 @@ func (a *APIv2Handler) getHandler(c *gin.Context) {
 		a.ApiService.GetFailoverStatus(c)
 	case "outbound-health":
 		a.ApiService.GetOutboundHealth(c)
+	case "network-activity":
+		a.ApiService.ActivityHistory(c, false)
 	case "sessions":
 		a.ApiService.GetSessions(c)
 	default:

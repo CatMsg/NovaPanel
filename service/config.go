@@ -391,7 +391,13 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 				if instance == nil || instance.RateLimitTracker() == nil {
 					return nil
 				}
-				return instance.RateLimitTracker().Reload()
+				if err := instance.RateLimitTracker().Reload(); err != nil {
+					return err
+				}
+				if tracker := instance.ConnTracker(); tracker != nil {
+					return tracker.ReloadActivity()
+				}
+				return nil
 			},
 		})
 	}

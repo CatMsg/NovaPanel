@@ -470,3 +470,29 @@ func TestMigrateMasqueIdentityColumnsRejectsUnrelatedSchemaDifference(t *testing
 		t.Fatalf("rejected migration changed database schema: %v", err)
 	}
 }
+
+func TestSubscriptionAccessUpgrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-access.db")
+	if err := InitDB(path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = CloseDB() })
+	for _, query := range []string{"DROP TRIGGER clear_subscription_access", "DROP TABLE subscription_access"} {
+		if err := GetDB().Exec(query).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := InitDB(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := GetDB().Exec("INSERT INTO subscription_access VALUES (0,'Mihomo','1.19.35','192.0.2.1','clash',1,2,3)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := InitDB(path); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := GetDB().Raw("SELECT pulls FROM subscription_access WHERE client_id=0").Scan(&count).Error; err != nil || count != 3 {
+		t.Fatal(count, err)
+	}
+}

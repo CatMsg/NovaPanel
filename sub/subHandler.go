@@ -116,6 +116,7 @@ func (s *SubHandler) aggregate(c *gin.Context) {
 
 	s.addHeaders(c, headers)
 	c.String(200, *result)
+	recordPull(c, "", format, true)
 }
 
 func (s *SubHandler) aggregateHeaders(c *gin.Context) {
@@ -239,6 +240,7 @@ func (s *SubHandler) subs(c *gin.Context) {
 	s.addHeaders(c, headers)
 
 	c.String(200, *result)
+	recordPull(c, subId, format, false)
 }
 
 func (s *SubHandler) userCenter(c *gin.Context, subID string) {

@@ -16,9 +16,13 @@
           <span>{{ $t('ui.sessions.autoRefresh') }}</span>
         </div>
       </div>
-      <v-btn color="primary" variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadSessions">
-        {{ $t('ui.common.refresh') }}
-      </v-btn>
+      <div class="d-flex flex-wrap ga-2">
+        <DiagnosticCapture :live="sessions" />
+        <NetworkActivity :live="sessions" :failures="errorMessages" :format="formatBytes" @refresh="loadSessions" />
+        <v-btn color="primary" variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadSessions">
+          {{ $t('ui.common.refresh') }}
+        </v-btn>
+      </div>
     </v-card>
 
     <v-row class="sessions-summary">
@@ -128,6 +132,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useDisplay } from 'vuetify'
+import DiagnosticCapture from '@/components/DiagnosticCapture.vue'
+import NetworkActivity from '@/components/NetworkActivity.vue'
 import HttpUtils from '@/plugins/httputil'
 import { i18n } from '@/locales'
 import { isPageVisible, onPageVisibilityChange } from '@/utils/pageVisibility'
@@ -275,7 +281,7 @@ onUnmounted(() => {
 
 <style scoped>
 .sessions-page { position: relative; }
-.sessions-hero { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 28px 30px; margin-bottom: 18px; overflow: hidden; }
+.sessions-hero { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 24px; padding: 28px 30px; margin-bottom: 18px; overflow: hidden; }
 .sessions-hero::after { content: ''; position: absolute; width: 260px; height: 260px; right: -90px; top: -150px; border-radius: 50%; background: radial-gradient(circle, rgba(var(--v-theme-primary), .18), transparent 68%); pointer-events: none; }
 .sessions-hero__main { position: relative; z-index: 1; }
 .sessions-hero__eyebrow { color: rgb(var(--v-theme-primary)); font-size: .72rem; font-weight: 800; letter-spacing: .16em; text-transform: uppercase; }

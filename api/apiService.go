@@ -1017,3 +1017,24 @@ func (a *ApiService) GetCheckOutbound(c *gin.Context) {
 	result := a.ConfigService.CheckOutbound(tag, "")
 	jsonObj(c, result, nil)
 }
+
+func (a *ApiService) ActivityRecording(c *gin.Context) {
+	id, err := strconv.ParseUint(c.PostForm("id"), 10, 32)
+	enabled, flagErr := strconv.ParseBool(c.PostForm("enabled"))
+	if err != nil || flagErr != nil || id == 0 {
+		jsonMsg(c, "failed", errors.New("invalid activity settings"))
+		return
+	}
+	jsonObj(c, enabled, service.ConfigureActivity(uint(id), enabled))
+}
+
+func (a *ApiService) ActivityHistory(c *gin.Context, fleet bool) {
+	days, _ := strconv.Atoi(c.DefaultQuery("days", "1"))
+	if fleet {
+		r, err := a.FleetService.GetFleetActivity(days)
+		jsonObj(c, r, err)
+	} else {
+		r, err := service.LocalActivity(days)
+		jsonObj(c, r, err)
+	}
+}
