@@ -269,8 +269,12 @@ func (c *ConnTracker) createWrappedPacketConn(conn network.PacketConn, connID st
 }
 
 type wrappedConn struct {
-	flow  *captureFlow
-	probe *activityProbe
+	// A client can close its read side before Write returns to the observer.
+	// Never block Close on a socket write. The final writer completes accounting.
+	writes  atomic.Int64
+	closing atomic.Bool
+	flow    *captureFlow
+	probe   *activityProbe
 	net.Conn
 	tracker     *ConnTracker
 	connID      string
@@ -278,6 +282,10 @@ type wrappedConn struct {
 }
 
 func (w *wrappedConn) doUntrack() {
+	w.closing.Store(true)
+	if w.writes.Load() != 0 {
+		return
+	}
 	w.untrackOnce.Do(func() {
 		w.tracker.untrackConnection(w.connID)
 	})
@@ -297,6 +305,12 @@ func (w *wrappedConn) Read(b []byte) (int, error) {
 }
 
 func (w *wrappedConn) Write(b []byte) (int, error) {
+	w.writes.Add(1)
+	defer func() {
+		if w.writes.Add(-1) == 0 && w.closing.Load() {
+			w.doUntrack()
+		}
+	}()
 	n, err := w.Conn.Write(b)
 	if n > 0 {
 		w.flow.observe(b[:n], true, "")

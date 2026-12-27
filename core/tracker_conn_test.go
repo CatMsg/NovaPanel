@@ -103,3 +103,38 @@ func TestNormalizeTrackedSourceForMieruBridge(t *testing.T) {
 		})
 	}
 }
+
+// Simulate the peer receiving the response and closing before Write returns.
+type delayedResponseConn struct {
+	net.Conn
+	sent   chan struct{}
+	resume chan struct{}
+}
+
+func (c *delayedResponseConn) Write(p []byte) (int, error) {
+	close(c.sent)
+	<-c.resume
+	return len(p), nil
+}
+func (c *delayedResponseConn) Read([]byte) (int, error) { return 0, io.EOF }
+
+func TestConnTrackerSessionEOFWhileWriting(t *testing.T) {
+	c := NewConnTracker()
+	socket := &delayedResponseConn{sent: make(chan struct{}), resume: make(chan struct{})}
+	info := &ConnectionInfo{ID: "delayed", Conn: socket}
+	c.trackConnection(info.ID, info)
+	w := c.createWrappedConn(socket, info.ID)
+	w.probe = &activityProbe{}
+	w.probe.observe([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), false)
+	payload := []byte("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+	done := make(chan error, 1)
+	go func() { _, err := w.Write(payload); done <- err }()
+	<-socket.sent
+	_, err := w.Read(make([]byte, 1))
+	pending := c.connections[info.ID] != nil
+	close(socket.resume)
+	writeErr := <-done
+	if err != io.EOF || writeErr != nil || !pending || c.connections[info.ID] != nil || info.Download.Load() != uint64(len(payload)) || w.probe.fields.Status != 202 {
+		t.Fatalf("pending=%v downloaded=%d status=%d read=%v write=%v", pending, info.Download.Load(), w.probe.fields.Status, err, writeErr)
+	}
+}
