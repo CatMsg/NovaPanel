@@ -838,6 +838,7 @@ import { HumanReadable } from '@/plugins/utils'
 import { i18n } from '@/locales'
 import { useDisplay } from 'vuetify'
 import Clipboard from 'clipboard'
+import { clientSubscriptionURL } from '@/utils/url'
 import { push } from 'notivue'
 import { getClientInboundOptions } from '@/utils/clientInboundOptions'
 
@@ -1017,7 +1018,11 @@ const closeQrCode = () => {
   qrcode.value.visible = false
 }
 
-const copySubscription = (name: string) => copyLink(`${Data().subURI}${name}?format=clash`)
+const copySubscription = (name: string) => {
+  const url = clientSubscriptionURL(Data().subURI, name, 'clash')
+  if (url) copyLink(url)
+  else push.error({ message: i18n.global.t('failed') })
+}
 const copyLink = (url: string) => {
   const button = document.createElement('button')
   button.className = 'client-subscription-copy'

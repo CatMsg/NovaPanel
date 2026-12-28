@@ -81,6 +81,7 @@ import { defineComponent } from 'vue'
 import QrcodeVue from 'qrcode.vue'
 import Data from '@/store/modules/data'
 import Clipboard from 'clipboard'
+import { clientSubscriptionURL } from '@/utils/url'
 import { i18n } from '@/locales'
 import { push } from 'notivue'
 import { shuffleConfigs, type Client } from '@/types/clients'
@@ -102,21 +103,16 @@ export default defineComponent({
       if (!inbounds.length) return ''
       return this.$t(inbounds.some(inbound => !('mihomo_compatible' in inbound) || !inbound.mihomo_compatible) ? 'ui.share.masqueNativeHint' : 'ui.share.masqueDualHint')
     },
-    clientSub(): string {
-      return Data().subURI && this.client?.name ? Data().subURI + encodeURIComponent(this.client.name) : ''
-    },
     clientLinks() { return this.client?.links ?? [] },
     linkOptions() {
       return this.clientLinks.map((link, index) => ({ title: link.remark || i18n.global.t('client.' + link.type), value: index }))
     },
     selectedValue(): string {
       if (this.tab === 'link') return this.clientLinks[this.linkIndex]?.uri ?? ''
-      if (!this.clientSub) return ''
-      if (this.format === 'singbox') {
-        return 'sing-box://import-remote-profile?url=' + encodeURIComponent(this.clientSub + '?format=json') + '#' + encodeURIComponent(this.client?.name ?? '')
-      }
-      if (this.format === 'auto') return this.clientSub
-      return this.clientSub + '?format=' + this.format
+      const format = this.format === 'singbox' ? 'json' : this.format
+      const url = clientSubscriptionURL(Data().subURI, this.client?.name, format)
+      if (!url || this.format !== 'singbox') return url
+      return 'sing-box://import-remote-profile?url=' + encodeURIComponent(url) + '#' + encodeURIComponent(this.client?.name ?? '')
     },
     selectedHint(): string {
       return i18n.global.t('ui.share.' + (this.tab === 'link' ? 'nodeHint' : this.format === 'singbox' ? 'singboxHint' : 'subscriptionHint'))

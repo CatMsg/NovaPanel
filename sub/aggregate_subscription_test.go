@@ -1041,3 +1041,24 @@ func TestAggregateJSONKeepsMasqueClientEndpointAndDeduplicatesSource(t *testing.
 		t.Errorf("MASQUE client detour = %q, want existing HTTP outbound http-proxy", got)
 	}
 }
+
+func TestAggregateSourceAvoidsOwnTaggedFeed(t *testing.T) {
+	const self = "https://panel.example/sub/aggregate?key=x"
+	for _, tc := range []struct {
+		url  string
+		want bool
+	}{
+		{"https://panel.example/sub/aggregate/?format=json", true},
+		{"https://PANEL.example:443/sub/aggregate/12.sig?format=clash#label", true},
+		{"https://panel.example/sub/%61ggregate/12.sig/", true},
+		{"https://panel.example:444/sub/aggregate/12.sig", false},
+		{"https://other.example/sub/aggregate/12.sig", false},
+		{"https://panel.example/sub/aggregate2", false},
+		{"https://panel.example/sub/alice", false},
+		{"https://panel.example/sub/aggregate/other/feed", false},
+	} {
+		if sameSubscriptionSource(tc.url, self) != tc.want {
+			t.Errorf("unexpected source match for %s", tc.url)
+		}
+	}
+}

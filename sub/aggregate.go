@@ -879,16 +879,34 @@ func (a *AggregateService) selfAggregateURI(host string) (string, error) {
 	return util.AppendURLPathSegment(base, "aggregate"), nil
 }
 
-func sameSubscriptionSource(left string, right string) bool {
-	return canonicalSubscriptionSource(left) == canonicalSubscriptionSource(right)
-}
-
-func canonicalSubscriptionSource(value string) string {
-	value = strings.TrimSpace(value)
-	if idx := strings.Index(value, "?"); idx >= 0 {
-		value = value[:idx]
+// Both the shared route and its tagged variant resolve to this same feed.
+func sameSubscriptionSource(source, self string) bool {
+	u, err := url.Parse(strings.TrimSpace(source))
+	if err != nil {
+		return false
 	}
-	return strings.TrimRight(value, "/")
+	v, err := url.Parse(strings.TrimSpace(self))
+	if err != nil || v.Host == "" || !strings.EqualFold(u.Scheme, v.Scheme) || !strings.EqualFold(u.Hostname(), v.Hostname()) {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if u.Port() != "" {
+			return u.Port()
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	if port(u) != port(v) {
+		return false
+	}
+	path, base := strings.TrimRight(u.Path, "/"), strings.TrimRight(v.Path, "/")
+	if path == base {
+		return true
+	}
+	tag, ok := strings.CutPrefix(path, base+"/")
+	return ok && tag != "" && !strings.Contains(tag, "/")
 }
 
 func (a *AggregateService) outboundsFromLinks(links []string) (*[]map[string]interface{}, *[]string, error) {

@@ -11,3 +11,15 @@ export function appendUrlPathSegment(baseUrl: string, segment: string): string {
   const pathBase = trimmedBase || (rooted ? '' : base)
   return `${pathBase}/${normalizedSegment}${suffix}`
 }
+
+export function clientSubscriptionURL(base: string | undefined, name: string | undefined, format: string): string {
+  if (!base || !name) return ''
+  const url = appendUrlPathSegment(base, encodeURIComponent(name))
+  if (!url) return ''
+  const [head, fragment = ''] = url.split(/(#.*)/, 2)
+  const [path, query = ''] = head.split(/\?(.*)/, 2)
+  // Preserve the original encoding of unrelated gateway parameters.
+  const parts = query.split('&').filter(part => part && !new URLSearchParams(part).has('format'))
+  if (format !== 'auto') parts.push('format=' + encodeURIComponent(format))
+  return path + (parts.length ? '?' + parts.join('&') : '') + fragment
+}
