@@ -275,6 +275,16 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 				return nil, nil, fmt.Errorf("naive inbound %q: %w", inData.Tag, err)
 			}
 			util.SyncNaiveOutboundNetwork(outbound, *options)
+			switch uot := outbound["udp_over_tcp"].(type) {
+			case nil, bool:
+				if uot != false {
+					outbound["udp_over_tcp"] = map[string]interface{}{"enabled": true, "version": 2}
+				}
+			case map[string]interface{}:
+				if uot["enabled"] == true && uot["version"] == nil {
+					uot["version"] = 2
+				}
+			}
 		}
 		if protocol == "vless" {
 			delete(outbound, "flow")

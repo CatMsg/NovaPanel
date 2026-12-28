@@ -596,7 +596,7 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 	return result, nil
 }
 
-// fix32's Cronet Naive outbound uses its own TLS implementation and YAML schema.
+// Translate sing-box transport options to Mihomo's Naive schema.
 func fillCustomMihomoNaive(proxy, outbound map[string]interface{}) error {
 	tls, ok := outbound["tls"].(map[string]interface{})
 	if !ok || tls["enabled"] != true {
@@ -622,15 +622,35 @@ func fillCustomMihomoNaive(proxy, outbound map[string]interface{}) error {
 	if sni, ok := tls["server_name"].(string); ok && strings.TrimSpace(sni) != "" {
 		proxy["sni"] = sni
 	}
-	proxy["quic"] = outbound["quic"] == true
-	udp, _ := outbound["udp_over_tcp"].(bool)
-	if options, ok := outbound["udp_over_tcp"].(map[string]interface{}); ok {
+	proxy["protocol"] = "https"
+	if outbound["quic"] == true {
+		proxy["protocol"] = "quic"
+	}
+	// Mihomo defaults to legacy UoT when no version is supplied.
+	udp, version := true, 2
+	switch options := outbound["udp_over_tcp"].(type) {
+	case bool:
+		udp = options
+	case map[string]interface{}:
 		udp, _ = options["enabled"].(bool)
-		if version, ok := options["version"].(float64); udp && ok && version != 0 && version != 2 {
-			return fmt.Errorf("custom Mihomo does not support this UDP over TCP version")
+		if v := options["version"]; udp && v != nil {
+			switch fmt.Sprint(v) {
+			case "0", "2":
+			case "1":
+				version = 1
+			default:
+				return fmt.Errorf("unsupported UDP over TCP version")
+			}
 		}
+	case nil:
+	default:
+		return fmt.Errorf("invalid UDP over TCP options")
 	}
 	proxy["udp"] = udp
+	proxy["udp-over-tcp"] = udp
+	if udp {
+		proxy["udp-over-tcp-version"] = version
+	}
 	return nil
 }
 

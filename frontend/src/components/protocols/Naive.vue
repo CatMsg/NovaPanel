@@ -130,11 +130,13 @@ export default {
     udpOverTcp: {
       get(): boolean {
         const d = this.$props.data
-        return d?.udp_over_tcp === true || (d?.udp_over_tcp && (d.udp_over_tcp as any)?.enabled)
+        const option = d?.udp_over_tcp
+        if (option == null) return this.direction === 'out_json'
+        return option === true || option?.enabled === true
       },
       set(v: boolean) {
         if (v) {
-          this.$props.data.udp_over_tcp = { enabled: true }
+          this.$props.data.udp_over_tcp = this.direction === 'out_json' ? { enabled: true, version: 2 } : { enabled: true }
         } else {
           this.$props.data.udp_over_tcp = false
         }

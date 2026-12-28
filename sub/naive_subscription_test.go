@@ -46,6 +46,10 @@ func TestNaiveSubscriptionMatchesInboundNetwork(t *testing.T) {
 				t.Fatalf("getOutbounds = %#v, %v", outbounds, err)
 			}
 			outbound := (*outbounds)[0]
+			uot, _ := outbound["udp_over_tcp"].(map[string]interface{})
+			if uot["enabled"] != true || uot["version"] != 2 {
+				t.Error("expected default UoT v2")
+			}
 			if (outbound["quic"] == true) != tc.wantQuic {
 				t.Errorf("quic = %v, want %t", outbound["quic"], tc.wantQuic)
 			}
@@ -60,10 +64,15 @@ func TestNaiveSubscriptionMatchesInboundNetwork(t *testing.T) {
 func TestCustomMihomoNaiveSubscription(t *testing.T) {
 	for _, tc := range []struct {
 		name, network, udp string
-		quic, wantUDP      bool
+		quic               bool
+		wantVersion        int
 	}{
-		{"HTTP2", "tcp", `false`, false, false},
-		{"HTTP3 with UOT", "udp", `{"enabled":true,"version":2}`, true, true},
+		{"HTTP2", "tcp", `false`, false, 0},
+		{"HTTP2 default version", "tcp", `true`, false, 2},
+		{"HTTP3 disabled", "udp", `{"enabled":false}`, true, 0},
+		{"HTTP3 with UOT", "udp", `{"enabled":true,"version":2}`, true, 2},
+		{"HTTP2 legacy UoT", "tcp", `{"enabled":true,"version":1}`, false, 1},
+		{"HTTP3 legacy UoT", "udp", `{"enabled":true,"version":1}`, true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inbound := &model.Inbound{
@@ -88,13 +97,21 @@ func TestCustomMihomoNaiveSubscription(t *testing.T) {
 				t.Fatalf("parse generated profile: %v", err)
 			}
 			node := config.Proxies[0]
-			for key, want := range map[string]interface{}{"name": "naive-edge", "type": "naive", "server": "edge.example", "port": 443, "username": "alice", "password": "test-password", "sni": "sni.example", "quic": tc.quic, "udp": tc.wantUDP} {
+			for key, want := range map[string]interface{}{"name": "naive-edge", "type": "naive", "server": "edge.example", "port": 443, "username": "alice", "password": "test-password", "sni": "sni.example", "protocol": map[bool]string{true: "quic", false: "https"}[tc.quic], "udp": tc.wantVersion != 0, "udp-over-tcp": tc.wantVersion != 0} {
 				if node[key] != want {
 					t.Errorf("field %s = %v, want %v", key, node[key], want)
 				}
 			}
+			for _, key := range []string{"quic", "udp_over_tcp", "quic_congestion_control"} {
+				if _, ok := node[key]; ok {
+					t.Errorf("unexpected sing-box field %s", key)
+				}
+			}
+			if v, present := node["udp-over-tcp-version"]; present != (tc.wantVersion != 0) || (present && v != tc.wantVersion) {
+				t.Errorf("udp-over-tcp-version = %v, expected version %d (0 means omitted)", v, tc.wantVersion)
+			}
 			if _, ok := node["client-fingerprint"]; ok {
-				t.Error("Cronet Naive must not export a uTLS fingerprint")
+				t.Error("Naive must not export a uTLS fingerprint")
 			}
 			if !strings.Contains(profile, "naive-edge") || len(config.Groups) < 2 {
 				t.Fatal("Naive node or proxy groups missing")
@@ -153,7 +170,7 @@ func TestCustomMihomoNaiveInUserClashSubscription(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(*profile), &config); err != nil {
 		t.Fatal(err)
 	}
-	if len(config.Proxies) != 1 || config.Proxies[0]["type"] != "naive" || config.Proxies[0]["quic"] != true {
+	if len(config.Proxies) != 1 || config.Proxies[0]["type"] != "naive" || config.Proxies[0]["protocol"] != "quic" {
 		t.Fatalf("expected HTTP/3 Naive proxy, got %#v", config.Proxies)
 	}
 	for _, group := range config.Groups {
@@ -198,8 +215,9 @@ func TestNaiveSingleClashNodeUsesSelectedVersion(t *testing.T) {
 			if err := yaml.Unmarshal([]byte(profile), &config); err != nil || len(config.Proxies) != 1 {
 				t.Fatalf("expected exactly one Naive node: %#v, %v", config.Proxies, err)
 			}
-			if config.Proxies[0]["quic"] != tc.quic {
-				t.Fatalf("quic = %v, want %t", config.Proxies[0]["quic"], tc.quic)
+			node := config.Proxies[0]
+			if node["protocol"] != map[bool]string{true: "quic", false: "https"}[tc.quic] || node["udp"] != true || node["udp-over-tcp"] != true || node["udp-over-tcp-version"] != 2 {
+				t.Error("unexpected transport or missing default UoT v2")
 			}
 		})
 	}
